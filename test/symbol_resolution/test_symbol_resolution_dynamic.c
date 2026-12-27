@@ -6,6 +6,7 @@
 #include "internal/target_resolver.h"
 
 #include <dlfcn.h>
+#include <stdint.h>
 #if defined(__linux__)
 #include <link.h>
 #endif
@@ -148,7 +149,8 @@ main(int argc, char** argv)
          strcmp(argv[1], "startup-dual-module") != 0 &&
          strcmp(argv[1], "startup-ambiguous") != 0 &&
          strcmp(argv[1], "startup-invalid") != 0 &&
-         strcmp(argv[1], "startup-plain-c") != 0)) {
+         strcmp(argv[1], "startup-plain-c") != 0 &&
+         strcmp(argv[1], "startup-adjacent") != 0)) {
         return 2;
     }
     if (strcmp(argv[1], "startup-unique") == 0) {
@@ -260,6 +262,26 @@ main(int argc, char** argv)
             return 1;
         }
         puts("startup_plain_c_fast_path_ok");
+        return 0;
+    }
+    if (strcmp(argv[1], "startup-adjacent") == 0) {
+        fixture_invoke_fn target_a = (fixture_invoke_fn)dlsym(
+            RTLD_DEFAULT, "peak_adjacent_target_a");
+        fixture_invoke_fn target_b = (fixture_invoke_fn)dlsym(
+            RTLD_DEFAULT, "peak_adjacent_target_b");
+
+        if (target_a == NULL || target_b == NULL ||
+            (uintptr_t)target_b - (uintptr_t)target_a != 16 ||
+            target_a() != 1 ||
+            peak_general_listener_test_call_count(0) != 1 ||
+            peak_general_listener_test_call_count(1) != 0 ||
+            target_b() != 2 ||
+            peak_general_listener_test_call_count(0) != 1 ||
+            peak_general_listener_test_call_count(1) != 1) {
+            fprintf(stderr, "not ok - adjacent targets were not independently attached and counted\n");
+            return 1;
+        }
+        puts("startup_adjacent_targets_ok");
         return 0;
     }
     owner_unavailable = strcmp(argv[1], "owned-module-unavailable") == 0;

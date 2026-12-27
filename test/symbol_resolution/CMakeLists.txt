@@ -164,6 +164,16 @@ add_test(NAME test_symbol_resolution_startup_plain_c_fast_path
 set_tests_properties(test_symbol_resolution_startup_plain_c_fast_path PROPERTIES
     ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:test_symbol_resolution_a>;PEAK_TARGET=peak_symbol_fixture_invoke;PEAK_ENABLE_CXX_SYMBOL_SCAN=1;PEAK_TARGET_FILE=;PEAK_TARGET_GROUP=;PEAK_HEARTBEAT_INTERVAL=0;PEAK_ENABLE_PER_TARGET_HEARTBEAT=0;PEAK_ENABLE_GLOBAL_HEARTBEAT=0;PEAK_ENABLE_REATTACH=0")
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|arm64)$")
+    target_sources(test_symbol_resolution_a PRIVATE adjacent_targets.S)
+    add_test(NAME test_symbol_resolution_startup_adjacent_targets
+        COMMAND test_symbol_resolution_dynamic startup-adjacent)
+    set_tests_properties(test_symbol_resolution_startup_adjacent_targets PROPERTIES
+        TIMEOUT 30
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:test_symbol_resolution_a>;PEAK_TARGET=peak_adjacent_target_a,peak_adjacent_target_b;PEAK_TARGET_FILE=;PEAK_TARGET_GROUP=;PEAK_HEARTBEAT_INTERVAL=0;PEAK_ENABLE_PER_TARGET_HEARTBEAT=0;PEAK_ENABLE_GLOBAL_HEARTBEAT=0;PEAK_ENABLE_REATTACH=0")
+endif()
+
 set_tests_properties(
     test_target_resolver
     test_peak_inspect_symbols
