@@ -9,7 +9,29 @@
 enum { PAGE_COUNT = 3 };
 static guint8 *mapping;
 static gsize page_size;
-static unsigned queries;
+static unsigned queries, copy_attempts;
+static gsize copy_size;
+static gboolean header_is_readable;
+
+static guint8 *mock_header_read(gconstpointer address, gsize requested,
+                               gsize *available) {
+  ++copy_attempts;
+  assert(requested == sizeof(guint32) && copy_size <= requested);
+  if (copy_size == requested) {
+    guint8 *copy = gum_memory_read(address, requested, available);
+    if ((copy != NULL && *available == requested) || !header_is_readable)
+      return copy;
+    /* Exercise a complete copy even where the kernel denies the syscall.
+     * The test marks only known readable header ranges for this fallback. */
+    g_free(copy);
+  }
+  *available = copy_size;
+  if (!copy_size)
+    return NULL;
+  guint8 *copy = g_malloc(copy_size);
+  memcpy(copy, address, copy_size);
+  return copy;
+}
 
 static gboolean count_query_protection(gconstpointer address,
                                        GumPageProtection *protection) {
@@ -17,10 +39,12 @@ static gboolean count_query_protection(gconstpointer address,
   return gum_memory_query_protection(address, protection);
 }
 
-/* Exercise the static production parser and count its real Gum queries. */
+/* Count real protection queries and control the result of the Gum copy. */
+#define gum_memory_read mock_header_read
 #define gum_memory_query_protection count_query_protection
 #include "gum_peak_pc_api.c"
 #undef gum_memory_query_protection
+#undef gum_memory_read
 
 static void protect(unsigned page, int protection) {
   assert(mprotect(mapping + page * page_size, page_size, protection) == 0);
@@ -39,15 +63,60 @@ static void check(const guint8 *p, gsize header, gsize length,
                   unsigned expected_queries) {
   PeakCfiCursor cursor = {0};
   guint offset_size = 0;
-  queries = 0;
-  assert(peak_cfi_record(p, &cursor, &offset_size) == (header != 0));
-  assert(queries == expected_queries);
+  queries = copy_attempts = 0;
+  assert(peak_cfi_record(p, &cursor, &offset_size, FALSE) == (header != 0));
+  assert(copy_attempts == 0 && queries == expected_queries);
   if (header) {
     assert(cursor.ok && cursor.p == p + header && cursor.end == cursor.p + length);
     assert(offset_size == (header == 4 ? 4 : 8));
   } else {
     assert(!cursor.ok && !cursor.p && !cursor.end);
   }
+}
+
+static void check_header_copy(void) {
+  PeakCfiCursor cursor = {0};
+  guint offset_size = 0;
+  normal(mapping, 4);
+  header_is_readable = TRUE;
+  for (copy_size = 0; copy_size <= 4; copy_size += 2) {
+    queries = copy_attempts = 0;
+    assert(peak_cfi_record(mapping, &cursor, &offset_size, TRUE));
+    assert(copy_attempts == 1 && queries == (copy_size != 4));
+    assert(cursor.ok && cursor.p == mapping + 4 && cursor.end == mapping + 8);
+  }
+
+  copy_size = 4;
+  queries = copy_attempts = 0;
+  extended(mapping, 8);
+  assert(peak_cfi_record(mapping, &cursor, &offset_size, TRUE));
+  assert(copy_attempts == 1 && queries == 1 && offset_size == 8);
+  assert(cursor.ok && cursor.p == mapping + 12 && cursor.end == mapping + 20);
+
+  guint8 *edge = mapping + page_size;
+  protect(1, PROT_READ | PROT_WRITE);
+  normal(edge - 4, 4);
+  protect(1, PROT_NONE);
+  queries = copy_attempts = 0;
+  assert(!peak_cfi_record(edge - 4, &cursor, &offset_size, TRUE));
+  assert(copy_attempts == 1 && queries == 2);
+
+  queries = copy_attempts = 0;
+  assert(!peak_cfi_record((void *)(UINTPTR_MAX - 2), &cursor,
+                          &offset_size, TRUE));
+  assert(copy_attempts == 0 && queries == 0);
+
+  header_is_readable = FALSE;
+  assert(!peak_cfi_record(edge, &cursor, &offset_size, TRUE));
+  assert(copy_attempts == 1 && queries == 1);
+
+  protect(1, PROT_READ | PROT_WRITE);
+  normal(edge - 2, 4);
+  protect(1, PROT_NONE);
+  queries = copy_attempts = 0;
+  assert(!peak_cfi_record(edge - 2, &cursor, &offset_size, TRUE));
+  assert(copy_attempts == 1 && queries == 2);
+  copy_size = 0;
 }
 
 static void write_fde(guint8 *p, const guint8 *cie_address,
@@ -167,6 +236,7 @@ int main(void) {
   check((void *)(UINTPTR_MAX - 2), 0, 0, 0); /* Header address wraps. */
 
   check_record_reuse();
+  check_header_copy();
 
   normal(mapping, 4);
   check(mapping, 4, 4, 1);

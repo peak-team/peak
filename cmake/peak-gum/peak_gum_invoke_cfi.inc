@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
   const guint8 *fde_address;
   PeakCfiCursor fde, cie;
+  gboolean copy_header;
 } PeakCfiRecords;
 typedef struct PeakInvokeCfi PeakInvokeCfi;
 struct PeakInvokeCfi {
@@ -41,9 +42,9 @@ static GHashTable *peak_invoke_owners;
 static _Thread_local PeakGumFunctionContext17 *peak_invoke_building;
 static _Thread_local PeakInvokeCfi *peak_invoke_pending;
 static _Thread_local gboolean peak_invoke_failed;
-/* The FDE comes from this process's libgcc registry. Check its mapped
- * protections without process_vm_readv or ptrace; all bytes are then consumed
- * by the bounded cursor through ordinary in-process loads. */
+/* Check mapped protections before ordinary in-process loads of CFI bytes.
+ * This check does not require process_vm_readv or ptrace during active
+ * unwinding. */
 static gboolean peak_cfi_readable(gconstpointer address, gsize n) {
   guintptr p = (guintptr)address, end;
   gsize page = gum_query_page_size();
@@ -189,12 +190,34 @@ static guintptr peak_cfi_pointer(PeakCfiCursor *c, guint8 enc,
   }
   return v;
 }
-static gboolean peak_cfi_record(const guint8 *p, PeakCfiCursor *c,
-                                guint *offset_size) {
-  if (!peak_cfi_readable(p, 4))
+static gboolean peak_cfi_length(const guint8 *p, gboolean copy_header,
+                                guint32 *length) {
+  if ((guintptr)p > UINTPTR_MAX - sizeof(*length))
     return FALSE;
+  /* As in the checked relocator, try the bounded Gum copy first. A complete
+   * copy saves the initial protection query. Extended and cross-page records
+   * still take their range checks. Failed copies and active unwinding use the
+   * ordinary protection path. */
+  if (copy_header) {
+    gsize available = 0;
+    guint8 *copy = gum_memory_read(p, sizeof(*length), &available);
+    gboolean complete = copy != NULL && available == sizeof(*length);
+    if (complete)
+      memcpy(length, copy, sizeof(*length));
+    g_free(copy);
+    if (complete)
+      return TRUE;
+  }
+  if (!peak_cfi_readable(p, sizeof(*length)))
+    return FALSE;
+  memcpy(length, p, sizeof(*length));
+  return TRUE;
+}
+static gboolean peak_cfi_record(const guint8 *p, PeakCfiCursor *c,
+                                guint *offset_size, gboolean copy_header) {
   guint32 small;
-  memcpy(&small, p, 4);
+  if (!peak_cfi_length(p, copy_header, &small))
+    return FALSE;
   guint64 n = small;
   gsize header = 4;
   *offset_size = 4;
@@ -408,7 +431,7 @@ static gboolean peak_cfi_load_records(const guint8 *fde,
     return FALSE;
   guint os;
   PeakCfiCursor f;
-  if (!peak_cfi_record(fde, &f, &os))
+  if (!peak_cfi_record(fde, &f, &os, records->copy_header))
     return FALSE;
   guintptr field = (guintptr)f.p;
   guint64 cieoff = peak_cfi_read(&f, os);
@@ -416,10 +439,13 @@ static gboolean peak_cfi_load_records(const guint8 *fde,
     return FALSE;
   guint cos;
   PeakCfiCursor c;
-  if (!peak_cfi_record((void *)(field - cieoff), &c, &cos) ||
+  if (!peak_cfi_record((void *)(field - cieoff), &c, &cos,
+                       records->copy_header) ||
       peak_cfi_read(&c, cos) != 0)
     return FALSE;
-  *records = (PeakCfiRecords){.fde_address = fde, .fde = f, .cie = c};
+  records->fde_address = fde;
+  records->fde = f;
+  records->cie = c;
   return TRUE;
 }
 static gboolean peak_cfi_snapshot(guintptr source, const guint8 *fde,
@@ -1000,7 +1026,7 @@ G_GNUC_INTERNAL void peak_gum_unwind_relocate_all(PeakGumX86Relocator17 *rl) {
   /* As during a single parse, the unwind records must stay mapped and stable.
    * Keep their validated bounds only while relocating this instruction
    * sequence. Each instruction still looks up its FDE and evaluates its row. */
-  PeakCfiRecords records = {0};
+  PeakCfiRecords records = {.copy_header = TRUE};
   cs_insn *insn;
   while ((insn = gum_x86_relocator_peek_next_write_insn(rl)) != NULL) {
     guintptr start = rl->output->pc, original_start = insn->address,
