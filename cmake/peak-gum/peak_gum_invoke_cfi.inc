@@ -19,6 +19,10 @@ typedef struct {
   const guint8 *p, *end;
   gboolean ok;
 } PeakCfiCursor;
+typedef struct {
+  const guint8 *fde_address;
+  PeakCfiCursor fde, cie;
+} PeakCfiRecords;
 typedef struct PeakInvokeCfi PeakInvokeCfi;
 struct PeakInvokeCfi {
   PeakInvokeCfi *next, *previous, *owner_next;
@@ -395,9 +399,11 @@ static gboolean peak_cfi_exec(PeakCfiCursor c, PeakCfiRow *row,
   }
   return c.ok;
 }
-static gboolean peak_cfi_snapshot(guintptr source, PeakInvokeCfi *m,
-                                  PeakCfiRow *row) {
-  const guint8 *fde = _Unwind_Find_FDE((void *)(source - 1), &m->bases);
+static gboolean peak_cfi_load_records(const guint8 *fde,
+                                      PeakCfiRecords *records) {
+  if (fde && fde == records->fde_address)
+    return TRUE;
+  records->fde_address = NULL;
   if (!fde)
     return FALSE;
   guint os;
@@ -410,10 +416,18 @@ static gboolean peak_cfi_snapshot(guintptr source, PeakInvokeCfi *m,
     return FALSE;
   guint cos;
   PeakCfiCursor c;
-  if (!peak_cfi_record((void *)(field - cieoff), &c, &cos))
+  if (!peak_cfi_record((void *)(field - cieoff), &c, &cos) ||
+      peak_cfi_read(&c, cos) != 0)
     return FALSE;
-  if (peak_cfi_read(&c, cos) != 0)
+  *records = (PeakCfiRecords){.fde_address = fde, .fde = f, .cie = c};
+  return TRUE;
+}
+static gboolean peak_cfi_snapshot(guintptr source, const guint8 *fde,
+                                  PeakCfiRecords *records, PeakInvokeCfi *m,
+                                  PeakCfiRow *row) {
+  if (!peak_cfi_load_records(fde, records))
     return FALSE;
+  PeakCfiCursor f = records->fde, c = records->cie;
   guint8 version = peak_cfi_read(&c, 1);
   if (version != 1 && version != 3 && version != 4)
     return FALSE;
@@ -926,7 +940,9 @@ G_GNUC_INTERNAL const void *peak_gum_unwind_find_fde(const void *pc,
   PeakCfiRow row;
   guintptr source = source_meta ? m.source : (guintptr)pc + 1;
   m.source = source;
-  if (!peak_cfi_snapshot(source, &m, &row))
+  const guint8 *fde = _Unwind_Find_FDE((void *)(source - 1), &m.bases);
+  PeakCfiRecords records = {0};
+  if (!peak_cfi_snapshot(source, fde, &records, &m, &row))
     return _Unwind_Find_FDE(pc, bases);
   gsize expr_len;
   guint8 *expr = peak_cfi_map_ra(&row.regs[16], &expr_len);
@@ -981,6 +997,10 @@ static void peak_invoke_free(PeakInvokeCfi *m) {
   g_free(m);
 }
 G_GNUC_INTERNAL void peak_gum_unwind_relocate_all(PeakGumX86Relocator17 *rl) {
+  /* As during a single parse, the unwind records must stay mapped and stable.
+   * Keep their validated bounds only while relocating this instruction
+   * sequence. Each instruction still looks up its FDE and evaluates its row. */
+  PeakCfiRecords records = {0};
   cs_insn *insn;
   while ((insn = gum_x86_relocator_peek_next_write_insn(rl)) != NULL) {
     guintptr start = rl->output->pc, original_start = insn->address,
@@ -991,14 +1011,17 @@ G_GNUC_INTERNAL void peak_gum_unwind_relocate_all(PeakGumX86Relocator17 *rl) {
       break;
     }
     if (peak_invoke_building && !peak_invoke_failed) {
-      PeakDwarfBases bases;
+      PeakDwarfBases bases = {0};
       /* Generated code and hand-written assembly may intentionally have no
        * registered FDE. There is no source unwind row to preserve in that
        * case, so retain Gum's established attach behavior. A present FDE
        * still has to parse and reproduce completely before the trampoline is
        * accepted. */
-      if (_Unwind_Find_FDE((void *)(source - 1), &bases) == NULL)
+      const guint8 *fde = _Unwind_Find_FDE((void *)(source - 1), &bases);
+      if (fde == NULL) {
+        records.fde_address = NULL;
         continue;
+      }
       PeakInvokeCfi *m = g_try_malloc0(sizeof(*m));
       PeakCfiRow row;
       if (!m) {
@@ -1011,7 +1034,9 @@ G_GNUC_INTERNAL void peak_gum_unwind_relocate_all(PeakGumX86Relocator17 *rl) {
       m->start = start;
       m->end = rl->output->pc;
       m->source = source;
-      if (peak_cfi_snapshot(source, m, &row) && peak_invoke_emit(m, &row)) {
+      m->bases = bases;
+      if (peak_cfi_snapshot(source, fde, &records, m, &row) &&
+          peak_invoke_emit(m, &row)) {
         peak_cfi_bind(m);
         m->next = peak_invoke_pending;
         peak_invoke_pending = m;
