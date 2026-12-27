@@ -41,9 +41,7 @@
 #include "internal/general_listener/runtime_config.h"
 #include "internal/general_listener/output_identity.h"
 #include "internal/jit_provider.h"
-#ifdef PEAK_ATTACH_RUNTIME
 #include "internal/target_resolver.h"
-#endif
 #include "logging.h"
 #include "pthread_listener.h"
 #include "dlopen_interceptor.h"
@@ -1370,6 +1368,10 @@ peak_activate_runtime(void)
                           getpid(),
                           memory_order_release);
 
+#ifdef PEAK_HAVE_STARTUP_SYMBOL_SCOPE
+    if (peak_requested_work.cpu && !peak_requested_work.gpu)
+        peak_general_listener_startup_symbols_begin();
+#endif
     pthread_listener_attach();
 #ifdef PEAK_ATTACH_RUNTIME
     if (!pthread_listener_attach_ready()) {
@@ -1494,6 +1496,9 @@ peak_activate_runtime(void)
                 "dynamic DSO listener unavailable");
         }
     }
+#endif
+#ifdef PEAK_HAVE_STARTUP_SYMBOL_SCOPE
+    peak_target_startup_symbols_end();
 #endif
     peak_main_time = peak_second();
     peak_general_listener_note_runtime_start(peak_main_time);

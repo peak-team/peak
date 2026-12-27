@@ -1217,11 +1217,57 @@ dlopen_interceptor_retain_dynamic_handle(
 }
 
 #ifdef PEAK_ATTACH_RUNTIME
-gboolean
-dlopen_interceptor_pin_startup_target(gpointer address,
-                                       const char* expected_path,
-                                       void** handle_out)
+#if defined(__linux__)
+typedef struct {
+    const struct link_map* owner;
+    guintptr address;
+    guintptr start, end;
+} PeakStartupExecutableSegment;
+
+static int
+dlopen_interceptor_find_startup_segment(struct dl_phdr_info* image,
+                                        size_t size, void* data)
 {
+    (void)size;
+    PeakStartupExecutableSegment* match = data;
+    guintptr base = image->dlpi_addr;
+    if (base != match->owner->l_addr)
+        return 0;
+
+    gboolean owner_matches = FALSE;
+    guintptr start = 0, end = 0;
+    for (size_t i = 0; i < image->dlpi_phnum; i++) {
+        const ElfW(Phdr)* phdr = &image->dlpi_phdr[i];
+        if (phdr->p_vaddr > G_MAXSIZE - base)
+            continue;
+        guintptr address = base + phdr->p_vaddr;
+        if (phdr->p_type == PT_DYNAMIC &&
+            address == (guintptr)match->owner->l_ld)
+            owner_matches = TRUE;
+        if (phdr->p_type == PT_LOAD && (phdr->p_flags & PF_X) != 0 &&
+            phdr->p_memsz <= G_MAXSIZE - address &&
+            match->address >= address && match->address < address + phdr->p_memsz) {
+            start = address;
+            end = address + phdr->p_memsz;
+        }
+    }
+    if (!owner_matches || start == end)
+        return 0;
+    match->start = start;
+    match->end = end;
+    return 1;
+}
+#endif
+
+static gboolean
+dlopen_interceptor_pin_startup_target_impl(gpointer address,
+    const char* expected_path, void** handle_out,
+    PeakDlopenStartupPinCache* cache, PeakDlopenStartupPin* storage)
+{
+#if !defined(__linux__)
+    (void)cache;
+    (void)storage;
+#endif
     *handle_out = NULL;
     GumModule* module = gum_process_find_module_by_address(
         GUM_ADDRESS(gum_strip_code_pointer(address)));
@@ -1253,6 +1299,22 @@ dlopen_interceptor_pin_startup_target(gpointer address,
             dlinfo(handle, RTLD_DI_LINKMAP, &retained) == 0 &&
             actual == retained &&
             GUM_ADDRESS(info.dli_fbase) == base;
+        if (matches && cache != NULL && retained != NULL) {
+            /* Match the executable segment to this exact, still pinned image.
+             * A Gum module's aggregate range may include unmapped gaps. */
+            PeakStartupExecutableSegment segment = {
+                .owner = retained,
+                .address = (guintptr)gum_strip_code_pointer(address),
+            };
+            if (dl_iterate_phdr(dlopen_interceptor_find_startup_segment,
+                                &segment) != 0) {
+                g_clear_object(&cache->module);
+                cache->module = g_object_ref(module);
+                cache->start = segment.start;
+                cache->end = segment.end;
+                cache->pin = storage;
+            }
+        }
 #else
         matches = dladdr(gum_strip_code_pointer(address), &info) != 0 &&
             GUM_ADDRESS(info.dli_fbase) == base &&
@@ -1266,6 +1328,34 @@ dlopen_interceptor_pin_startup_target(gpointer address,
         (void)dlopen_interceptor_internal_dlclose(handle);
     }
     return matches;
+}
+
+gboolean
+dlopen_interceptor_pin_startup_target(gpointer address, const char* expected_path,
+                                      void** handle_out)
+{
+    return dlopen_interceptor_pin_startup_target_impl(
+        address, expected_path, handle_out, NULL, NULL);
+}
+
+gboolean
+dlopen_interceptor_pin_startup_target_cached(gpointer address,
+    const char* expected_path, PeakDlopenStartupPin* storage,
+    PeakDlopenStartupPinCache* cache)
+{
+#if defined(__linux__)
+    guintptr pc = (guintptr)gum_strip_code_pointer(address);
+    if (pc >= cache->start && pc < cache->end &&
+        (expected_path == NULL || peak_target_resolver_module_matches(
+            expected_path, gum_module_get_path(cache->module)))) {
+        storage->owner = cache->pin;
+        return TRUE;
+    }
+#endif
+    gboolean valid = dlopen_interceptor_pin_startup_target_impl(
+        address, expected_path, &storage->handle, cache, storage);
+    storage->owner = storage->handle != NULL ? storage : NULL;
+    return valid;
 }
 
 void

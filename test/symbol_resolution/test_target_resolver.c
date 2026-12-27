@@ -173,6 +173,73 @@ test_batch_scaling(void)
 }
 
 static void
+test_startup_symbol_scope(void)
+{
+#if defined(PEAK_HAVE_STARTUP_SYMBOL_SCOPE)
+    static const char* const selected[] = {
+        "collision",
+        "_ZN9peak_test20local_dynamic_targetEi",
+        "peak_symbol_strong_alias",
+        "peak_symbol_weak_alias",
+        "peak_symbol_missing_dynamic_target",
+        "peak_symbol_missing_startup_target",
+    };
+    gpointer scoped_collision = NULL;
+    gpointer scoped_hidden = NULL;
+    gpointer scoped_strong = NULL;
+    gpointer scoped_weak = NULL;
+    gpointer scoped_missing = (gpointer)1;
+    gpointer scoped_missing_inactive = NULL;
+
+    peak_target_startup_symbols_begin();
+    for (gsize i = 0; i < G_N_ELEMENTS(selected); i++)
+        peak_target_startup_symbols_add(selected[i]);
+
+    expect_true(peak_target_startup_symbol_lookup("collision",
+                                                   &scoped_collision) &&
+                    scoped_collision != NULL &&
+                    scoped_collision == gum_find_function("collision") &&
+                    peak_target_startup_symbol_lookup("collision",
+                                                       &scoped_collision),
+                "cold startup scope preserves Gum's first duplicate-module match");
+    gboolean hidden_lookup = peak_target_startup_symbol_lookup(
+        "_ZN9peak_test20local_dynamic_targetEi", &scoped_hidden);
+    gpointer stock_hidden = gum_find_function(
+        "_ZN9peak_test20local_dynamic_targetEi");
+    expect_true(hidden_lookup && scoped_hidden != NULL &&
+                    scoped_hidden == stock_hidden,
+                "startup scope finds and matches a hidden symtab function");
+    expect_true(peak_target_startup_symbol_lookup("peak_symbol_strong_alias",
+                                                   &scoped_strong) &&
+                    peak_target_startup_symbol_lookup("peak_symbol_weak_alias",
+                                                       &scoped_weak) &&
+                    scoped_strong != NULL && scoped_strong == scoped_weak &&
+                    scoped_strong == gum_find_function("peak_symbol_strong_alias") &&
+                    scoped_weak == gum_find_function("peak_symbol_weak_alias"),
+                "startup scope preserves duplicate alias addresses");
+    expect_true(peak_target_startup_symbol_lookup(
+                    "peak_symbol_missing_dynamic_target", &scoped_missing) &&
+                    scoped_missing == NULL &&
+                    gum_find_function("peak_symbol_missing_dynamic_target") == NULL &&
+                    peak_target_startup_symbol_lookup(
+                        "peak_symbol_missing_startup_target",
+                        &scoped_missing_inactive) &&
+                    scoped_missing_inactive == NULL &&
+                    gum_find_function("peak_symbol_missing_startup_target") == NULL,
+                "registered misses return NULL while the scope is active");
+    expect_true(!peak_target_startup_symbol_lookup(
+                    "peak_symbol_unregistered_startup_target", &scoped_missing),
+                "unregistered names retain the ordinary lookup fallback");
+
+    peak_target_startup_symbols_end();
+    expect_true(!peak_target_startup_symbol_lookup("collision",
+                                                    &scoped_collision) &&
+                    gum_find_function("collision") == scoped_collision,
+                "ordinary Gum lookup resumes after the startup scope ends");
+#endif
+}
+
+static void
 print_symbol_count_stats(gboolean load_rich)
 {
     PeakTargetResolveRequest request = {
@@ -242,6 +309,7 @@ main(int argc, char** argv)
     void* module_b = dlopen(PEAK_TEST_SYMBOL_MODULE_B, RTLD_NOW | RTLD_LOCAL);
     expect_true(module_a != NULL, "load module a");
     expect_true(module_b != NULL, "load module b");
+    test_startup_symbol_scope();
     if (!owned_stable) test_batch_scaling();
     {
         PeakTargetResolveRequest ordinary = {

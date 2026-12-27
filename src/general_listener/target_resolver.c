@@ -17,6 +17,111 @@
 #include <link.h>
 #endif
 
+#ifdef PEAK_HAVE_STARTUP_SYMBOL_SCOPE
+typedef struct {
+    GHashTable* names;
+    GHashTable* paths;
+    gsize remaining;
+    gint64 first_scan;
+} PeakStartupSymbols;
+
+static _Thread_local PeakStartupSymbols* startup_symbols;
+static gboolean peak_target_string_equal(gconstpointer left, gconstpointer right);
+static const char startup_symbol_unresolved;
+
+static gboolean
+peak_target_startup_collect_symbol(const GumElfSymbolDetails* symbol,
+                                   gpointer context)
+{
+    PeakStartupSymbols* scope = context;
+    gpointer name, value;
+    /* A zero-valued first record still wins over subsequent definitions. */
+    if (symbol->type == GUM_ELF_SYMBOL_FUNC && symbol->section != NULL &&
+        g_hash_table_lookup_extended(scope->names, symbol->name, &name, &value) &&
+        value == &startup_symbol_unresolved) {
+        g_hash_table_insert(scope->names, name,
+                             GSIZE_TO_POINTER(symbol->address));
+        scope->remaining--;
+    }
+    return scope->remaining != 0;
+}
+
+static gboolean
+peak_target_startup_collect_module(GumModule* module, gpointer context)
+{
+    PeakStartupSymbols* scope = context;
+    const char* path = gum_module_get_path(module);
+    if (g_hash_table_contains(scope->paths, path))
+        return TRUE;
+    g_hash_table_add(scope->paths, g_strdup(path));
+
+    GumElfModule* image = gum_elf_module_new_from_memory(
+        path, gum_module_get_range(module)->base_address, NULL);
+    if (image != NULL) {
+        gum_elf_module_enumerate_dynamic_symbols(
+            image, peak_target_startup_collect_symbol, scope);
+        if (scope->remaining != 0)
+            gum_elf_module_enumerate_symbols(
+                image, peak_target_startup_collect_symbol, scope);
+        g_object_unref(image);
+    }
+    return scope->remaining != 0;
+}
+
+void
+peak_target_startup_symbols_begin(void)
+{
+    startup_symbols = g_new0(PeakStartupSymbols, 1);
+    startup_symbols->names = g_hash_table_new(g_str_hash, peak_target_string_equal);
+    startup_symbols->paths = g_hash_table_new_full(
+        g_str_hash, peak_target_string_equal, g_free, NULL);
+}
+
+void
+peak_target_startup_symbols_add(const char* name)
+{
+    if (g_hash_table_insert(startup_symbols->names, (gpointer)name,
+                            (gpointer)&startup_symbol_unresolved))
+        startup_symbols->remaining++;
+}
+
+void
+peak_target_startup_symbols_end(void)
+{
+    PeakStartupSymbols* scope = startup_symbols;
+    if (scope != NULL) {
+        startup_symbols = NULL;
+        g_hash_table_unref(scope->names);
+        g_hash_table_unref(scope->paths);
+        g_free(scope);
+    }
+}
+
+gboolean
+peak_target_startup_symbol_lookup(const char* name, gpointer* address)
+{
+    PeakStartupSymbols* scope = startup_symbols;
+    gpointer value;
+    if (scope == NULL ||
+        !g_hash_table_lookup_extended(scope->names, name, NULL, &value))
+        return FALSE;
+
+    if (value == &startup_symbol_unresolved) {
+        /* Refresh unresolved names after Gum's half-second cache window. */
+        gint64 now = g_get_monotonic_time();
+        if (scope->first_scan == 0 || now - scope->first_scan >= 500000) {
+            if (scope->first_scan == 0)
+                scope->first_scan = now;
+            gum_process_enumerate_modules(peak_target_startup_collect_module,
+                                          scope);
+            value = g_hash_table_lookup(scope->names, name);
+        }
+    }
+    *address = value == &startup_symbol_unresolved ? NULL : value;
+    return TRUE;
+}
+#endif
+
 typedef struct {
     gchar* module;
     gchar* symbol;

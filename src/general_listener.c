@@ -1292,6 +1292,11 @@ peak_general_listener_find_function(const char* symbol)
         return NULL;
     }
 
+#ifdef PEAK_HAVE_STARTUP_SYMBOL_SCOPE
+    gpointer scoped_address;
+    if (peak_target_startup_symbol_lookup(symbol, &scoped_address))
+        return scoped_address;
+#endif
 #if defined(PEAK_ATTACH_RUNTIME)
     return dlsym(RTLD_DEFAULT, symbol);
 #elif defined(__APPLE__)
@@ -8257,6 +8262,40 @@ peak_general_listener_support_target(const char* selector,
     return NULL;
 }
 
+#ifdef PEAK_HAVE_STARTUP_SYMBOL_SCOPE
+void
+peak_general_listener_startup_symbols_begin(void)
+{
+    static const char* const support[] = {
+        "pthread_create", "pthread_join", "pthread_detach", "dlopen", "dlclose",
+#ifdef HAVE_MPI
+        "PMPI_Finalize",
+#endif
+    };
+    peak_target_startup_symbols_begin();
+    for (size_t i = 0; i < G_N_ELEMENTS(support); i++)
+        peak_target_startup_symbols_add(support[i]);
+
+    for (size_t i = 0; i < peak_hook_address_count; i++) {
+        const char* selector = peak_hook_strings[i];
+        if (selector == NULL)
+            continue;
+        if (!peak_symbol_should_use_cpp_map(selector))
+            peak_target_startup_symbols_add(selector);
+
+        const char* qualified_name = strchr(selector, '!');
+        const PeakSupportTarget* target = peak_general_listener_support_target(
+            qualified_name != NULL ? qualified_name + 1 : selector, NULL);
+        if (target == NULL)
+            continue;
+        if (qualified_name != NULL)
+            peak_target_startup_symbols_add(target->name);
+        if (target->wrapper != NULL)
+            peak_target_startup_symbols_add(target->wrapper);
+    }
+}
+#endif
+
 #ifdef PEAK_ATTACH_RUNTIME
 static gboolean
 peak_general_listener_collect_startup_module(GumModule* module, gpointer data)
@@ -8479,7 +8518,9 @@ peak_general_listener_attach()
     PeakGumTargetAttachPlan startup_plans[PEAK_GENERAL_CONTROLLER_MAX_BATCH_CANDIDATES];
     size_t startup_count = 0;
 #ifdef PEAK_ATTACH_RUNTIME
-    void** startup_pins = g_new0(void*, peak_hook_address_count);
+    PeakDlopenStartupPin* startup_pins =
+        g_new0(PeakDlopenStartupPin, peak_hook_address_count);
+    PeakDlopenStartupPinCache startup_pin_cache = {0};
 #endif
 #if defined(GUM_PEAK_REDIRECT_RESOLVER_API_VERSION) && \
     defined(GUM_PEAK_MAX_PROLOGUE_SIZE)
@@ -8540,9 +8581,10 @@ peak_general_listener_attach()
             if (candidate != NULL && candidate->address != resolved_hook_address)
                 candidate = NULL;
             const char* expected_path = candidate != NULL ? candidate->module : NULL;
-            gboolean valid = dlopen_interceptor_pin_startup_target(resolved_hook_address,
-                expected_path, &startup_pins[i]);
-            if (valid && startup_pins[i] != NULL && candidate == NULL) {
+            gboolean valid = dlopen_interceptor_pin_startup_target_cached(
+                resolved_hook_address, expected_path, &startup_pins[i],
+                &startup_pin_cache);
+            if (valid && startup_pins[i].owner != NULL && candidate == NULL) {
                 valid = peak_general_listener_find_function(
                     support != NULL ? support->wrapper : peak_hook_strings[i]) ==
                     resolved_hook_address;
@@ -8550,8 +8592,13 @@ peak_general_listener_attach()
             if (!valid) {
                 peak_log_debug("[peak] startup target owner unavailable for %s at %p\n",
                                peak_hook_strings[i], resolved_hook_address);
-                dlopen_interceptor_finish_startup_pin(startup_pins[i], FALSE);
-                startup_pins[i] = NULL;
+                if (startup_pin_cache.pin == &startup_pins[i]) {
+                    g_clear_object(&startup_pin_cache.module);
+                    startup_pin_cache = (PeakDlopenStartupPinCache){0};
+                }
+                dlopen_interceptor_finish_startup_pin(startup_pins[i].handle, FALSE);
+                startup_pins[i].handle = NULL;
+                startup_pins[i].owner = NULL;
                 hook_address[i] = NULL;
                 g_clear_pointer(&peak_demangled_strings[i], g_free);
                 peak_startup_pending_target_count++;
@@ -8651,9 +8698,14 @@ peak_general_listener_attach()
         startup_requests, startup_plans, startup_count,
         startup_attach_can_skip_stop);
 #ifdef PEAK_ATTACH_RUNTIME
+    g_clear_object(&startup_pin_cache.module);
     for (size_t i = 0; i < peak_hook_address_count; i++) {
-        dlopen_interceptor_finish_startup_pin(startup_pins[i],
-                                              array_listener[i] != NULL);
+        if (startup_pins[i].owner != NULL && array_listener[i] != NULL)
+            startup_pins[i].owner->installed = TRUE;
+    }
+    for (size_t i = 0; i < peak_hook_address_count; i++) {
+        dlopen_interceptor_finish_startup_pin(startup_pins[i].handle,
+                                              startup_pins[i].installed);
     }
     g_free(startup_pins);
     peak_general_listener_release_snapshot_pins(snapshot_pins);
