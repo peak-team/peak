@@ -132,10 +132,16 @@ typedef struct {
 typedef struct {
     gboolean valid;
     gboolean safe;
+    gboolean uses_physical_patch;
     PeakDetachStatus status;
     PeakDetachGumSnapshot snapshot;
-    PeakDetachHeldMutation mutation;
 } PeakDetachBatchCandidate;
+
+typedef struct {
+    /* Each candidate is copied into the aggregate before this is reused. */
+    PeakDetachHeldMutation scratch;
+    PeakDetachBatchCandidate candidates[];
+} PeakDetachBatchWorkspace;
 
 #define PEAK_SIGNAL_SLOT_OPEN UINT64_C(1)
 #define PEAK_SIGNAL_SLOT_READER UINT64_C(2)
@@ -2348,6 +2354,46 @@ peak_detach_controller_signal_wake_release_waiters(void)
 #endif
 }
 
+/* The controller owns the slot map. A handler pins its slot through the
+ * wake, so recycling cannot race publication on this futex address. */
+static void
+peak_detach_controller_signal_publish_ack(_Atomic int* word, int epoch)
+{
+#if defined(__linux__)
+    int saved_errno = errno;
+#endif
+
+    atomic_store_explicit(word, epoch, memory_order_release);
+#if defined(__linux__)
+    (void)peak_exec_raw_syscall6(SYS_futex, (long)(uintptr_t)word,
+                                FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
+    errno = saved_errno;
+#endif
+}
+
+static void
+peak_detach_controller_signal_wait_ack(_Atomic int* word)
+{
+#if defined(__linux__)
+    const struct timespec timeout = { .tv_nsec = 1000000 };
+    int saved_errno = errno;
+
+    /* Each slot starts at zero. A concurrent publication before WAIT
+     * changes the word so the controller cannot miss that wake. Keep the
+     * old polling interval for deadline and exited-thread checks. */
+    if (peak_exec_raw_syscall6(SYS_futex, (long)(uintptr_t)word,
+                               FUTEX_WAIT_PRIVATE, 0,
+                               (long)(uintptr_t)&timeout, 0, 0) == -1 &&
+        errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT) {
+        usleep(1000);
+    }
+    errno = saved_errno;
+#else
+    (void)word;
+    usleep(1000);
+#endif
+}
+
 #ifdef PEAK_ENABLE_TEST_HOOKS
 int
 peak_detach_controller_test_signal_wait_sequence(void)
@@ -2413,7 +2459,7 @@ peak_detach_controller_signal_wait_for_release(PeakDetachSignalSlot* slot,
                               rewrite_ok ? 1 : -1,
                               memory_order_release);
     }
-    atomic_store_explicit(&slot->done_epoch, epoch, memory_order_release);
+    peak_detach_controller_signal_publish_ack(&slot->done_epoch, epoch);
     return TRUE;
 }
 
@@ -2804,7 +2850,7 @@ peak_detach_controller_signal_handler(int signo, siginfo_t* info, void* context)
     } else {
         atomic_store_explicit(&slot->pc, 0, memory_order_relaxed);
     }
-    atomic_store_explicit(&slot->arrived_epoch, epoch, memory_order_release);
+    peak_detach_controller_signal_publish_ack(&slot->arrived_epoch, epoch);
 
     (void)peak_detach_controller_signal_wait_for_release(slot,
                                                          epoch,
@@ -3184,7 +3230,7 @@ peak_detach_controller_signal_admit_thread(pid_t tid,
             }
             return FALSE;
         }
-        usleep(1000);
+        peak_detach_controller_signal_wait_ack(&slot->arrived_epoch);
     }
 }
 
@@ -3320,17 +3366,17 @@ peak_detach_controller_signal_release(PeakDetachStatus* status_out)
     double deadline = peak_detach_controller_monotonic_second() +
         ((double)PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS / 1000.0);
     for (;;) {
-        gboolean all_done = TRUE;
+        _Atomic int* pending = NULL;
         for (uint32_t i = 0, count = atomic_load_explicit(&signal_slot_count, memory_order_acquire); i < count; i++) {
             PeakDetachSignalSlot* slot = peak_detach_controller_current_slot_at(i);
             if (peak_detach_controller_signal_slot_active(slot, epoch) &&
                 atomic_load_explicit(&slot->arrived_epoch, memory_order_acquire) == epoch &&
                 atomic_load_explicit(&slot->done_epoch, memory_order_acquire) != epoch) {
-                all_done = FALSE;
+                pending = &slot->done_epoch;
                 break;
             }
         }
-        if (all_done) {
+        if (pending == NULL) {
             gboolean rewrite_ok = TRUE;
             for (uint32_t i = 0, count = atomic_load_explicit(&signal_slot_count, memory_order_acquire); i < count; i++) {
                 PeakDetachSignalSlot* slot = peak_detach_controller_current_slot_at(i);
@@ -3366,7 +3412,7 @@ peak_detach_controller_signal_release(PeakDetachStatus* status_out)
             }
             return FALSE;
         }
-        usleep(1000);
+        peak_detach_controller_signal_wait_ack(pending);
     }
 }
 
@@ -3602,17 +3648,17 @@ peak_detach_controller_signal_stop_threads_impl(PeakDetachHelperThreadSnapshot* 
     double deadline = peak_detach_controller_monotonic_second() +
         ((double)PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS / 1000.0);
     for (;;) {
-        gboolean all_arrived = TRUE;
+        _Atomic int* pending = NULL;
         peak_detach_controller_signal_deactivate_exited_slots(epoch);
         for (uint32_t i = 0, count = atomic_load_explicit(&signal_slot_count, memory_order_acquire); i < count; i++) {
             PeakDetachSignalSlot* slot = peak_detach_controller_current_slot_at(i);
             if (peak_detach_controller_signal_slot_active(slot, epoch) &&
                 atomic_load_explicit(&slot->arrived_epoch, memory_order_acquire) != epoch) {
-                all_arrived = FALSE;
+                pending = &slot->arrived_epoch;
                 break;
             }
         }
-        if (all_arrived) {
+        if (pending == NULL) {
             break;
         }
         if (peak_detach_controller_monotonic_second() >= deadline) {
@@ -3622,7 +3668,7 @@ peak_detach_controller_signal_stop_threads_impl(PeakDetachHelperThreadSnapshot* 
             }
             return FALSE;
         }
-        usleep(1000);
+        peak_detach_controller_signal_wait_ack(pending);
     }
 
     if (!peak_detach_controller_signal_verify_no_unheld_threads(controller_tid,
@@ -3892,6 +3938,7 @@ peak_detach_controller_signal_evacuate(uint32_t instruction_count,
         return FALSE;
     }
 
+    gboolean needs_step = FALSE;
     for (uint32_t i = 0; i < instruction_count; i++) {
         PeakDetachHelperInstruction* instruction = &instructions[i];
         if (instruction->action == PEAK_DETACH_HELPER_INSTRUCTION_SET_PC) {
@@ -3915,6 +3962,7 @@ peak_detach_controller_signal_evacuate(uint32_t instruction_count,
             }
         } else if (instruction->action ==
                    PEAK_DETACH_HELPER_INSTRUCTION_SINGLE_STEP_OUT_OF_RANGE) {
+            needs_step = TRUE;
             if (!peak_detach_controller_signal_breakpoint_can_evac() ||
                 instruction->tid <= 0 || instruction->address == 0 ||
                 instruction->size == 0 ||
@@ -3938,15 +3986,15 @@ peak_detach_controller_signal_evacuate(uint32_t instruction_count,
         }
     }
 
-    double verify_deadline = peak_detach_controller_monotonic_second() +
-        ((double)PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS / 1000.0);
-    if (!peak_detach_controller_signal_verify_no_unheld_threads(
+    /* Only stepping can run a peer before the final pre-write check. */
+    if (needs_step && !peak_detach_controller_signal_verify_no_unheld_threads(
             (pid_t)syscall(SYS_gettid),
             epoch,
             TRUE,
             TRUE,
             "signal-unheld-before-evac",
-            verify_deadline,
+            peak_detach_controller_monotonic_second() +
+                ((double)PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS / 1000.0),
             status_out)) {
         return FALSE;
     }
@@ -3963,7 +4011,7 @@ peak_detach_controller_signal_evacuate(uint32_t instruction_count,
         }
     }
 
-    verify_deadline = peak_detach_controller_monotonic_second() +
+    double verify_deadline = peak_detach_controller_monotonic_second() +
         ((double)PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS / 1000.0);
     if (!peak_detach_controller_signal_verify_no_unheld_threads(
             (pid_t)syscall(SYS_gettid),
@@ -4895,6 +4943,7 @@ peak_detach_controller_classify_stopped_threads(
 
                 PeakDetachHelperInstruction* instruction =
                     &mutation->instructions[mutation->instruction_count++];
+                memset(instruction, 0, sizeof(*instruction));
                 instruction->tid = thread_snapshot->tid;
                 instruction->action = PEAK_DETACH_HELPER_INSTRUCTION_SET_PC;
                 instruction->pc = (uint64_t)(uintptr_t)safe_pc;
@@ -5466,6 +5515,17 @@ peak_detach_controller_warmup_backend(void)
 #endif
 }
 
+#ifdef PEAK_HAVE_GUM_PEAK_PC_API
+static void
+peak_detach_controller_restore_patch_records(
+    const PeakDetachPhysicalPatchRecord* snapshot)
+{
+    if (snapshot != NULL) {
+        memcpy(physical_patch_records, snapshot, sizeof(physical_patch_records));
+    }
+}
+#endif
+
 gboolean
 peak_detach_controller_prepare_hook_mutation_batch_internal(
     const PeakDetachRequest* requests,
@@ -5519,7 +5579,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
     return FALSE;
 #else
     size_t usable_count = request_count;
-    PeakDetachBatchCandidate* candidates;
+    PeakDetachBatchWorkspace* workspace;
     PeakDetachHelperThreadSnapshot snapshots[PEAK_DETACH_HELPER_MAX_THREADS];
     PeakDetachHeldMutation aggregate = { 0 };
     PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
@@ -5530,6 +5590,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
     PeakDetachHoldBackend stop_backend = PEAK_DETACH_HOLD_BACKEND_NONE;
     size_t valid_count = 0;
     size_t safe_count = 0;
+    gboolean attach_only = TRUE;
     gboolean ambiguous_batch = FALSE;
     gboolean creation_gate_active = FALSE;
     gboolean auto_use_signal_backend =
@@ -5543,13 +5604,16 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
         }
     }
 
-    candidates = calloc(usable_count, sizeof(*candidates));
-    if (candidates == NULL) {
+    workspace = calloc(1, sizeof(*workspace) +
+                          usable_count * sizeof(*workspace->candidates));
+    if (workspace == NULL) {
         if (status_out != NULL) {
             *status_out = PEAK_DETACH_STATUS_ERROR;
         }
         return FALSE;
     }
+
+    PeakDetachBatchCandidate* candidates = workspace->candidates;
 
     peak_detach_controller_lock_mutation_guard();
 
@@ -5565,6 +5629,9 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
 
     for (size_t i = 0; i < usable_count; i++) {
         PeakDetachStatus request_status = PEAK_DETACH_STATUS_ERROR;
+
+        if (requests[i].operation != PEAK_DETACH_OPERATION_ATTACH)
+            attach_only = FALSE;
 
         if (!peak_detach_controller_validate_request(&requests[i],
                                                      &request_status)) {
@@ -5703,14 +5770,17 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
         }
     }
 
-    physical_patch_snapshot = malloc(sizeof(physical_patch_records));
-    if (physical_patch_snapshot == NULL) {
-        status = PEAK_DETACH_STATUS_ERROR;
-        goto fail_all_locked;
+    /* Initial attachment does not create or update a detach record. */
+    if (!attach_only) {
+        physical_patch_snapshot = malloc(sizeof(physical_patch_records));
+        if (physical_patch_snapshot == NULL) {
+            status = PEAK_DETACH_STATUS_ERROR;
+            goto fail_all_locked;
+        }
+        memcpy(physical_patch_snapshot,
+               physical_patch_records,
+               sizeof(physical_patch_records));
     }
-    memcpy(physical_patch_snapshot,
-           physical_patch_records,
-           sizeof(physical_patch_records));
 
     peak_detach_controller_begin_thread_creation_gate();
     creation_gate_active = TRUE;
@@ -5748,8 +5818,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
 
     if (stop_backend == PEAK_DETACH_HOLD_BACKEND_SIGNAL &&
         !peak_detach_controller_signal_check_contamination(&status)) {
-        memcpy(physical_patch_records, physical_patch_snapshot,
-               sizeof(physical_patch_records));
+        peak_detach_controller_restore_patch_records(physical_patch_snapshot);
         peak_detach_controller_signal_release_or_fatal(
             "signal batch contamination before mutation");
         peak_detach_controller_note_stop_window_failed();
@@ -5780,7 +5849,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
                 stop_backend,
                 snapshots,
                 snapshot_count,
-                &candidates[i].mutation,
+                &workspace->scratch,
                 &candidate_status)) {
             candidates[i].status = candidate_status;
             results[i].status = candidate_status;
@@ -5789,7 +5858,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
 
         if (!peak_detach_controller_append_candidate_mutation(
                 &aggregate,
-                &candidates[i].mutation,
+                &workspace->scratch,
                 &candidate_status)) {
             ambiguous_batch = TRUE;
             status = candidate_status;
@@ -5797,6 +5866,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
         }
 
         candidates[i].safe = TRUE;
+        candidates[i].uses_physical_patch = workspace->scratch.uses_physical_patch;
         candidates[i].status = PEAK_DETACH_STATUS_SAFE;
         results[i].status = PEAK_DETACH_STATUS_SAFE;
         safe_count++;
@@ -5805,8 +5875,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
     if (ambiguous_batch) {
         PeakDetachStatus resume_status = PEAK_DETACH_STATUS_ERROR;
 
-        memcpy(physical_patch_records, physical_patch_snapshot,
-               sizeof(physical_patch_records));
+        peak_detach_controller_restore_patch_records(physical_patch_snapshot);
         if (!peak_detach_controller_resume_backend(stop_backend, &resume_status)) {
             peak_detach_controller_mark_helper_fatal("batch classify abort",
                                                      resume_status);
@@ -5833,8 +5902,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
     if (safe_count == 0) {
         PeakDetachStatus resume_status = PEAK_DETACH_STATUS_ERROR;
 
-        memcpy(physical_patch_records, physical_patch_snapshot,
-               sizeof(physical_patch_records));
+        peak_detach_controller_restore_patch_records(physical_patch_snapshot);
         if (!peak_detach_controller_resume_backend(stop_backend, &resume_status)) {
             peak_detach_controller_mark_helper_fatal("batch classify retry",
                                                      resume_status);
@@ -5853,8 +5921,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
                                                  aggregate.instruction_count,
                                                  aggregate.instructions,
                                                  &status)) {
-        memcpy(physical_patch_records, physical_patch_snapshot,
-               sizeof(physical_patch_records));
+        peak_detach_controller_restore_patch_records(physical_patch_snapshot);
         if (stop_backend == PEAK_DETACH_HOLD_BACKEND_SIGNAL) {
             peak_detach_controller_signal_release_or_fatal("signal batch evacuate abort");
         }
@@ -5874,8 +5941,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
 
     if (stop_backend == PEAK_DETACH_HOLD_BACKEND_SIGNAL &&
         !peak_detach_controller_signal_check_contamination(&status)) {
-        memcpy(physical_patch_records, physical_patch_snapshot,
-               sizeof(physical_patch_records));
+        peak_detach_controller_restore_patch_records(physical_patch_snapshot);
         peak_detach_controller_signal_release_or_fatal(
             "signal batch contamination before mutation");
         peak_detach_controller_note_stop_window_failed();
@@ -5908,7 +5974,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
         if (candidates[i].safe) {
             results[i].prepared = TRUE;
             results[i].uses_physical_patch =
-                candidates[i].mutation.uses_physical_patch;
+                candidates[i].uses_physical_patch;
         }
     }
 
@@ -5921,10 +5987,10 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
     peak_detach_controller_unlock_mutation_guard();
 #ifdef PEAK_ATTACH_RUNTIME
     attach_deferred_snapshot = physical_patch_snapshot;
-    attach_deferred_candidates = candidates;
+    attach_deferred_candidates = workspace;
 #else
     free(physical_patch_snapshot);
-    free(candidates);
+    free(workspace);
 #endif
     return TRUE;
 
@@ -5944,7 +6010,7 @@ fail_without_stop_locked:
     }
     peak_detach_controller_unlock_mutation_guard();
     free(physical_patch_snapshot);
-    free(candidates);
+    free(workspace);
     return FALSE;
 
 fail_without_resume_locked:
@@ -5957,7 +6023,7 @@ fail_without_resume_locked:
     }
     peak_detach_controller_unlock_mutation_guard();
     free(physical_patch_snapshot);
-    free(candidates);
+    free(workspace);
     return FALSE;
 
 fail_unlocked_after_resume:
@@ -5970,7 +6036,7 @@ fail_unlocked_after_resume:
     }
     peak_detach_controller_unlock_mutation_guard();
     free(physical_patch_snapshot);
-    free(candidates);
+    free(workspace);
     return FALSE;
 #endif
 }
