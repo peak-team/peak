@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__linux__)
@@ -218,6 +219,49 @@ peak_general_listener_support_attach_target_is_supported(const char* symbol_name
     (void)symbol_name;
     (void)address;
     return TRUE;
+}
+
+gboolean
+peak_general_listener_startup_patch_fits(gconstpointer lower, gsize distance)
+{
+#if defined(GUM_PEAK_MAX_PROLOGUE_SIZE)
+    if (distance >= GUM_PEAK_MAX_PROLOGUE_SIZE)
+        return TRUE;
+#endif
+    if (lower == NULL || distance < 16)
+        return FALSE;
+
+#if defined(__linux__) && defined(__aarch64__)
+    /* Arm64's ordinary redirects use at most four fixed-width instructions. */
+    return (((uintptr_t)lower | distance) & 3) == 0;
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__amd64__)) && \
+      defined(GUM_PEAK_REDIRECT_RESOLVER_API_VERSION)
+    /* The largest ordinary x86-64 redirect is 16 bytes. Gum rounds up to
+     * the end of the last instruction it relocates. */
+    gsize available = 0;
+    guint8* bytes = gum_memory_read(lower, distance, &available);
+    gboolean fits = FALSE;
+    if (bytes != NULL && available == distance) {
+        csh handle;
+        cs_arch_register_x86();
+        if (cs_open(CS_ARCH_X86, CS_MODE_64, &handle) == CS_ERR_OK) {
+            cs_insn* instructions = NULL;
+            size_t count = cs_disasm(handle, bytes, available, (uintptr_t)lower,
+                                     0, &instructions);
+            if (count != 0) {
+                const cs_insn* last = &instructions[count - 1];
+                guint64 span = last->address - (uintptr_t)lower + last->size;
+                fits = span >= 16 && span <= distance;
+                cs_free(instructions, count);
+            }
+            cs_close(&handle);
+        }
+    }
+    g_free(bytes);
+    return fits;
+#else
+    return FALSE;
+#endif
 }
 
 gboolean

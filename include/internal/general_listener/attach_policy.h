@@ -39,6 +39,15 @@ gboolean peak_general_listener_support_attach_target_is_supported(
     gpointer address);
 
 /**
+ * Checks whether an ordinary startup redirect fits before the next entry.
+ *
+ * The caller checks that both entries are canonical and keeps the full
+ * stopped-PC guards.
+ */
+gboolean peak_general_listener_startup_patch_fits(gconstpointer lower,
+                                                  gsize distance);
+
+/**
  * Returns whether startup attach can avoid stopping peer threads.
  *
  * Failure to inspect `/proc/self/task` is conservative and returns FALSE.

@@ -8062,6 +8062,38 @@ peak_general_listener_initial_attach_one(PeakDetachRequest request,
     peak_general_listener_publish_initial_attach(&request, attach_status);
 }
 
+#if defined(GUM_PEAK_REDIRECT_RESOLVER_API_VERSION) && \
+    defined(GUM_PEAK_MAX_PROLOGUE_SIZE) && defined(__linux__) && \
+    (defined(__x86_64__) || defined(__amd64__)) && !defined(PEAK_ATTACH_RUNTIME)
+#define PEAK_STARTUP_PATCH_CHECK_UNDER_STOP 1
+static gboolean
+peak_general_listener_initial_attach_batch_ranges_still_disjoint(
+    const PeakDetachRequest* requests, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t first = (uintptr_t)requests[i].function_address;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t second = (uintptr_t)requests[j].function_address;
+            uintptr_t lower = MIN(first, second);
+            uintptr_t distance = MAX(first, second) - lower;
+            if (distance < GUM_PEAK_MAX_PROLOGUE_SIZE) {
+                gpointer canonical = NULL;
+                if (!gum_interceptor_peak_resolve_redirect_chain(
+                        interceptor, (gpointer)first, &canonical) ||
+                    canonical != (gpointer)first ||
+                    !gum_interceptor_peak_resolve_redirect_chain(
+                        interceptor, (gpointer)second, &canonical) ||
+                    canonical != (gpointer)second ||
+                    !peak_general_listener_startup_patch_fits(
+                        (gconstpointer)lower, distance))
+                    return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+#endif
+
 static void
 peak_general_listener_initial_attach_batch(
     const PeakDetachRequest* requests, const PeakGumTargetAttachPlan* plans,
@@ -8082,7 +8114,16 @@ peak_general_listener_initial_attach_batch(
     peak_gum_module_mutation_begin();
     (void)peak_detach_controller_prepare_hook_mutation_batch(
         requests, count, results, &prepared, &status);
-    if (prepared != count) {
+    gboolean ranges_safe = TRUE;
+#ifdef PEAK_STARTUP_PATCH_CHECK_UNDER_STOP
+    /* Direct Gum attach has no staged bytes, so check instruction bounds
+     * after stopping peers and before allowing a close pair to be patched. */
+    if (prepared == count)
+        ranges_safe =
+            peak_general_listener_initial_attach_batch_ranges_still_disjoint(
+                requests, count);
+#endif
+    if (prepared != count || !ranges_safe) {
         /* Preserve singleton validation and target order when a batch cannot
          * prove every candidate safe in the same STOP window. */
         if (prepared &&
@@ -8138,10 +8179,19 @@ peak_general_listener_initial_attach_can_batch(
         return FALSE;
     for (size_t i = 0; i < count; ++i) {
         uintptr_t prior = (uintptr_t)pending[i].function_address;
-        /* An overlapping patch can change the target bytes and redirect plan. */
         uintptr_t distance = target < prior ? prior - target : target - prior;
-        if (distance < GUM_PEAK_MAX_PROLOGUE_SIZE)
-            return FALSE;
+        if (distance < GUM_PEAK_MAX_PROLOGUE_SIZE) {
+            /* Keep the 32-byte stopped-PC guard. The patch itself can use a
+             * tighter bound on these pinned Linux Gum backends. */
+#ifdef PEAK_STARTUP_PATCH_CHECK_UNDER_STOP
+            if (distance < 16)
+                return FALSE;
+#else
+            if (!peak_general_listener_startup_patch_fits(
+                    (gconstpointer)MIN(target, prior), distance))
+                return FALSE;
+#endif
+        }
     }
     return TRUE;
 }
