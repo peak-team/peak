@@ -1,6 +1,7 @@
 """Startup hooks retain the correct owners after both plugins close."""
 import csv
 import os
+import platform
 from pathlib import Path
 import select
 import shutil
@@ -23,7 +24,11 @@ with tempfile.TemporaryDirectory(prefix="peak-attach-module-") as dirname:
         (other, "peak_attach_plugin_target"),
         (library, "peak_attach_plugin_last"),
     ]
-    selectors = ",".join(f"{owner}!{symbol}" for owner, symbol in targets)
+    requested = targets.copy()
+    check_skipped = platform.machine() == "x86_64"
+    if check_skipped:
+        requested.insert(2, (other, "peak_attach_plugin_short"))
+    selectors = ",".join(f"{owner}!{symbol}" for owner, symbol in requested)
     with (root / "fixture.log").open("w+") as log:
         target = subprocess.Popen([fixture, library, str(other)], env=env, stdout=subprocess.PIPE,
                                   stderr=log, stdin=subprocess.PIPE,
@@ -47,6 +52,9 @@ with tempfile.TemporaryDirectory(prefix="peak-attach-module-") as dirname:
                     except subprocess.TimeoutExpired:
                         os.killpg(cli.pid, signal.SIGKILL)
                         cli.wait(timeout=5)
+            if check_skipped:
+                log.seek(0)
+                assert "4 installed, 0 pending, 1 skipped" in log.read()
             target.stdin.write(b"Q")
             target.stdin.flush()
             assert target.wait(timeout=10) == 0
