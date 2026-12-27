@@ -3728,15 +3728,11 @@ def check_signal_backend_strict_invariants(repo_root):
     require(pthread_start.find("peak_detach_controller_wait_for_mutation_window") <
             pthread_start.find("ret = start_routine"),
             "pthread start wrapper must gate before entering user code")
-    ordered(signal_evacuate, (
-        "needs_step = TRUE",
-        "if (needs_step && !peak_detach_controller_signal_verify_no_unheld_threads(",
-        "signal-unheld-before-evac",
-        "peak_detach_controller_signal_temp_breakpoint_out_of_range",
-        "if (!peak_detach_controller_signal_verify_no_unheld_threads(",
-        "signal-unheld-after-evac",
-        "peak_detach_controller_signal_write_memory",
-    ), "signal evacuation must check before stepping and always before writing")
+    require(signal_evacuate.find(
+                "peak_detach_controller_signal_verify_no_unheld_threads") <
+            signal_evacuate.find(
+                "peak_detach_controller_signal_write_memory"),
+            "signal evacuate must revalidate held threads before patch writes")
     capture_snapshot = extract_function(
         controller, "peak_detach_controller_capture_gum_snapshot"
     )

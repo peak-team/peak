@@ -293,6 +293,22 @@ peak_attach_prepare_stages(const PeakDetachRequest* requests, size_t count)
 #endif
 
 static PeakDetachHeldMutation held_mutation = { 0 };
+
+static void
+peak_detach_controller_clear_held_mutation(void)
+{
+    /* Instructions beyond instruction_count are unused. */
+    held_mutation.active = FALSE;
+    held_mutation.uses_physical_patch = FALSE;
+    held_mutation.mutates_entry_bytes = FALSE;
+    held_mutation.mutates_gum_metadata = FALSE;
+    held_mutation.frees_listener_state = FALSE;
+    held_mutation.requires_target_entry_idle = FALSE;
+    held_mutation.operation = PEAK_DETACH_OPERATION_ATTACH;
+    held_mutation.backend = PEAK_DETACH_HOLD_BACKEND_NONE;
+    held_mutation.instruction_count = 0;
+}
+
 static PeakDetachPhysicalPatchRecord physical_patch_records[PEAK_DETACH_MAX_PHYSICAL_PATCH_RECORDS];
 /* Coordinator-only, protected by the mutation guard. */
 static gboolean signal_forward_effect_started;
@@ -654,7 +670,7 @@ peak_detach_controller_atfork_child(void)
     helper_pid = -1;
     helper_owner_pid = -1;
     helper_state_fatal = FALSE;
-    held_mutation = (PeakDetachHeldMutation){ 0 };
+    peak_detach_controller_clear_held_mutation();
     /* The child abandons the parent's mutation transaction. Receipt and tagged
      * frame cleanup below still preserve the surviving caller's reader debt. */
     signal_forward_effect_started = FALSE;
@@ -701,7 +717,7 @@ peak_detach_controller_reset_inherited_helper_if_needed(void)
         helper_pid = -1;
         helper_owner_pid = -1;
         helper_state_fatal = FALSE;
-        held_mutation = (PeakDetachHeldMutation){ 0 };
+        peak_detach_controller_clear_held_mutation();
         memset(physical_patch_records, 0, sizeof(physical_patch_records));
     }
 }
@@ -3938,7 +3954,6 @@ peak_detach_controller_signal_evacuate(uint32_t instruction_count,
         return FALSE;
     }
 
-    gboolean needs_step = FALSE;
     for (uint32_t i = 0; i < instruction_count; i++) {
         PeakDetachHelperInstruction* instruction = &instructions[i];
         if (instruction->action == PEAK_DETACH_HELPER_INSTRUCTION_SET_PC) {
@@ -3962,7 +3977,6 @@ peak_detach_controller_signal_evacuate(uint32_t instruction_count,
             }
         } else if (instruction->action ==
                    PEAK_DETACH_HELPER_INSTRUCTION_SINGLE_STEP_OUT_OF_RANGE) {
-            needs_step = TRUE;
             if (!peak_detach_controller_signal_breakpoint_can_evac() ||
                 instruction->tid <= 0 || instruction->address == 0 ||
                 instruction->size == 0 ||
@@ -3986,15 +4000,15 @@ peak_detach_controller_signal_evacuate(uint32_t instruction_count,
         }
     }
 
-    /* Only stepping can run a peer before the final pre-write check. */
-    if (needs_step && !peak_detach_controller_signal_verify_no_unheld_threads(
+    double verify_deadline = peak_detach_controller_monotonic_second() +
+        ((double)PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS / 1000.0);
+    if (!peak_detach_controller_signal_verify_no_unheld_threads(
             (pid_t)syscall(SYS_gettid),
             epoch,
             TRUE,
             TRUE,
             "signal-unheld-before-evac",
-            peak_detach_controller_monotonic_second() +
-                ((double)PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS / 1000.0),
+            verify_deadline,
             status_out)) {
         return FALSE;
     }
@@ -4011,7 +4025,7 @@ peak_detach_controller_signal_evacuate(uint32_t instruction_count,
         }
     }
 
-    double verify_deadline = peak_detach_controller_monotonic_second() +
+    verify_deadline = peak_detach_controller_monotonic_second() +
         ((double)PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS / 1000.0);
     if (!peak_detach_controller_signal_verify_no_unheld_threads(
             (pid_t)syscall(SYS_gettid),
@@ -5334,7 +5348,7 @@ peak_detach_controller_prepare_hook_mutation_internal(const PeakDetachRequest* r
         peak_detach_controller_note_stop_window_failed();
         if (creation_gate_active)
             peak_detach_controller_end_thread_creation_gate();
-        held_mutation = (PeakDetachHeldMutation){0};
+        peak_detach_controller_clear_held_mutation();
         if (status_out != NULL)
             *status_out = PEAK_DETACH_STATUS_UNSUPPORTED;
         peak_detach_controller_unlock_mutation_guard();
@@ -5396,7 +5410,7 @@ peak_detach_controller_prepare_hook_mutation_internal(const PeakDetachRequest* r
             peak_detach_controller_end_thread_creation_gate();
             creation_gate_active = FALSE;
         }
-        held_mutation = (PeakDetachHeldMutation){ 0 };
+        peak_detach_controller_clear_held_mutation();
         if (status_out != NULL) {
             *status_out = status;
         }
@@ -5412,7 +5426,7 @@ peak_detach_controller_prepare_hook_mutation_internal(const PeakDetachRequest* r
         peak_detach_controller_note_stop_window_failed();
         if (creation_gate_active)
             peak_detach_controller_end_thread_creation_gate();
-        held_mutation = (PeakDetachHeldMutation){0};
+        peak_detach_controller_clear_held_mutation();
         if (status_out != NULL)
             *status_out = PEAK_DETACH_STATUS_UNSUPPORTED;
         peak_detach_controller_unlock_mutation_guard();
@@ -5581,7 +5595,6 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
     size_t usable_count = request_count;
     PeakDetachBatchWorkspace* workspace;
     PeakDetachHelperThreadSnapshot snapshots[PEAK_DETACH_HELPER_MAX_THREADS];
-    PeakDetachHeldMutation aggregate = { 0 };
     PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
     PeakDetachPhysicalPatchRecord* physical_patch_snapshot = NULL;
     uint32_t snapshot_count = 0;
@@ -5826,7 +5839,6 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
             peak_detach_controller_end_thread_creation_gate();
             creation_gate_active = FALSE;
         }
-        held_mutation = (PeakDetachHeldMutation){0};
         status = PEAK_DETACH_STATUS_UNSUPPORTED;
         safe_count = 0;
         for (size_t i = 0; i < usable_count; i++) {
@@ -5834,8 +5846,10 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
             results[i].prepared = FALSE;
             results[i].uses_physical_patch = FALSE;
         }
-        goto fail_without_resume_locked;
+        goto fail_after_stop_locked;
     }
+    /* Assemble in the inactive mutation slot while holding the mutation guard. */
+    peak_detach_controller_clear_held_mutation();
     for (size_t i = 0; i < usable_count; i++) {
         PeakDetachStatus candidate_status = PEAK_DETACH_STATUS_ERROR;
 
@@ -5857,7 +5871,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
         }
 
         if (!peak_detach_controller_append_candidate_mutation(
-                &aggregate,
+                &held_mutation,
                 &workspace->scratch,
                 &candidate_status)) {
             ambiguous_batch = TRUE;
@@ -5892,7 +5906,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
                 results[i].status = status;
             }
         }
-        goto fail_unlocked_after_resume;
+        goto fail_after_stop_locked;
     }
 
 #ifdef PEAK_ATTACH_RUNTIME
@@ -5913,13 +5927,13 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
             creation_gate_active = FALSE;
         }
         status = PEAK_DETACH_STATUS_CLASSIFY_FAILED;
-        goto fail_unlocked_after_resume;
+        goto fail_after_stop_locked;
     }
 
-    if (aggregate.instruction_count > 0 &&
+    if (held_mutation.instruction_count > 0 &&
         !peak_detach_controller_evacuate_backend(stop_backend,
-                                                 aggregate.instruction_count,
-                                                 aggregate.instructions,
+                                                 held_mutation.instruction_count,
+                                                 held_mutation.instructions,
                                                  &status)) {
         peak_detach_controller_restore_patch_records(physical_patch_snapshot);
         if (stop_backend == PEAK_DETACH_HOLD_BACKEND_SIGNAL) {
@@ -5930,13 +5944,12 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
             peak_detach_controller_end_thread_creation_gate();
             creation_gate_active = FALSE;
         }
-        held_mutation = (PeakDetachHeldMutation){ 0 };
         for (size_t i = 0; i < usable_count; i++) {
             if (candidates[i].safe) {
                 results[i].status = status;
             }
         }
-        goto fail_without_resume_locked;
+        goto fail_after_stop_locked;
     }
 
     if (stop_backend == PEAK_DETACH_HOLD_BACKEND_SIGNAL &&
@@ -5949,7 +5962,6 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
             peak_detach_controller_end_thread_creation_gate();
             creation_gate_active = FALSE;
         }
-        held_mutation = (PeakDetachHeldMutation){0};
         status = PEAK_DETACH_STATUS_UNSUPPORTED;
         safe_count = 0;
         for (size_t i = 0; i < usable_count; i++) {
@@ -5957,17 +5969,16 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
             results[i].prepared = FALSE;
             results[i].uses_physical_patch = FALSE;
         }
-        goto fail_without_resume_locked;
+        goto fail_after_stop_locked;
     }
     /* Permission may let the caller mutate code even with no evacuation.
      * From this point contamination cannot use the unchanged-state refusal. */
     if (stop_backend == PEAK_DETACH_HOLD_BACKEND_SIGNAL)
         signal_forward_effect_started = TRUE;
-    aggregate.instruction_count = 0;
-    aggregate.active = TRUE;
-    aggregate.operation = PEAK_DETACH_OPERATION_DETACH;
-    aggregate.backend = stop_backend;
-    held_mutation = aggregate;
+    held_mutation.instruction_count = 0;
+    held_mutation.operation = PEAK_DETACH_OPERATION_DETACH;
+    held_mutation.backend = stop_backend;
+    held_mutation.active = TRUE;
     peak_signal_policy_push_migration_disabled();
 
     for (size_t i = 0; i < usable_count; i++) {
@@ -6013,31 +6024,9 @@ fail_without_stop_locked:
     free(workspace);
     return FALSE;
 
-fail_without_resume_locked:
-    if (creation_gate_active) {
-        peak_detach_controller_end_thread_creation_gate();
-        creation_gate_active = FALSE;
-    }
-    if (status_out != NULL) {
-        *status_out = status;
-    }
-    peak_detach_controller_unlock_mutation_guard();
-    free(physical_patch_snapshot);
-    free(workspace);
-    return FALSE;
-
-fail_unlocked_after_resume:
-    if (creation_gate_active) {
-        peak_detach_controller_end_thread_creation_gate();
-        creation_gate_active = FALSE;
-    }
-    if (status_out != NULL) {
-        *status_out = status;
-    }
-    peak_detach_controller_unlock_mutation_guard();
-    free(physical_patch_snapshot);
-    free(workspace);
-    return FALSE;
+fail_after_stop_locked:
+    peak_detach_controller_clear_held_mutation();
+    goto fail_without_stop_locked;
 #endif
 }
 
@@ -6342,15 +6331,7 @@ peak_detach_controller_finish_hook_mutation(const PeakDetachRequest* request,
 #ifdef PEAK_ATTACH_RUNTIME
         peak_attach_finish_stages(TRUE);
 #endif
-        held_mutation.active = FALSE;
-        held_mutation.uses_physical_patch = FALSE;
-        held_mutation.mutates_entry_bytes = FALSE;
-        held_mutation.mutates_gum_metadata = FALSE;
-        held_mutation.frees_listener_state = FALSE;
-        held_mutation.requires_target_entry_idle = FALSE;
-        held_mutation.operation = PEAK_DETACH_OPERATION_ATTACH;
-        held_mutation.backend = PEAK_DETACH_HOLD_BACKEND_NONE;
-        held_mutation.instruction_count = 0;
+        peak_detach_controller_clear_held_mutation();
         peak_signal_policy_pop_migration_disabled();
     }
 

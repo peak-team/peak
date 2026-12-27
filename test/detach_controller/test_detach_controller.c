@@ -25,6 +25,7 @@
 #include <time.h>
 #include <poll.h>
 #if defined(__linux__)
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #endif
 
@@ -1371,6 +1372,28 @@ run_fake_helper_batch_attach(void)
         unlink(log_template);
         return EXIT_FAILURE;
     }
+
+#if defined(__linux__)
+    const rlim_t stack_limit = 256 * 1024;
+    struct rlimit stack;
+    if (getrlimit(RLIMIT_STACK, &stack) != 0) {
+        perror("getrlimit");
+        unlink(log_template);
+        return EXIT_FAILURE;
+    }
+
+    /* Start the helper before lowering the controller's stack limit. */
+    peak_detach_controller_warmup_backend();
+    if (stack.rlim_cur > stack_limit) {
+        stack.rlim_cur = stack_limit;
+        if (setrlimit(RLIMIT_STACK, &stack) != 0) {
+            perror("setrlimit");
+            peak_detach_controller_shutdown_helper(&status);
+            unlink(log_template);
+            return EXIT_FAILURE;
+        }
+    }
+#endif
 
     gum_init_embedded();
     interceptor = gum_interceptor_obtain();
