@@ -133,7 +133,6 @@ typedef struct {
     gboolean valid;
     gboolean safe;
     gboolean uses_physical_patch;
-    PeakDetachStatus status;
     PeakDetachGumSnapshot snapshot;
 } PeakDetachBatchCandidate;
 
@@ -5663,7 +5662,6 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
         }
 
         candidates[i].valid = TRUE;
-        candidates[i].status = PEAK_DETACH_STATUS_SAFE;
         results[i].status = PEAK_DETACH_STATUS_SAFE;
     }
 
@@ -5707,9 +5705,8 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
         }
         if (!peak_detach_controller_capture_gum_snapshot(&requests[i],
                                                          &candidates[i].snapshot,
-                                                         &candidates[i].status)) {
+                                                         &results[i].status)) {
             candidates[i].valid = FALSE;
-            results[i].status = candidates[i].status;
             continue;
         }
         valid_count++;
@@ -5865,7 +5862,6 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
                 snapshot_count,
                 &workspace->scratch,
                 &candidate_status)) {
-            candidates[i].status = candidate_status;
             results[i].status = candidate_status;
             continue;
         }
@@ -5881,7 +5877,6 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
 
         candidates[i].safe = TRUE;
         candidates[i].uses_physical_patch = workspace->scratch.uses_physical_patch;
-        candidates[i].status = PEAK_DETACH_STATUS_SAFE;
         results[i].status = PEAK_DETACH_STATUS_SAFE;
         safe_count++;
     }
