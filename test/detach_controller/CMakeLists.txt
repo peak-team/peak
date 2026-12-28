@@ -16,6 +16,7 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
     ${PROJECT_SOURCE_DIR}/src/general_listener/attach_policy.c
     ${PROJECT_SOURCE_DIR}/src/general_listener/target_resolver.c
     ${PROJECT_SOURCE_DIR}/src/general_listener/exec_checkpoint_writer.c
+    ${PROJECT_SOURCE_DIR}/src/general_listener/fork_profile.c
     ${PROJECT_SOURCE_DIR}/src/general_listener/output_identity.c
     ${PROJECT_SOURCE_DIR}/src/general_listener/report_formatter.c
     ${PROJECT_SOURCE_DIR}/src/general_listener/report_maxima.c
@@ -196,9 +197,16 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND TARGET peak_detach_helper)
   )
   set_tests_properties(test_detach_controller_strict_helper_default_lookup
     PROPERTIES
-      ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict"
+      ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict;PEAK_DETACH_BACKEND=helper;PEAK_DETACH_HELPER="
       SKIP_RETURN_CODE 77
   )
+
+  add_test(NAME test_detach_controller_auto_unavailable_signal
+    COMMAND test_detach_controller strict-helper-empty)
+  set_tests_properties(test_detach_controller_auto_unavailable_signal
+    PROPERTIES
+      ENVIRONMENT "PEAK_DETACH_BACKEND=auto;PEAK_DETACH_HELPER=;PEAK_DETACH_SIGNAL=invalid;PEAK_TEST_PTRACE_SCOPE=0"
+      SKIP_RETURN_CODE 77)
 
   add_test(NAME test_detach_controller_strict_helper_stale_caller
     COMMAND test_detach_controller strict-helper-stale-caller

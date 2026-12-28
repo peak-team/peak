@@ -75,6 +75,60 @@ Checkpoint CSV rows count completed calls only and omit calls that are still in 
 
 ## Forked Children and Internal Helpers
 
+### CPU workers that continue after fork
+
+Linux x86-64 and Arm64 preload counts calls to inherited, installed CPU
+targets in a separate process-local table. The parent retains its own
+counts. The child starts at zero, including after nested forks. A return
+from a call entered before the fork does not count as a new child call.
+An entry that was already physically detached in the parent has no
+interceptor in the child. This does not recreate a parent's MPI, CUDA,
+memory, JIT, loader or patch controller in the child.
+
+By default a child counts calls without starting a thread. For workers
+that continue computing in a normal threaded environment, request their
+own timing heartbeat before launching the application.
+
+```sh
+PEAK_FORK_HEARTBEAT=1 PEAK_HEARTBEAT_INTERVAL=0.1 \
+PEAK_TARGET_FILE=targets.txt LD_PRELOAD=/path/to/libpeak.so ./application
+```
+
+Only select this mode when the child can use pthreads and the C runtime.
+In particular a child restricted to async-signal-safe operations until
+exec must keep it off. The child creates a private heartbeat on the
+first profiled call, outside the fork handler. Each heartbeat uses the
+previous interval's call count, calibrated callback time and global
+target ratio to choose a power-of-two timing stride. The first call of
+each function is timed. Every observed entry is counted even when its
+duration is not measured. Setting the interval to zero with child timing
+enabled times every call without a worker. The child does not patch code
+using inherited controller locks. Entry and counting costs remain even at
+the largest stride, so the ratio cannot guarantee a wall-clock bound.
+
+A root report identifies the family directory in the text output and in
+the CSV metadata row `PEAK_FORK_REPORT_DIRECTORY=<absolute path>`. Each
+reporting descendant writes `fork-<parent pid>-<pid>-<start ns>.csv`
+under that directory, even for fixed parent filename templates. Only
+children with observed calls produce files. The location is reserved
+on fork and may be empty or absent while descendants run, after a failed
+fork or when all children immediately exec. Return from `main`, `exit`,
+`_exit` and `_Exit` publish the child's observed counts at process exit.
+Direct kernel termination, fatal signals and exec without such an exit do
+not publish a final child file. Quiesce worker threads before exit for a
+complete snapshot. The directory is shared by descendants, and the two
+PID fields identify immediate parentage.
+
+| Child CSV field | Meaning |
+| --- | --- |
+| `function`, `count` | Startup selector and observed entries in this process |
+| `timed_calls`, `timed_total_ns` | Completed timed calls and summed inclusive nanoseconds for those samples only |
+| `fork_parent_pid`, `pid` | PID of the forking process and PID of the reporting child |
+| `heartbeat_ticks` | Completed sampling intervals |
+| `heartbeat_status` | 0 disabled, 1 started, 2 thread creation failed. A short worker can finish before the first tick |
+
+### Exec and helper boundaries
+
 After `fork()` or `vfork()`, PEAK uses a bounded, allocation-free child path
 before the subsequent exec. It does not run the normal checkpoint or mutate
 shared runtime state there. If it cannot safely inspect or construct the child

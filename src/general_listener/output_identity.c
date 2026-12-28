@@ -40,6 +40,9 @@ static char peak_output_checkpoint_prefix[PATH_MAX];
 static _Atomic unsigned int peak_output_checkpoint_prefix_length;
 static _Atomic int peak_output_checkpoint_state;
 static pthread_once_t peak_output_checkpoint_once = PTHREAD_ONCE_INIT;
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+static char peak_output_fork_directory[PATH_MAX];
+#endif
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "exec checkpoint state requires lock-free atomics");
 
@@ -194,6 +197,62 @@ peak_output_identity_checkpoint_path(char* out,
     return PEAK_OUTPUT_CHECKPOINT_READY;
 }
 
+static _Atomic int peak_output_fork_parent;
+
+void
+peak_output_identity_note_fork_parent(void)
+{
+    atomic_store_explicit(&peak_output_fork_parent, 1, memory_order_relaxed);
+}
+
+bool
+peak_output_identity_has_fork_children(void)
+{
+    return atomic_load_explicit(&peak_output_fork_parent, memory_order_relaxed) != 0;
+}
+
+static void
+peak_output_identity_prepare_fork_directory(const char* report_path)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    char cwd[PATH_MAX];
+    const char* parent = "";
+    const char* slash = strrchr(report_path, '/');
+    int length;
+
+    if (report_path[0] != '/') {
+        if (getcwd(cwd, sizeof(cwd)) == NULL)
+            return;
+        parent = cwd;
+    }
+    length = snprintf(peak_output_fork_directory,
+                      sizeof(peak_output_fork_directory),
+                      "%s%s%.*s.peak-forks-%ld-%016llx",
+                      parent, parent[0] != '\0' && strcmp(parent, "/") != 0 ? "/" : "",
+                      slash != NULL ? (int)(slash - report_path + 1) : 0,
+                      report_path, (long)getpid(),
+                      (unsigned long long)peak_output_session);
+    if (length < 0 || (size_t)length >= sizeof(peak_output_fork_directory))
+        peak_output_fork_directory[0] = '\0';
+#else
+    (void)report_path;
+#endif
+}
+
+const char*
+peak_output_identity_fork_directory(void)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    if (atomic_load_explicit(&peak_output_checkpoint_state,
+                             memory_order_acquire) ==
+            PEAK_OUTPUT_CHECKPOINT_READY_STATE &&
+        peak_output_fork_directory[0] != '\0') {
+        return peak_output_fork_directory;
+    }
+#endif
+    return NULL;
+}
+
 static void
 peak_output_identity_checkpoint_once(void)
 {
@@ -238,6 +297,7 @@ peak_output_identity_checkpoint_once(void)
     }
     memcpy(peak_output_checkpoint_prefix, final_path, length);
     peak_output_checkpoint_prefix[length] = '\0';
+    peak_output_identity_prepare_fork_directory(final_path);
     atomic_store_explicit(&peak_output_checkpoint_prefix_length, (unsigned int)length,
                           memory_order_release);
     atomic_store_explicit(&peak_output_checkpoint_state,
