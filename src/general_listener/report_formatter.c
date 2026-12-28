@@ -613,6 +613,13 @@ peak_report_formatter_has_csv_output(const PeakReportSnapshot* snapshot)
     return false;
 }
 
+static const char*
+peak_report_formatter_fork_report_directory(void)
+{
+    return peak_output_identity_has_fork_children()
+        ? peak_output_identity_fork_directory() : NULL;
+}
+
 static char*
 peak_report_formatter_truncate_name(const char* name,
                                     int max_length,
@@ -796,11 +803,14 @@ peak_report_formatter_write_csv_scoped(const PeakReportSnapshot* snapshot,
     int csv_fd;
     int failure_errno = 0;
     int rank_count;
+    const char* fork_directory;
 
     if (snapshot == NULL) {
         return false;
     }
-    if (!peak_report_formatter_has_csv_output(snapshot)) {
+    fork_directory = peak_report_formatter_fork_report_directory();
+    if (!peak_report_formatter_has_csv_output(snapshot) &&
+        fork_directory == NULL) {
         return true;
     }
 
@@ -958,6 +968,15 @@ peak_report_formatter_write_csv_scoped(const PeakReportSnapshot* snapshot,
                           "0,0,0,0,%u,0,0,0,0,0,0,0,0,0\n",
                           snapshot->degraded_mask) >= 0;
     }
+    if (success && fork_directory != NULL) {
+        char row_name[sizeof("PEAK_FORK_REPORT_DIRECTORY=") + PATH_MAX];
+        (void)snprintf(row_name, sizeof(row_name),
+                       "PEAK_FORK_REPORT_DIRECTORY=%s", fork_directory);
+        success = peak_report_formatter_write_csv_name(csv, row_name) &&
+                  fputs(",0,0,0,0,0,0,0,0,0,0,0,0,"
+                        "0,0,0,0,0,0,0,0,0,0,0,0,"
+                        "0,0,0,0,0,0,0,0\n", csv) != EOF;
+    }
     if (!success || ferror(csv)) {
         success = false;
         failure_errno = errno;
@@ -1080,13 +1099,16 @@ peak_report_formatter_write_text(
     char row_separator[PEAK_TEXT_REPORT_ROW_WIDTH + 1];
     char report_separator[PEAK_TEXT_REPORT_ROW_WIDTH + 1];
     int rank_count;
+    const char* fork_directory;
 
     if (snapshot == NULL || options == NULL) {
         return false;
     }
     overhead = &snapshot->overhead;
     summary = peak_report_formatter_summarize(snapshot);
-    if (!summary.have_output || !options->print_text) {
+    fork_directory = peak_report_formatter_fork_report_directory();
+    if ((!summary.have_output && fork_directory == NULL) ||
+        !options->print_text) {
         return true;
     }
 
@@ -1120,6 +1142,9 @@ peak_report_formatter_write_text(
         peak_log_report("Report scope: aggregate (%d MPI ranks)\n", rank_count);
     } else {
         peak_log_report("Report scope: local (1 process)\n");
+    }
+    if (fork_directory != NULL) {
+        peak_log_report("Fork child reports: %s\n", fork_directory);
     }
     peak_log_report("Instrumented targets: %zu\n",
                     summary.instrumented_targets);

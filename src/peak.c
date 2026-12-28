@@ -23,6 +23,11 @@
 #endif
 
 #include "general_listener.h"
+#include "internal/general_listener/fork_profile.h"
+#ifdef PEAK_HAVE_FORK_PROFILE
+#include "internal/exec_raw_syscall.h"
+#include <sys/syscall.h>
+#endif
 #include "detach_controller.h"
 #include "exec_interceptor.h"
 #include "internal/exec_interceptor_internal.h"
@@ -2365,6 +2370,9 @@ void peak_fini()
     PeakRuntimeActivationState activation_state;
 
     if (peak_runtime_is_fork_child()) {
+#ifdef PEAK_HAVE_FORK_PROFILE
+        peak_fork_profile_finish();
+#endif
         return;
     }
     activation_state = peak_runtime_close_activation_for_teardown();
@@ -2571,6 +2579,9 @@ peak_exit(int status)
     }
 
     if (peak_runtime_is_fork_child()) {
+#ifdef PEAK_HAVE_FORK_PROFILE
+        peak_fork_profile_finish();
+#endif
         original_exit(status);
         __builtin_unreachable();
     }
@@ -2596,6 +2607,25 @@ exit(int status)
     peak_exit(status);
     __builtin_unreachable();
 }
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+/* A worker may use immediate exit to avoid inherited atexit handlers.
+ * Do not run parent cleanup or resolve symbols from this path. */
+PEAK_API void
+_exit(int status)
+{
+    if (peak_fork_child_active)
+        peak_fork_profile_finish();
+    for (;;)
+        peak_exec_raw_syscall6(SYS_exit_group, status, 0, 0, 0, 0, 0);
+}
+
+PEAK_API void
+_Exit(int status)
+{
+    _exit(status);
+}
+#endif
 
 static int main_wrapper(int argc, char** argv, char** envp) {
     /* Initialize PEAK immediately before the application main(). */

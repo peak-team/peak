@@ -1,10 +1,10 @@
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
-
-extern unsigned long peak_general_listener_test_call_count(size_t hook_id)
-    __attribute__((weak));
 
 __attribute__((noinline, visibility("default")))
 int peak_preload_wait_target(int value)
@@ -24,9 +24,77 @@ pid_t peak_preload_fork_target(void)
     return child;
 }
 
-int main(void)
+static int wait_for(pid_t child, int code)
 {
+    int status;
+    pid_t reaped;
+    do {
+        reaped = waitpid(child, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    if (reaped != child || !WIFEXITED(status) || WEXITSTATUS(status) != code) {
+        fprintf(stderr, "failed to reap process %ld with exit status %d\n",
+                (long)child, code);
+        return 0;
+    }
+    return 1;
+}
+
+static double monotonic_seconds(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        _exit(1);
+    }
+    return now.tv_sec + now.tv_nsec * 1e-9;
+}
+
+static int child_work(int warm)
+{
+    unsigned long calls = 0;
+    int result = 0;
+    double end = monotonic_seconds() + (warm ? 0.15 : 0);
+    do {
+        for (int i = 0; i < 256; i++) {
+            result = peak_preload_wait_target(result);
+        }
+        calls += 256;
+    } while (monotonic_seconds() < end);
+    if ((unsigned long)result != calls) {
+        return 1;
+    }
+    printf("child_calls %lu\n", calls);
+    fflush(stdout);
+
+    pid_t grandchild = peak_preload_fork_target();
+    if (grandchild < 0) {
+        return 1;
+    }
+    if (grandchild == 0) {
+        exit(peak_preload_wait_target(41));
+    }
+    printf("grandchild_pid %ld\n", (long)grandchild);
+    return wait_for(grandchild, 42) ? 42 : 1;
+}
+
+int main(int argc, char** argv)
+{
+    int raw_exit = argc == 2 && strcmp(argv[1], "raw-exit") == 0;
+    int warm = argc == 2 && strcmp(argv[1], "warm") == 0;
     if (peak_preload_wait_target(41) != 42) {
+        return 1;
+    }
+
+    pid_t exec_child = fork();
+    if (exec_child < 0) {
+        return 1;
+    }
+    if (exec_child == 0) {
+        char* const args[] = { "/bin/true", NULL };
+        char* const env[] = { NULL };
+        execve(args[0], args, env);
+        _exit(1);
+    }
+    if (!wait_for(exec_child, 0)) {
         return 1;
     }
 
@@ -36,27 +104,32 @@ int main(void)
         return 1;
     }
     if (child == 0) {
-        unsigned long before = peak_general_listener_test_call_count != NULL
-            ? peak_general_listener_test_call_count(0) : 0;
-        int result = peak_preload_wait_target(41);
-        if (peak_general_listener_test_call_count != NULL &&
-            peak_general_listener_test_call_count(0) != before + 1) {
-            _exit(1);
+        if (raw_exit) {
+            _exit(peak_preload_wait_target(41));
         }
-        _exit(result);
+        return child_work(warm);
     }
-
-    int status;
-    pid_t reaped;
-    do {
-        reaped = waitpid(child, &status, 0);
-    } while (reaped < 0 && errno == EINTR);
-    if (reaped != child || !WIFEXITED(status) || WEXITSTATUS(status) != 42) {
-        fprintf(stderr, "failed to reap the application child with exit status 42\n");
+    printf("child_pid %ld\n", (long)child);
+    if (!wait_for(child, 42)) {
         return 1;
     }
 
-    reaped = waitpid(-1, &status, WNOHANG);
+    if (raw_exit) {
+        pid_t second_child = peak_preload_fork_target();
+        if (second_child < 0) {
+            return 1;
+        }
+        if (second_child == 0) {
+            _Exit(peak_preload_wait_target(41));
+        }
+        printf("second_child_pid %ld\n", (long)second_child);
+        if (!wait_for(second_child, 42)) {
+            return 1;
+        }
+    }
+
+    int status;
+    pid_t reaped = waitpid(-1, &status, WNOHANG);
     if (reaped != -1 || errno != ECHILD) {
         fprintf(stderr, "expected ECHILD after reaping the application child, got %ld (errno %d)\n",
                 (long)reaped, errno);
