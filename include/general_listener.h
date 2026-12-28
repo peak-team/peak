@@ -115,6 +115,7 @@ struct _PeakGeneralListener {
     /* Exit-only aggregate for logical threads whose reusable slot was reset. */
     GMutex retired_mutex;
     gboolean retired_mutex_initialized;
+    _Atomic guint calls_seen;
     gulong retired_num_calls;
     gulong retired_thread_count;
     gdouble retired_total_time;

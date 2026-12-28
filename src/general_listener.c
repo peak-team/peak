@@ -4961,7 +4961,8 @@ peak_general_listener_num_calls_load(const gulong* slot)
 }
 
 static inline gulong
-peak_general_listener_num_calls_increment(gulong* slot)
+peak_general_listener_num_calls_increment(PeakGeneralListener* listener,
+                                           gulong* slot)
 {
     /*
      * Each padded slot has exactly one callback-thread writer.  The
@@ -4971,6 +4972,11 @@ peak_general_listener_num_calls_increment(gulong* slot)
      */
     gulong next = __atomic_load_n(slot, __ATOMIC_RELAXED) + 1;
     __atomic_store_n(slot, next, __ATOMIC_RELAXED);
+    if (G_UNLIKELY(next == 1)) {
+        /* Publish the first live count to the heartbeat. The marker also
+         * covers counts subsequently moved into the retired aggregate. */
+        atomic_store_explicit(&listener->calls_seen, 1, memory_order_release);
+    }
     return next;
 }
 
@@ -5268,12 +5274,19 @@ peak_general_listener_refresh_hook_sample_cache_unlocked(
         return FALSE;
     }
 
-    PeakGeneralListener* pg_listener =
-        PEAKGENERAL_LISTENER(array_listener[hook_id]);
     /* The caller holds lock, which also serializes slot retirement. */
-    gulong total_num_calls =
-        peak_general_listener_total_calls_prefix_unlocked(pg_listener,
-                                                          slot_limit);
+    gulong total_num_calls = 0;
+    /* Published slots hold PeakGeneralListener objects. Only the heartbeat
+     * passes a bounded slot limit and may skip an untouched listener. */
+    PeakGeneralListener* listener = (PeakGeneralListener*)array_listener[hook_id];
+    if (slot_limit == SIZE_MAX ||
+        atomic_load_explicit(&listener->calls_seen, memory_order_acquire) != 0) {
+        PeakGeneralListener* pg_listener =
+            PEAKGENERAL_LISTENER(array_listener[hook_id]);
+        total_num_calls =
+            peak_general_listener_total_calls_prefix_unlocked(pg_listener,
+                                                              slot_limit);
+    }
 
     double profile_seconds =
         peak_general_listener_profile_seconds_for_calls_unlocked(
@@ -6855,7 +6868,7 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
         peak_general_listener_invocation_stack_address(ic);
     entry->gum_stack_depth = gum_invocation_context_get_depth(ic);
     gulong current_num_calls = peak_general_listener_num_calls_increment(
-        peak_general_listener_num_calls_slot(self, index));
+        self, peak_general_listener_num_calls_slot(self, index));
 #ifdef PEAK_ATTACH_RUNTIME
     if ((GumInvocationListener*)self == peak_calibration_listener)
         peak_calibration_callbacks++;
@@ -7049,7 +7062,7 @@ peak_general_listener_fast_on_enter(gpointer user_data,
     entry->fast_dispatch = TRUE;
 
     gulong current_num_calls = peak_general_listener_num_calls_increment(
-        peak_general_listener_num_calls_slot(self, index));
+        self, peak_general_listener_num_calls_slot(self, index));
 #ifdef PEAK_ATTACH_RUNTIME
     if ((GumInvocationListener*)self == peak_calibration_listener)
         peak_calibration_callbacks++;
@@ -7641,6 +7654,7 @@ peak_general_listener_init(PeakGeneralListener* self)
     size_t total_count = peak_max_num_threads;
     g_mutex_init(&self->retired_mutex);
     self->retired_mutex_initialized = TRUE;
+    atomic_init(&self->calls_seen, 0);
     atomic_init(&self->callback_hook_control, PEAK_HOOK_UNRESOLVED);
     atomic_init(&self->fast_lifetime_closing, 0);
     atomic_init(&self->fast_lifetime_abandoners, 0);
