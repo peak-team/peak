@@ -4638,6 +4638,11 @@ static void slot_reuse_observe_send(pid_t tid, int signo, unsigned long cookie, 
 void peak_test_signal_slot_published(int epoch, pid_t tid, uint32_t index, void* slot)
 {
     if (!atomic_load(&slot_reuse_enabled) || tid != atomic_load(&slot_reuse_tid)) return;
+    uint64_t payload[13];
+    int published_index = peak_detach_controller_test_slot_payload(slot, payload);
+    check_true("published slot starts with zero acknowledgements",
+               published_index == (int)index && payload[0] == (uint64_t)epoch &&
+               payload[1] == 0 && payload[2] == 0);
     atomic_store(&slot_reuse_latest_epoch, epoch);
     atomic_store(&slot_reuse_latest_index, (int)index);
     atomic_store(&slot_reuse_latest_slot, slot);
@@ -4801,6 +4806,7 @@ static int run_active_slot_reader_reuse(void)
         memcmp(payload_before, payload_after, sizeof(payload_before)) == 0);
     /* Baseline failures are retained while both sides qualify real physical IO. */
     for (int op = 0; op < 2; op++) {
+        int previous_epoch = atomic_load(&slot_reuse_latest_epoch);
         request.operation = op ? PEAK_DETACH_OPERATION_REATTACH : PEAK_DETACH_OPERATION_DETACH;
         status = PEAK_DETACH_STATUS_ERROR;
         prepared = peak_detach_controller_prepare_hook_mutation(&request, &status);
@@ -4808,8 +4814,18 @@ static int run_active_slot_reader_reuse(void)
         fprintf(stderr, "slot-reuse-cycle-prepare operation=%d prepared=%d status=%s physical=%d\n",
                 op, prepared, peak_detach_controller_status_string(status), physical);
         check_true("slot reuse real physical prepare", prepared && status == PEAK_DETACH_STATUS_SAFE && physical);
-        if (prepared) check_true("slot reuse real physical finish",
-            peak_detach_controller_finish_hook_mutation(&request, &status));
+        if (prepared) {
+            check_true("slot reuse real physical finish",
+                       peak_detach_controller_finish_hook_mutation(&request, &status));
+            int current_epoch = atomic_load(&slot_reuse_latest_epoch);
+            void* current_slot = atomic_load(&slot_reuse_latest_slot);
+            uint64_t payload[13];
+            check_true("each physical cycle publishes and acknowledges its own epoch",
+                       current_epoch > previous_epoch && current_slot != NULL &&
+                       peak_detach_controller_test_slot_payload(current_slot, payload) >= 0 &&
+                       payload[1] == (uint64_t)current_epoch &&
+                       payload[2] == (uint64_t)current_epoch);
+        }
         memcpy(after, (void*)strict_helper_target, length);
         calls = atomic_load(&preflight_callback_count); strict_helper_target();
         delta = atomic_load(&preflight_callback_count) - calls;
