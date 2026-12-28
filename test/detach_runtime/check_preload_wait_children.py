@@ -17,8 +17,8 @@ DIRECTORY_KEY = "PEAK_FORK_REPORT_DIRECTORY="
 
 def check_case(library, executable, mode):
     normal_exit = mode != "raw-exit"
-    timing = mode in ("timing", "warm")
-    heartbeat = mode == "warm"
+    timing = mode in ("timing", "warm", "parallel-warm")
+    heartbeat = mode in ("warm", "parallel-warm")
     env = {name: value for name, value in os.environ.items()
            if not name.startswith("PEAK_")}
     env.update(LD_PRELOAD=library, PEAK_TARGET=f"{WAIT_TARGET},{FORK_TARGET}",
@@ -39,7 +39,9 @@ def check_case(library, executable, mode):
                 process.communicate()
                 raise
         if process.returncode != 0:
-            raise SystemExit(f"preloaded wait probe exited with status {process.returncode}")
+            raise SystemExit(
+                f"{mode}: preloaded wait probe exited with status {process.returncode}\n{output}"
+            )
 
         fields = {}
         keys = (("child_pid", "grandchild_pid", "child_calls") if normal_exit else
@@ -108,8 +110,16 @@ def check_case(library, executable, mode):
 
 def main():
     library, executable = (str(Path(path).resolve()) for path in sys.argv[1:])
-    for mode in ("timing", "warm", "parallel-count", "raw-exit"):
-        check_case(library, executable, mode)
+    failures = []
+    for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit"):
+        print(f"Checking fork probe mode: {mode}", flush=True)
+        try:
+            check_case(library, executable, mode)
+        except (SystemExit, subprocess.TimeoutExpired) as err:
+            failures.append(mode)
+            print(f"{mode}: {err}", file=sys.stderr, flush=True)
+    if failures:
+        raise SystemExit(f"Fork probe failed modes: {', '.join(failures)}")
 
 
 if __name__ == "__main__":

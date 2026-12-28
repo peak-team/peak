@@ -27,14 +27,22 @@ pid_t peak_preload_fork_target(void)
 
 static int wait_for(pid_t child, int code)
 {
-    int status;
+    int status = 0;
     pid_t reaped;
     do {
         reaped = waitpid(child, &status, 0);
     } while (reaped < 0 && errno == EINTR);
     if (reaped != child || !WIFEXITED(status) || WEXITSTATUS(status) != code) {
-        fprintf(stderr, "failed to reap process %ld with exit status %d\n",
-                (long)child, code);
+        if (reaped < 0) {
+            fprintf(stderr, "waitpid(%ld) failed: %s\n",
+                    (long)child, strerror(errno));
+        } else if (WIFSIGNALED(status)) {
+            fprintf(stderr, "process %ld terminated by signal %d (expected exit %d)\n",
+                    (long)reaped, WTERMSIG(status), code);
+        } else {
+            fprintf(stderr, "process %ld: wait status %#x (expected exit %d)\n",
+                    (long)reaped, status, code);
+        }
         return 0;
     }
     return 1;
@@ -131,8 +139,10 @@ static int child_work(int warm, int parallel)
 int main(int argc, char** argv)
 {
     int raw_exit = argc == 2 && strcmp(argv[1], "raw-exit") == 0;
-    int warm = argc == 2 && strcmp(argv[1], "warm") == 0;
-    int parallel = warm || (argc == 2 && strcmp(argv[1], "parallel-count") == 0);
+    int parallel_warm = argc == 2 && strcmp(argv[1], "parallel-warm") == 0;
+    int warm = parallel_warm || (argc == 2 && strcmp(argv[1], "warm") == 0);
+    int parallel = parallel_warm ||
+        (argc == 2 && strcmp(argv[1], "parallel-count") == 0);
     if (peak_preload_wait_target(41) != 42) {
         return 1;
     }
