@@ -22,7 +22,7 @@ int main(void)
         return 1;
     }
     if (child == 0) {
-        _exit(42);
+        _exit(peak_preload_wait_target(41));
     }
 
     int status;
@@ -42,5 +42,5 @@ int main(void)
         return 1;
     }
 
-    return 0;
+    return peak_preload_wait_target(42) == 43 ? 0 : 1;
 }

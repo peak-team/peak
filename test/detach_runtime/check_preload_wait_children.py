@@ -32,8 +32,8 @@ def main():
             with report.open(newline="") as stream:
                 counts.extend(row["count"] for row in csv.DictReader(stream)
                               if row["function"] == target)
-        if counts != ["1"]:
-            raise SystemExit(f"expected exactly one profiled {target} call, got {counts}")
+        if counts != ["2"]:
+            raise SystemExit(f"expected exactly two parent {target} calls, got {counts}")
 
 
 if __name__ == "__main__":

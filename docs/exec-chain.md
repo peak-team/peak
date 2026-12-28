@@ -75,6 +75,12 @@ Checkpoint CSV rows count completed calls only and omit calls that are still in 
 
 ## Forked Children and Internal Helpers
 
+With Linux preload, a `fork()` child inherits patched CPU entries but has no
+heartbeat thread and does not publish the parent's report. PEAK suspends new
+CPU measurements in that child. The inherited Gum trampolines can still add
+overhead. The parent keeps measuring, and a successful profiled exec starts
+a fresh runtime.
+
 After `fork()` or `vfork()`, PEAK uses a bounded, allocation-free child path
 before the subsequent exec. It does not run the normal checkpoint or mutate
 shared runtime state there. If it cannot safely inspect or construct the child
