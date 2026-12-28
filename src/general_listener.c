@@ -5076,20 +5076,17 @@ peak_general_listener_retire_current_thread_slot(size_t slot)
     return reusable;
 }
 
-static gulong
-peak_general_listener_total_calls_prefix(PeakGeneralListener* listener,
-                                         size_t slot_limit)
+/* The caller must exclude slot retirement while summing the transferred
+ * counts and the live slots. Retirement holds both lock and retired_mutex. */
+static inline gulong
+peak_general_listener_total_calls_prefix_unlocked(
+    PeakGeneralListener* listener, size_t slot_limit)
 {
-    gulong calls = 0;
-    if (listener != NULL) {
-        g_mutex_lock(&listener->retired_mutex);
-        calls = listener->retired_num_calls;
-        size_t limit = MIN(slot_limit, listener->fast_stats_capacity);
-        for (size_t index = 0; index < limit; index++) {
-            calls += peak_general_listener_num_calls_load(
-                peak_general_listener_num_calls_slot(listener, index));
-        }
-        g_mutex_unlock(&listener->retired_mutex);
+    gulong calls = listener->retired_num_calls;
+    size_t limit = MIN(slot_limit, listener->fast_stats_capacity);
+    for (size_t index = 0; index < limit; index++) {
+        calls += peak_general_listener_num_calls_load(
+            peak_general_listener_num_calls_slot(listener, index));
     }
     return calls;
 }
@@ -5097,7 +5094,14 @@ peak_general_listener_total_calls_prefix(PeakGeneralListener* listener,
 static gulong
 peak_general_listener_total_calls(PeakGeneralListener* listener)
 {
-    return peak_general_listener_total_calls_prefix(listener, SIZE_MAX);
+    if (listener == NULL)
+        return 0;
+
+    g_mutex_lock(&listener->retired_mutex);
+    gulong calls =
+        peak_general_listener_total_calls_prefix_unlocked(listener, SIZE_MAX);
+    g_mutex_unlock(&listener->retired_mutex);
+    return calls;
 }
 
 #ifdef PEAK_ENABLE_TEST_HOOKS
@@ -5266,8 +5270,10 @@ peak_general_listener_refresh_hook_sample_cache_unlocked(
 
     PeakGeneralListener* pg_listener =
         PEAKGENERAL_LISTENER(array_listener[hook_id]);
+    /* The caller holds lock, which also serializes slot retirement. */
     gulong total_num_calls =
-        peak_general_listener_total_calls_prefix(pg_listener, slot_limit);
+        peak_general_listener_total_calls_prefix_unlocked(pg_listener,
+                                                          slot_limit);
 
     double profile_seconds =
         peak_general_listener_profile_seconds_for_calls_unlocked(
@@ -7059,6 +7065,19 @@ peak_general_listener_fast_on_enter(gpointer user_data,
     thread_data.in_callback = FALSE;
     return GUM_PEAK_FAST_ENTER_INVOKE;
 }
+
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+__attribute__((visibility("hidden")))
+GumPeakFastEnterFunc peak_gum_fork_child_bypass_enter;
+
+void
+peak_general_listener_after_fork_child(void)
+{
+    peak_general_listener_suspend_callbacks();
+    __atomic_store_n(&peak_gum_fork_child_bypass_enter,
+                     peak_general_listener_fast_on_enter, __ATOMIC_RELAXED);
+}
+#endif
 
 #if GUM_PEAK_FAST_LISTENER_VERSION >= 9
 static gpointer

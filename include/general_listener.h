@@ -231,6 +231,9 @@ gboolean peak_general_listener_mpi_reducer_failed_closed(void);
  * draining.
  */
 void peak_general_listener_suspend_callbacks(void);
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+void peak_general_listener_after_fork_child(void);
+#endif
 
 /**
  * @brief Records that the application has requested MPI finalization.

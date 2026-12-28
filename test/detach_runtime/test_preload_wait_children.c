@@ -10,13 +10,24 @@ int peak_preload_wait_target(int value)
     return result;
 }
 
+__attribute__((noinline, visibility("default")))
+pid_t peak_preload_fork_target(void)
+{
+    /* Return through the hook's inherited leave path in the child. */
+    pid_t child = fork();
+    if (child == 0 && peak_preload_wait_target(41) != 42) {
+        _exit(1);
+    }
+    return child;
+}
+
 int main(void)
 {
     if (peak_preload_wait_target(41) != 42) {
         return 1;
     }
 
-    pid_t child = fork();
+    pid_t child = peak_preload_fork_target();
     if (child < 0) {
         perror("fork");
         return 1;

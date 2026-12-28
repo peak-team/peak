@@ -77,8 +77,10 @@ Checkpoint CSV rows count completed calls only and omit calls that are still in 
 
 With Linux preload, a `fork()` child inherits patched CPU entries but has no
 heartbeat thread and does not publish the parent's report. PEAK suspends new
-CPU measurements in that child. The inherited Gum trampolines can still add
-overhead. The parent keeps measuring, and a successful profiled exec starts
+CPU measurements in that child. With the bundled Linux Gum provider, a
+trampoline owned exclusively by a PEAK direct CPU listener takes new calls
+straight to the relocated prologue. Calls already active at fork keep their
+return path. The parent keeps measuring, and a successful profiled exec starts
 a fresh runtime.
 
 After `fork()` or `vfork()`, PEAK uses a bounded, allocation-free child path
