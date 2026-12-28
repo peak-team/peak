@@ -57,6 +57,7 @@ typedef struct {
     guint64 symbol_visits;
     guint64 demangles;
     guint64 candidate_match_evaluations;
+    guint64 module_path_canonicalizations;
 } PeakTargetResolverDiagnostics;
 
 #endif

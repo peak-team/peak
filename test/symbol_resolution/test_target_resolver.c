@@ -48,6 +48,50 @@ unique_address(const char* selector)
 }
 
 static void
+test_repeated_module_path(const char* path)
+{
+    gchar* selector = g_strdup_printf("%s!_ZN9peak_test6Widget4funcEid", path);
+    PeakTargetResolveRequest one = {.selector = selector, .module_path = path};
+    PeakTargetResolveRequest many[64];
+    PeakTargetResolverDiagnostics one_stats;
+    PeakTargetResolverDiagnostics many_stats;
+    gpointer expected_address = NULL;
+
+    peak_target_resolver_reset_diagnostics();
+    peak_target_resolver_resolve_many(&one, 1);
+    peak_target_resolver_get_diagnostics(&one_stats);
+    expect_true(one.result == PEAK_TARGET_RESOLVE_UNIQUE && one.module_seen,
+                "symlink-qualified exact selector resolves its target module");
+    if (one.result == PEAK_TARGET_RESOLVE_UNIQUE) {
+        expected_address = ((PeakTargetSymbolCandidate*)
+            g_ptr_array_index(one.resolution.candidates, 0))->address;
+    }
+    peak_target_resolution_clear(&one.resolution);
+
+    for (size_t i = 0; i < G_N_ELEMENTS(many); i++) {
+        many[i] = (PeakTargetResolveRequest){.selector = selector, .module_path = path};
+    }
+    peak_target_resolver_reset_diagnostics();
+    peak_target_resolver_resolve_many(many, G_N_ELEMENTS(many));
+    peak_target_resolver_get_diagnostics(&many_stats);
+    expect_true(one_stats.module_path_canonicalizations > 0 &&
+                    many_stats.module_path_canonicalizations ==
+                        one_stats.module_path_canonicalizations &&
+                    many_stats.module_symbol_enumerations == 1,
+                "repeated module paths share canonicalization within each module");
+    for (size_t i = 0; i < G_N_ELEMENTS(many); i++) {
+        expect_true(many[i].result == PEAK_TARGET_RESOLVE_UNIQUE &&
+                        many[i].module_seen &&
+                        ((PeakTargetSymbolCandidate*)g_ptr_array_index(
+                            many[i].resolution.candidates, 0))->address ==
+                            expected_address,
+                    "repeated module path preserves the exact candidate");
+        peak_target_resolution_clear(&many[i].resolution);
+    }
+    g_free(selector);
+}
+
+static void
 test_batch_scaling(void)
 {
     PeakTargetResolveRequest one = {
@@ -423,6 +467,7 @@ main(int argc, char** argv)
         expect_true(peak_target_resolver_module_matches(symlink_path,
                                                          PEAK_TEST_SYMBOL_MODULE_A),
                     "module path accepts canonical-equivalent symlink");
+        test_repeated_module_path(symlink_path);
 #if defined(__linux__)
         void* alias_handle = dlopen(PEAK_TEST_SYMBOL_MODULE_A, RTLD_NOW | RTLD_NOLOAD);
         struct link_map* alias_owner = NULL;

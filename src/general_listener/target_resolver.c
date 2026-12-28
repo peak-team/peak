@@ -130,12 +130,8 @@ typedef struct {
 typedef struct {
     const PeakTargetSelector* selector;
     const char* module_path;
-    const char* current_module;
-    guintptr current_module_start;
-    guintptr current_module_end;
-    gboolean current_module_range_valid;
     GPtrArray* candidates;
-    gboolean cxx_selector;
+    gboolean matches_current_module;
     gboolean ordinary_first_match;
     gpointer owned_module;
     gboolean* module_seen;
@@ -433,9 +429,15 @@ peak_target_resolver_format_display_name(const char* selector_text,
     return display_name;
 }
 
-gboolean
-peak_target_resolver_module_matches(const char* requested,
-                                    const char* module_path)
+typedef struct {
+    const char* requested;
+    gboolean matches;
+} PeakTargetModulePathMatch;
+
+static gboolean
+peak_target_module_matches(const char* requested,
+                           const char* module_path,
+                           PeakTargetModulePathMatch* last_path)
 {
     const char* basename;
     char canonical_requested[PATH_MAX];
@@ -451,12 +453,31 @@ peak_target_resolver_module_matches(const char* requested,
         return TRUE;
     }
     if (strchr(requested, G_DIR_SEPARATOR) != NULL) {
-        return realpath(requested, canonical_requested) != NULL &&
-               realpath(module_path, canonical_module) != NULL &&
-               strcmp(canonical_requested, canonical_module) == 0;
+        gboolean matches;
+
+        if (last_path != NULL && last_path->requested != NULL &&
+            strcmp(requested, last_path->requested) == 0) {
+            return last_path->matches;
+        }
+        PEAK_RESOLVER_DIAG_ADD(module_path_canonicalizations, 1);
+        matches = realpath(requested, canonical_requested) != NULL &&
+                  realpath(module_path, canonical_module) != NULL &&
+                  strcmp(canonical_requested, canonical_module) == 0;
+        if (last_path != NULL) {
+            last_path->requested = requested;
+            last_path->matches = matches;
+        }
+        return matches;
     }
     basename = strrchr(module_path, G_DIR_SEPARATOR);
     return strcmp(requested, basename != NULL ? basename + 1 : module_path) == 0;
+}
+
+gboolean
+peak_target_resolver_module_matches(const char* requested,
+                                    const char* module_path)
+{
+    return peak_target_module_matches(requested, module_path, NULL);
 }
 
 static gchar*
@@ -912,13 +933,6 @@ peak_target_collect_candidate(const GumSymbolDetails* details,
 {
     PeakTargetSymbolCandidate* candidate;
 
-    if (!peak_target_resolver_module_matches(context->selector->module,
-                                             current_module) ||
-        !peak_target_resolver_module_matches(context->module_path,
-                                             current_module)) {
-        return;
-    }
-
     if (!peak_target_owned_module_matches((gpointer)details->address,
                                           context->owned_module)) return;
     if (context->ordinary_first_match &&
@@ -1056,7 +1070,7 @@ peak_target_collect_batch_matches(const GumSymbolDetails* details,
     PEAK_RESOLVER_DIAG_ADD(candidate_match_evaluations, matches->len);
     for (guint i = 0; i < matches->len; i++) {
         PeakTargetCollectContext* context = g_ptr_array_index(matches, i);
-        if (current_module != NULL) {
+        if (context->matches_current_module) {
             peak_target_collect_candidate(details, context, mangled,
                                           demangled, tier, current_module);
         }
@@ -1076,7 +1090,7 @@ peak_target_collect_full_matches(const GumSymbolDetails* details,
     PEAK_RESOLVER_DIAG_ADD(candidate_match_evaluations, matches->len);
     for (guint i = 0; i < matches->len; i++) {
         PeakTargetCollectContext* context = g_ptr_array_index(matches, i);
-        if (current_module != NULL &&
+        if (context->matches_current_module &&
             peak_target_resolver_full_signature_matches(
                 context->selector->symbol, demangled)) {
             peak_target_collect_candidate(details, context, mangled, demangled,
@@ -1100,19 +1114,15 @@ peak_target_collect_legacy_matches(const GumSymbolDetails* details,
 }
 
 static gboolean
-peak_target_exact_matches_current_module(GPtrArray* matches,
-                                         const char* current_module)
+peak_target_exact_matches_current_module(GPtrArray* matches)
 {
-    if (matches == NULL || current_module == NULL) {
+    if (matches == NULL) {
         return FALSE;
     }
     for (guint i = 0; i < matches->len; i++) {
         PeakTargetCollectContext* context = g_ptr_array_index(matches, i);
 
-        if (peak_target_resolver_module_matches(context->selector->module,
-                                                current_module) &&
-            peak_target_resolver_module_matches(context->module_path,
-                                                current_module)) {
+        if (context->matches_current_module) {
             return TRUE;
         }
     }
@@ -1142,8 +1152,7 @@ peak_target_collect_batch_symbol(const GumSymbolDetails* details,
      * selected symbol must have the same human-readable name whether or not
      * another selector in the batch happens to require global demangling. */
     if (demangled == NULL && g_str_has_prefix(details->name, "_Z") &&
-        peak_target_exact_matches_current_module(exact_matches,
-                                                 batch->current_module)) {
+        peak_target_exact_matches_current_module(exact_matches)) {
         demangled = cxa_demangle(details->name);
     }
     if (demangled != NULL) {
@@ -1218,28 +1227,6 @@ peak_target_collect_batch_symbol(const GumSymbolDetails* details,
 }
 
 static gboolean
-peak_target_batch_module_is_applicable(PeakTargetBatchCollectContext* batch,
-                                       const char* module_path,
-                                       gpointer module_owner)
-{
-    for (size_t i = 0; i < batch->count; i++) {
-        PeakTargetCollectContext* context = &batch->contexts[i];
-
-        /* Reject known wrong owners before canonicalizing each target path. */
-        if (module_owner != NULL && context->owned_module != NULL &&
-            context->owned_module != module_owner) continue;
-        if (context->selector != NULL &&
-            peak_target_resolver_module_matches(context->selector->module,
-                                                module_path) &&
-            peak_target_resolver_module_matches(context->module_path,
-                                                module_path)) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-static gboolean
 peak_target_collect_batch_module(GumModule* module, gpointer user_data)
 {
     PeakTargetBatchCollectContext* batch = user_data;
@@ -1249,24 +1236,41 @@ peak_target_collect_batch_module(GumModule* module, gpointer user_data)
             GSIZE_TO_POINTER(gum_module_get_range(module)->base_address))
         : NULL;
 
+    const char* current_module = path != NULL ? path : "<unknown>";
+    PeakTargetModulePathMatch last_path = {0};
+    gboolean applicable = FALSE;
+
     for (size_t i = 0; i < batch->count; i++) {
         PeakTargetCollectContext* context = &batch->contexts[i];
-        if (context->selector != NULL && context->owned_module != NULL &&
-            context->owned_module == module_owner)
+        gboolean matches_path;
+
+        if (context->selector == NULL)
+            continue;
+        if (context->owned_module != NULL && context->owned_module == module_owner)
             *context->owned_module_seen = TRUE;
+
+        context->matches_current_module =
+            peak_target_module_matches(context->selector->module, current_module,
+                                       &last_path) &&
+            peak_target_module_matches(context->module_path, current_module,
+                                       &last_path);
+        /* Applicability and module_seen use Gum's path, even when it is NULL. */
+        matches_path = path != NULL ? context->matches_current_module :
+            context->selector->module == NULL && context->module_path == NULL;
+        if (!matches_path)
+            continue;
+        if (context->owned_module == NULL || context->owned_module == module_owner) {
+            applicable = TRUE;
+            if (context->module_seen != NULL)
+                *context->module_seen = TRUE;
+        } else if (module_owner == NULL) {
+            applicable = TRUE;
+        }
     }
-    if (!peak_target_batch_module_is_applicable(batch, path, module_owner)) {
+    if (!applicable) {
         return TRUE;
     }
-    for (size_t i = 0; i < batch->count; i++) {
-        PeakTargetCollectContext* context = &batch->contexts[i];
-        if (context->selector != NULL && context->module_seen != NULL &&
-            (context->owned_module == NULL || context->owned_module == module_owner) &&
-            peak_target_resolver_module_matches(context->selector->module, path) &&
-            peak_target_resolver_module_matches(context->module_path, path))
-            *context->module_seen = TRUE;
-    }
-    batch->current_module = path != NULL ? path : "<unknown>";
+    batch->current_module = current_module;
     PEAK_RESOLVER_DIAG_ADD(module_symbol_enumerations, 1);
     gum_module_enumerate_symbols(module, peak_target_collect_batch_symbol,
                                  batch);
@@ -1395,8 +1399,6 @@ peak_target_resolver_resolve_batch(PeakTargetResolveRequest* requests,
             .selector = &selectors[i],
             .module_path = requests[i].module_path,
             .candidates = requests[i].resolution.candidates,
-            .cxx_selector = human_signature || qualified_function_name ||
-                            requests[i].allow_legacy_short,
             .ordinary_first_match = requests[i].ordinary_first_match,
             .owned_module = requests[i].owned_module,
             .module_seen = &requests[i].module_seen,
