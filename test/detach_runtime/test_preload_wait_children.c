@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,10 +54,54 @@ static void child_cleanup(void)
     (void)peak_preload_wait_target(0);
 }
 
-static int child_work(int warm)
+enum { PARALLEL_WORKERS = 16, CALLS_PER_WORKER = 20000 };
+
+typedef struct {
+    pthread_barrier_t* start;
+    int result;
+} ParallelWorker;
+
+static void* parallel_work(void* data)
+{
+    ParallelWorker* worker = data;
+    int barrier = pthread_barrier_wait(worker->start);
+    if (barrier != 0 && barrier != PTHREAD_BARRIER_SERIAL_THREAD)
+        abort();
+
+    for (int i = 0; i < CALLS_PER_WORKER; i++) {
+        worker->result = peak_preload_wait_target(worker->result);
+    }
+    return NULL;
+}
+
+static unsigned long parallel_child_calls(void)
+{
+    pthread_barrier_t start;
+    pthread_t threads[PARALLEL_WORKERS];
+    ParallelWorker workers[PARALLEL_WORKERS];
+
+    if (pthread_barrier_init(&start, NULL, PARALLEL_WORKERS) != 0)
+        abort();
+    for (int i = 0; i < PARALLEL_WORKERS; i++) {
+        workers[i] = (ParallelWorker){ .start = &start, .result = 0 };
+        if (pthread_create(&threads[i], NULL, parallel_work, &workers[i]) != 0)
+            abort();
+    }
+    for (int i = 0; i < PARALLEL_WORKERS; i++) {
+        if (pthread_join(threads[i], NULL) != 0 ||
+            workers[i].result != CALLS_PER_WORKER)
+            abort();
+    }
+    if (pthread_barrier_destroy(&start) != 0)
+        abort();
+    return (unsigned long)PARALLEL_WORKERS * CALLS_PER_WORKER;
+}
+
+static int child_work(int warm, int parallel)
 {
     if (atexit(child_cleanup) != 0)
         return 1;
+    unsigned long worker_calls = parallel ? parallel_child_calls() : 0;
     unsigned long calls = 0;
     int result = 0;
     double end = monotonic_seconds() + (warm ? 0.15 : 0);
@@ -69,7 +114,7 @@ static int child_work(int warm)
     if ((unsigned long)result != calls) {
         return 1;
     }
-    printf("child_calls %lu\n", calls);
+    printf("child_calls %lu\n", worker_calls + calls);
     fflush(stdout);
 
     pid_t grandchild = peak_preload_fork_target();
@@ -87,6 +132,7 @@ int main(int argc, char** argv)
 {
     int raw_exit = argc == 2 && strcmp(argv[1], "raw-exit") == 0;
     int warm = argc == 2 && strcmp(argv[1], "warm") == 0;
+    int parallel = warm || (argc == 2 && strcmp(argv[1], "parallel-count") == 0);
     if (peak_preload_wait_target(41) != 42) {
         return 1;
     }
@@ -114,7 +160,7 @@ int main(int argc, char** argv)
         if (raw_exit) {
             _exit(peak_preload_wait_target(41));
         }
-        return child_work(warm);
+        return child_work(warm, parallel);
     }
     printf("child_pid %ld\n", (long)child);
     if (!wait_for(child, 42)) {

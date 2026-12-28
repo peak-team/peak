@@ -16,7 +16,8 @@ DIRECTORY_KEY = "PEAK_FORK_REPORT_DIRECTORY="
 
 
 def check_case(library, executable, mode):
-    timing = mode != "raw-exit"
+    normal_exit = mode != "raw-exit"
+    timing = mode in ("timing", "warm")
     heartbeat = mode == "warm"
     env = {name: value for name, value in os.environ.items()
            if not name.startswith("PEAK_")}
@@ -41,7 +42,7 @@ def check_case(library, executable, mode):
             raise SystemExit(f"preloaded wait probe exited with status {process.returncode}")
 
         fields = {}
-        keys = (("child_pid", "grandchild_pid", "child_calls") if timing else
+        keys = (("child_pid", "grandchild_pid", "child_calls") if normal_exit else
                 ("child_pid", "second_child_pid"))
         for key in keys:
             values = re.findall(rf"^{key} ([0-9]+)$", output, re.MULTILINE)
@@ -57,7 +58,7 @@ def check_case(library, executable, mode):
             rows = list(csv.DictReader(stream))
         counts = [(row["function"], int(row["count"])) for row in rows
                   if row["function"] in (WAIT_TARGET, FORK_TARGET)]
-        expected_parent = {WAIT_TARGET: 2, FORK_TARGET: 1 if timing else 2}
+        expected_parent = {WAIT_TARGET: 2, FORK_TARGET: 1 if normal_exit else 2}
         if sorted(counts) != sorted(expected_parent.items()):
             raise SystemExit(f"expected parent calls {expected_parent}, got {counts}")
         paths = [Path(row["function"][len(DIRECTORY_KEY):]) for row in rows
@@ -66,7 +67,7 @@ def check_case(library, executable, mode):
             raise SystemExit(f"parent report does not identify its fork CSV directory: {paths}")
 
         child = fields["child_pid"]
-        if timing:
+        if normal_exit:
             expected_processes = {
                 child: (process.pid, {WAIT_TARGET: fields["child_calls"] + 2, FORK_TARGET: 1}),
                 fields["grandchild_pid"]: (child, {WAIT_TARGET: 3}),
@@ -107,7 +108,7 @@ def check_case(library, executable, mode):
 
 def main():
     library, executable = (str(Path(path).resolve()) for path in sys.argv[1:])
-    for mode in ("timing", "warm", "raw-exit"):
+    for mode in ("timing", "warm", "parallel-count", "raw-exit"):
         check_case(library, executable, mode)
 
 
