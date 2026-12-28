@@ -16,10 +16,14 @@ Gum-defined safe regions.
 PEAK now runs the strict physical-detach controller by default. After the
 controller starts, it refuses target-function Gum attach, detach, reattach, and
 shutdown detach unless PEAK can use patched-Gum PC classification plus a strict
-stop backend. The default backend selection is `auto`: PEAK uses the external
-helper unless Linux
-`ptrace_scope` is already known to block helper attachment, in which case it
-selects the signal backend up front. Auto also falls back to the signal backend
+stop backend. In the default `auto` mode, Linux x86_64 and Arm64 preload
+use the strict in-process signal backend when supported. An external helper
+would be a child of the application until teardown. A program that calls
+`wait()` until `ECHILD` could then block before teardown can start.
+
+Setting `PEAK_DETACH_HELPER` to a nonempty executable path keeps helper-first
+auto selection, except when MPI is present or Linux `ptrace_scope` blocks
+helper attachment. Auto also falls back to the signal backend
 when helper startup is unavailable or a structured helper STOP response reports
 permission denied, timeout, or unsupported. Helper protocol loss or no-response
 after a STOP request is still fail-stop because the controller cannot prove

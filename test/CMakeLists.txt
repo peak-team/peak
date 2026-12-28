@@ -672,6 +672,21 @@ if(BUILD_TESTING)
         PROPERTIES
             PASS_REGULAR_EXPRESSION "detach_helper_install_layout_ok")
 
+    if(TARGET peak_detach_helper AND PEAK_GUM_PEAK_PC_API_AVAILABLE AND
+       CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+       CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64|ARM64)$")
+        add_executable(test_preload_wait_children
+            detach_runtime/test_preload_wait_children.c)
+        target_compile_options(test_preload_wait_children PRIVATE -O0)
+        set_target_properties(test_preload_wait_children PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(test_preload_wait_children peak peak_detach_helper)
+        add_test(NAME test_preload_wait_children
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_wait_children.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_wait_children>)
+        set_tests_properties(test_preload_wait_children PROPERTIES TIMEOUT 15)
+    endif()
+
     if(TARGET peak_detach_helper)
         add_test(NAME test_detach_helper_self_test
             COMMAND $<TARGET_FILE:peak_detach_helper> --self-test)

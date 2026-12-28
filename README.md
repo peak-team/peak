@@ -197,10 +197,14 @@ PEAK on Arm64 and runs real `DYLD_INSERT_LIBRARIES` profiling plus startup
 rejection, redirect-attribution rejection, and single- and multithreaded
 physical detach/reattach lifecycle tests with MPI, CUDA, and OTF2 disabled.
 
-On Linux x86_64 and Arm64, the detach helper is built and installed at the
-configured `${CMAKE_INSTALL_BINDIR}/peak_detach_helper` path (by default,
-`bin/peak_detach_helper`). Set `PEAK_DETACH_HELPER` when a package layout
-requires a different helper path.
+On Linux x86_64 and Arm64, preloading PEAK defaults to the in-process
+signal backend. This lets applications drain their own children with
+`wait()` or `waitpid(-1, ...)` and reach `ECHILD`. The external helper stays
+alive until PEAK shuts down, so waiting for every child can block indefinitely
+when using that backend. Live attach still requires the helper. It is installed
+at `${CMAKE_INSTALL_BINDIR}/peak_detach_helper` (normally
+`bin/peak_detach_helper`). A nonempty `PEAK_DETACH_HELPER` also requests
+helper-first selection in automatic mode when MPI and system policy permit it.
 
 Installed CMake consumers can use `find_package(PEAK 1 CONFIG REQUIRED)` and
 resolve the production DSO as `$<TARGET_FILE:PEAK::peak>` for
@@ -552,7 +556,7 @@ child-environment precedence, fork safety, and limitations.
 | --- | --- |
 | `PEAK_SAFE_DETACH_MODE` | Select strict automatic, helper, or signal behavior. |
 | `PEAK_DETACH_BACKEND` | Override strict backend selection with `helper` or `signal`. |
-| `PEAK_DETACH_HELPER` | Path to an executable `peak_detach_helper`. |
+| `PEAK_DETACH_HELPER` | Custom executable path. In automatic mode this opts into the external helper when available outside MPI. |
 | `PEAK_DETACH_SIGNAL` | Reserve `auto`, a real-time signal number, `SIGRTMIN+n`, or `SIGRTMAX-n` for the signal backend. |
 | `PEAK_SIGNAL_RESERVE_EARLY` | Constructor-time signal reservation policy: `auto`, `always`, `forced-only`, or `never`. |
 | `PEAK_CONTROLLER_MAX_PENDING_AGE_MS` | Maximum retry age for a pending transition. Default: `30000`; `0` disables this bound. |

@@ -87,9 +87,12 @@ typedef enum {
     PEAK_DETACH_REQUESTED_BACKEND_SIGNAL
 } PeakDetachRequestedBackend;
 
+static gboolean peak_detach_controller_signal_backend_supported(void);
+
 static pthread_once_t backend_configuration_initialized = PTHREAD_ONCE_INIT;
 static PeakDetachRequestedBackend configured_requested_backend =
     PEAK_DETACH_REQUESTED_BACKEND_AUTO;
+static gboolean configured_auto_prefer_signal = FALSE;
 static gboolean configured_auto_ptrace_requires_signal = FALSE;
 static long configured_auto_ptrace_scope = -1;
 
@@ -783,6 +786,17 @@ peak_detach_controller_init_backend_configuration_once(void)
         }
     }
 
+#ifndef PEAK_ATTACH_RUNTIME
+    if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
+        peak_detach_controller_signal_backend_supported()) {
+        const char* helper_path = g_getenv("PEAK_DETACH_HELPER");
+
+        /* A persistent helper would keep the application's wait-all loop open. */
+        configured_auto_prefer_signal =
+            helper_path == NULL || helper_path[0] == '\0';
+    }
+#endif
+
 #ifdef __linux__
     if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO) {
         const char* override = g_getenv("PEAK_TEST_PTRACE_SCOPE");
@@ -862,7 +876,7 @@ peak_detach_controller_auto_should_use_signal_backend(void)
         return TRUE;
     }
 
-    return FALSE;
+    return configured_auto_prefer_signal;
 }
 
 static gboolean

@@ -182,8 +182,11 @@ On Linux x86_64, requesting PEAK API validation also requires the exact-entry
 API and fails at configure time if it is absent. `PEAK_DETACH_BACKEND=helper`
 forces the external ptrace helper,
 `PEAK_DETACH_BACKEND=signal` forces the in-process strict signal backend, and
-plain unset/`strict`/`auto` uses `auto`: helper by default, with signal selected
-up front when Linux `ptrace_scope` is detected as blocking helper attachment.
+plain unset/`strict`/`auto` selects the in-process signal backend by default
+for Linux x86_64 and Arm64 preload. This avoids adding a persistent child to
+applications that wait for all children. A custom `PEAK_DETACH_HELPER` path
+opts into helper-first auto selection outside MPI when `ptrace_scope` permits.
+Live attach requires the external helper.
 Auto also falls back to signal when helper startup is unavailable or a
 structured helper STOP response reports permission denied, timeout, or
 unsupported. Helper protocol loss or no-response after STOP remains fail-stop
