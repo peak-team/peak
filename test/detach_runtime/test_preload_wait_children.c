@@ -48,8 +48,15 @@ static double monotonic_seconds(void)
     return now.tv_sec + now.tv_nsec * 1e-9;
 }
 
+static void child_cleanup(void)
+{
+    (void)peak_preload_wait_target(0);
+}
+
 static int child_work(int warm)
 {
+    if (atexit(child_cleanup) != 0)
+        return 1;
     unsigned long calls = 0;
     int result = 0;
     double end = monotonic_seconds() + (warm ? 0.15 : 0);

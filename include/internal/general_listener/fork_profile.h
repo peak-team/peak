@@ -1,5 +1,5 @@
-#ifndef PEAK_GENERAL_LISTENER_FORK_PROFILE_H
-#define PEAK_GENERAL_LISTENER_FORK_PROFILE_H
+#ifndef PEAK_FORK_PROFILE_H
+#define PEAK_FORK_PROFILE_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -21,4 +21,4 @@ void peak_fork_profile_finish(void);
 
 #endif
 
-#endif
+#endif /* PEAK_FORK_PROFILE_H */

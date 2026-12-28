@@ -74,7 +74,7 @@ peak_fork_monotonic_ns(void)
 static void
 peak_fork_prepare(void)
 {
-    fork_caller_pid = getpid();
+    fork_caller_pid = (pid_t)RAW(SYS_getpid, 0, 0, 0, 0);
 }
 
 static void
@@ -417,7 +417,9 @@ peak_fork_write_report(const char* directory)
     return published;
 }
 
-void
+/* Normal termination runs user atexit callbacks before unload. The child
+ * only reads its own counters here, never the parent's teardown objects. */
+__attribute__((destructor)) void
 peak_fork_profile_finish(void)
 {
     if (!peak_fork_child_active)

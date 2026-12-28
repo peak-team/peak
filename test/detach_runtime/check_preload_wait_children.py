@@ -68,8 +68,8 @@ def check_case(library, executable, mode):
         child = fields["child_pid"]
         if timing:
             expected_processes = {
-                child: (process.pid, {WAIT_TARGET: fields["child_calls"] + 1, FORK_TARGET: 1}),
-                fields["grandchild_pid"]: (child, {WAIT_TARGET: 2}),
+                child: (process.pid, {WAIT_TARGET: fields["child_calls"] + 2, FORK_TARGET: 1}),
+                fields["grandchild_pid"]: (child, {WAIT_TARGET: 3}),
             }
         else:
             expected_processes = {

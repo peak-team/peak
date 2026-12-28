@@ -6849,6 +6849,19 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
         return;
     }
 
+    PeakGeneralListener* self = PEAKGENERAL_LISTENER(listener);
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* Gum already supplies per-invocation storage. A child does not need a
+     * parent accounting slot or an entry on the parent's statistics stack. */
+    if (G_UNLIKELY(peak_fork_child_active)) {
+        if (peak_fork_profile_enter(self->hook_id)) {
+            priv->start_time = peak_second();
+            priv->initialized = TRUE;
+        }
+        thread_data.in_callback = FALSE;
+        return;
+    }
+#endif
     peak_general_listener_thread_state_initialize();
     if (G_UNLIKELY(!thread_data.self_mapped_valid)) {
         peak_general_listener_note_dropped_current_thread();
@@ -6856,14 +6869,6 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
         return;
     }
 
-    PeakGeneralListener* self = PEAKGENERAL_LISTENER(listener);
-#ifdef PEAK_HAVE_FORK_PROFILE
-    if (G_UNLIKELY(peak_fork_child_active) &&
-        !peak_fork_profile_enter(self->hook_id)) {
-        thread_data.in_callback = FALSE;
-        return;
-    }
-#endif
     size_t index = thread_data.self_mapped_id;
     PeakGeneralInvocationEntry* entry =
         peak_general_listener_push_invocation(priv);
@@ -6873,14 +6878,6 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
     entry->stack_address =
         peak_general_listener_invocation_stack_address(ic);
     entry->gum_stack_depth = gum_invocation_context_get_depth(ic);
-#ifdef PEAK_HAVE_FORK_PROFILE
-    if (G_UNLIKELY(peak_fork_child_active)) {
-        priv->start_time = peak_second();
-        priv->initialized = TRUE;
-        thread_data.in_callback = FALSE;
-        return;
-    }
-#endif
     gulong current_num_calls = peak_general_listener_num_calls_increment(
         self, peak_general_listener_num_calls_slot(self, index));
 #ifdef PEAK_ATTACH_RUNTIME
@@ -6909,6 +6906,17 @@ peak_general_listener_on_leave(GumInvocationListener* listener,
         return;
     }
     thread_data.in_callback = TRUE;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (G_UNLIKELY(peak_fork_child_active) && priv->stack_level == 0) {
+        if (listener != NULL)
+            peak_fork_profile_leave(((PeakGeneralListener*)listener)->hook_id,
+                                    (uint64_t)(priv->start_time * 1e9),
+                                    peak_general_listener_monotonic_ns());
+        priv->initialized = FALSE;
+        thread_data.in_callback = FALSE;
+        return;
+    }
+#endif
     if (!listener) {
         if (thread_data.initialized && thread_data.level > 0) {
             thread_data.level--;
@@ -6943,15 +6951,6 @@ peak_general_listener_on_leave(GumInvocationListener* listener,
     gfloat* min_time =
         peak_general_listener_min_time_slot(self, index);
     gdouble child_duration = 0.0;
-#ifdef PEAK_HAVE_FORK_PROFILE
-    if (G_UNLIKELY(peak_fork_child_active)) {
-        if (peak_general_listener_pop_invocation(priv, &child_duration))
-            peak_fork_profile_leave(self->hook_id, (uint64_t)(priv->start_time * 1e9),
-                                    (uint64_t)(end_time * 1e9));
-        thread_data.in_callback = FALSE;
-        return;
-    }
-#endif
     end_time -= priv->start_time;
     if (!peak_general_listener_pop_invocation(priv, &child_duration)) {
         thread_data.in_callback = FALSE;
@@ -7062,6 +7061,10 @@ peak_general_listener_fast_on_enter(gpointer user_data,
         return GUM_PEAK_FAST_ENTER_FALLBACK;
     }
     if (G_UNLIKELY(!thread_data.self_mapped_valid)) {
+#ifdef PEAK_HAVE_FORK_PROFILE
+        if (peak_fork_child_active)
+            return GUM_PEAK_FAST_ENTER_FALLBACK;
+#endif
         peak_general_listener_note_dropped_current_thread();
         return GUM_PEAK_FAST_ENTER_SKIP;
     }
