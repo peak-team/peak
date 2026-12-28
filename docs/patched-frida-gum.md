@@ -184,7 +184,9 @@ forces the external ptrace helper,
 `PEAK_DETACH_BACKEND=signal` forces the in-process strict signal backend, and
 plain unset/`strict`/`auto` selects the in-process signal backend by default
 for Linux x86_64 and Arm64 preload. This avoids adding a persistent child to
-applications that wait for all children. A custom `PEAK_DETACH_HELPER` path
+applications that wait for all children when signal setup succeeds. Initial
+signal setup failure can select the helper outside MPI if permitted.
+A custom `PEAK_DETACH_HELPER` path
 opts into helper-first auto selection outside MPI when `ptrace_scope` permits.
 Live attach requires the external helper.
 Auto also falls back to signal when helper startup is unavailable or a

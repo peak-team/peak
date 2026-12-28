@@ -198,8 +198,10 @@ rejection, redirect-attribution rejection, and single- and multithreaded
 physical detach/reattach lifecycle tests with MPI, CUDA, and OTF2 disabled.
 
 On Linux x86_64 and Arm64, preloading PEAK defaults to the in-process
-signal backend. This lets applications drain their own children with
-`wait()` or `waitpid(-1, ...)` and reach `ECHILD`. The external helper stays
+signal backend. If initial signal setup fails, automatic mode can still
+use the external helper where permitted. Set `PEAK_DETACH_BACKEND=signal`
+to rule out a helper child for programs that drain children with `wait()`
+or `waitpid(-1, ...)` until `ECHILD`. The external helper stays
 alive until PEAK shuts down, so waiting for every child can block indefinitely
 when using that backend. Live attach still requires the helper. It is installed
 at `${CMAKE_INSTALL_BINDIR}/peak_detach_helper` (normally
