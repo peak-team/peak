@@ -23,11 +23,6 @@
 #endif
 
 #include "general_listener.h"
-#include "internal/general_listener/fork_profile.h"
-#ifdef PEAK_HAVE_FORK_PROFILE
-#include "internal/exec_raw_syscall.h"
-#include <sys/syscall.h>
-#endif
 #include "detach_controller.h"
 #include "exec_interceptor.h"
 #include "internal/exec_interceptor_internal.h"
@@ -2507,9 +2502,6 @@ peak_should_wrap_main(int argc, char** argv)
 
 /* Original function pointer for exit(). */
 static void (*original_exit)(int) = NULL;
-#ifdef PEAK_HAVE_FORK_PROFILE
-static void (*original_immediate_exit)(int);
-#endif
 static _Atomic int peak_exit_interposer_unavailable = 0;
 
 static void
@@ -2605,27 +2597,6 @@ exit(int status)
     __builtin_unreachable();
 }
 
-#ifdef PEAK_HAVE_FORK_PROFILE
-/* A worker may use immediate exit to avoid inherited atexit handlers.
- * Do not run parent cleanup or resolve symbols from this path. */
-PEAK_API void
-_exit(int status)
-{
-    if (peak_fork_child_active)
-        peak_fork_profile_finish();
-    if (original_immediate_exit != NULL)
-        original_immediate_exit(status);
-    for (;;)
-        peak_exec_raw_syscall6(SYS_exit_group, status, 0, 0, 0, 0, 0);
-}
-
-PEAK_API void
-_Exit(int status)
-{
-    _exit(status);
-}
-#endif
-
 static int main_wrapper(int argc, char** argv, char** envp) {
     /* Initialize PEAK immediately before the application main(). */
     peak_init();
@@ -2658,9 +2629,6 @@ int __libc_start_main(main_fn main, int argc, char** argv,
         }
     }
     peak_resolve_real_exit();
-#ifdef PEAK_HAVE_FORK_PROFILE
-    original_immediate_exit = (void (*)(int))dlsym(RTLD_NEXT, "_exit");
-#endif
 
     /* Retain the application entry point for main_wrapper(). */
     real_main = main;

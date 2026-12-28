@@ -38,11 +38,6 @@ static GumAttachOptions pthread_create_attach_options = {
 static gboolean tid_mapping_initialized = FALSE;
 static PeakPthreadSlotRegistry pthread_slot_registry;
 static gpointer pthread_create_hook_address;
-#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
-typedef int (*PeakPthreadCreate)(pthread_t*, const pthread_attr_t*,
-                                 void* (*)(void*), void*);
-static _Atomic(PeakPthreadCreate) pthread_fork_heartbeat_create;
-#endif
 static gpointer pthread_join_hook_address;
 static gpointer pthread_detach_hook_address;
 extern pthread_t heartbeat_thread;
@@ -972,20 +967,6 @@ void pthread_listener_attach()
     }
     gum_interceptor_end_transaction(pthread_create_interceptor);
 
-#if defined(__linux__) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
-    /* Resolve in the owning runtime. A fork child must skip the inherited
-     * creation listener, whose registry belongs to the parent threads. */
-    GumPeakPcDiagnostics create_diagnostics;
-    if (pthread_create_hook_address != NULL &&
-        gum_interceptor_peak_get_pc_diagnostics(
-            pthread_create_interceptor, pthread_create_hook_address,
-            pthread_create_listener, &create_diagnostics)) {
-        atomic_store_explicit(&pthread_fork_heartbeat_create,
-            (PeakPthreadCreate)create_diagnostics.on_invoke_trampoline,
-            memory_order_release);
-    }
-#endif
-
 #endif
 
 #if defined(__linux__)
@@ -1053,9 +1034,6 @@ gboolean pthread_listener_dettach()
         return TRUE;
     }
 
-#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
-    atomic_store_explicit(&pthread_fork_heartbeat_create, NULL, memory_order_release);
-#endif
     pthread_listener_log_reclamation_diagnostics();
 
     gum_interceptor_begin_transaction(pthread_create_interceptor);
@@ -1170,18 +1148,6 @@ pthread_listener_mark_next_created_thread_helper(void)
 {
     pthread_next_create_is_helper = TRUE;
 }
-
-#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
-int
-pthread_listener_create_fork_heartbeat(pthread_t* thread,
-                                      const pthread_attr_t* attr,
-                                      void* (*start)(void*), void* arg)
-{
-    PeakPthreadCreate create = atomic_load_explicit(&pthread_fork_heartbeat_create,
-                                                     memory_order_acquire);
-    return create != NULL ? create(thread, attr, start, arg) : ENOTSUP;
-}
-#endif
 
 void
 pthread_listener_calibration_begin(void)

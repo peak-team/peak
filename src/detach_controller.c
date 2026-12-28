@@ -87,12 +87,9 @@ typedef enum {
     PEAK_DETACH_REQUESTED_BACKEND_SIGNAL
 } PeakDetachRequestedBackend;
 
-static gboolean peak_detach_controller_signal_backend_supported(void);
-
 static pthread_once_t backend_configuration_initialized = PTHREAD_ONCE_INIT;
 static PeakDetachRequestedBackend configured_requested_backend =
     PEAK_DETACH_REQUESTED_BACKEND_AUTO;
-static gboolean configured_auto_prefer_signal = FALSE;
 static gboolean configured_auto_ptrace_requires_signal = FALSE;
 static long configured_auto_ptrace_scope = -1;
 
@@ -786,17 +783,6 @@ peak_detach_controller_init_backend_configuration_once(void)
         }
     }
 
-#ifndef PEAK_ATTACH_RUNTIME
-    if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
-        peak_detach_controller_signal_backend_supported()) {
-        const char* helper_path = g_getenv("PEAK_DETACH_HELPER");
-
-        /* A persistent helper would keep the application's wait-all loop open. */
-        configured_auto_prefer_signal =
-            helper_path == NULL || helper_path[0] == '\0';
-    }
-#endif
-
 #ifdef __linux__
     if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO) {
         const char* override = g_getenv("PEAK_TEST_PTRACE_SCOPE");
@@ -876,14 +862,7 @@ peak_detach_controller_auto_should_use_signal_backend(void)
         return TRUE;
     }
 
-    if (!configured_auto_prefer_signal)
-        return FALSE;
-
-    /* Only an initial setup failure may select the helper. A later loss of
-     * the handler, contamination or a failed stop must still fail closed. */
-    (void)pthread_once(&signal_backend_initialized,
-                       peak_detach_controller_init_signal_backend_once);
-    return peak_detach_controller_signal_backend_signum_load() != 0;
+    return FALSE;
 }
 
 static gboolean
@@ -5528,8 +5507,7 @@ peak_detach_controller_warmup_backend(void)
         return;
     }
     if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
-        (configured_auto_prefer_signal ||
-         peak_detach_controller_auto_should_use_signal_backend())) {
+        peak_detach_controller_auto_should_use_signal_backend()) {
         return;
     }
 
@@ -5627,6 +5605,9 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
     gboolean attach_only = TRUE;
     gboolean ambiguous_batch = FALSE;
     gboolean creation_gate_active = FALSE;
+    gboolean auto_use_signal_backend =
+        requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
+        peak_detach_controller_auto_should_use_signal_backend();
 
     if (usable_count > PEAK_DETACH_CONTROLLER_MAX_BATCH_REQUESTS) {
         usable_count = PEAK_DETACH_CONTROLLER_MAX_BATCH_REQUESTS;
@@ -5782,10 +5763,6 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
                                                            usable_count);
         goto fail_without_stop_locked;
     }
-
-    gboolean auto_use_signal_backend =
-        requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
-        peak_detach_controller_auto_should_use_signal_backend();
 
     if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_SIGNAL ||
         auto_use_signal_backend) {

@@ -98,10 +98,7 @@ feeds final reporting after `peak_fini_impl()` converts `peak_main_time` to
 elapsed seconds.
 
 For each hook, the heartbeat samples total callback counts from all listener
-thread slots. The periodic scan skips per-thread reads until the first call
-publishes a marker on the listener. The marker stays set across slot reuse,
-retirement and reattachment. Boundary accounting and reports still read the
-full counters. The calibrated callback cost is `peak_general_overhead`, measured
+thread slots. The calibrated callback cost is `peak_general_overhead`, measured
 by temporarily attaching a dummy function when calibration is needed. Hook
 profile seconds are:
 

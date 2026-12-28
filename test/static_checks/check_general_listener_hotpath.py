@@ -2,7 +2,6 @@
 """Guard the target callback against steady-state blocking operations."""
 
 from pathlib import Path
-import re
 import sys
 
 
@@ -36,15 +35,6 @@ def function_body(source, name):
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
-
-
-def inside_lock(body, operation, acquire, release):
-    index = body.find(operation)
-    return (
-        index >= 0
-        and body.rfind(acquire, 0, index) > body.rfind(release, 0, index)
-        and body.find(release, index) >= 0
-    )
 
 
 def main():
@@ -112,14 +102,8 @@ def main():
     retire_slot = function_body(
         source, "peak_general_listener_retire_listener_slot"
     )
-    retire_thread = function_body(
-        source, "peak_general_listener_retire_current_thread_slot"
-    )
-    heartbeat = function_body(source, "void* peak_heartbeat_monitor")
     total_calls = function_body(source, "peak_general_listener_total_calls")
-    total_calls_prefix = function_body(
-        source, "peak_general_listener_total_calls_prefix_unlocked"
-    )
+    total_calls_prefix = function_body(source, "peak_general_listener_total_calls_prefix")
     refresh_hook_sample = function_body(
         source, "peak_general_listener_refresh_hook_sample_cache_unlocked"
     )
@@ -249,7 +233,8 @@ def main():
     require(
         "peak_general_listener_add_calls_saturating" not in source
         and "listener->retired_num_calls += calls" in retire_slot
-        and "gulong calls = listener->retired_num_calls;" in total_calls_prefix
+        and "gulong calls = 0;" in total_calls_prefix
+        and "calls = listener->retired_num_calls;" in total_calls_prefix
         and "calls += peak_general_listener_num_calls_load" in total_calls_prefix
         and "total_num_calls += peak_general_listener_num_calls_load" in publish
         and "sum_num_calls[i] += calls" in local_report
@@ -258,59 +243,10 @@ def main():
         "retirement, controller, heartbeat, report, and test snapshots",
     )
     require(
-        "peak_general_listener_total_calls_prefix_unlocked(listener, SIZE_MAX)"
-        in total_calls
-        and re.search(
-            r"peak_general_listener_total_calls_prefix_unlocked\(pg_listener,\s*slot_limit\)",
-            refresh_hook_sample,
-        ),
+        "peak_general_listener_total_calls_prefix(listener, SIZE_MAX)" in total_calls
+        and "peak_general_listener_total_calls_prefix(pg_listener, slot_limit)"
+        in refresh_hook_sample,
         "full and bounded call snapshots must use the same modular aggregation",
-    )
-    require(
-        "G_UNLIKELY(next == 1)" in increment
-        and "atomic_store_explicit(&listener->calls_seen, 1, memory_order_release)" in increment
-        and "slot_limit == SIZE_MAX ||" in refresh_hook_sample
-        and "atomic_load_explicit(&pg_listener->calls_seen, memory_order_acquire)" in refresh_hook_sample,
-        "only bounded heartbeat reads may skip the slots before the first call",
-    )
-    global_lock = "pthread_mutex_lock(&lock)"
-    global_unlock = "pthread_mutex_unlock(&lock)"
-    retired_lock = "g_mutex_lock(&listener->retired_mutex)"
-    retired_unlock = "g_mutex_unlock(&listener->retired_mutex)"
-    require(
-        inside_lock(
-            total_calls, "peak_general_listener_total_calls_prefix_unlocked(",
-            retired_lock, retired_unlock,
-        ),
-        "independent call snapshots must hold the listener retirement mutex",
-    )
-    require(
-        inside_lock(
-            retire_thread, "peak_general_listener_retire_listener_slot(",
-            global_lock, global_unlock,
-        )
-        and inside_lock(
-            retire_slot, "listener->retired_num_calls += calls",
-            retired_lock, retired_unlock,
-        )
-        and inside_lock(
-            retire_slot, "__atomic_store_n(calls_slot, 0,",
-            retired_lock, retired_unlock,
-        ),
-        "retirement must transfer and clear the slot under both locks",
-    )
-    require(
-        inside_lock(
-            heartbeat, "peak_general_listener_refresh_hook_sample_cache_unlocked(",
-            global_lock, global_unlock,
-        )
-        and not any(
-            token in body
-            for body in (total_calls_prefix, refresh_hook_sample)
-            for token in ("g_mutex_lock(", "pthread_mutex_lock(")
-        ),
-        "heartbeat snapshots must use the existing global lock without "
-        "acquiring a lock for each listener",
     )
     require(
         "PEAK_HOOK_UNRESOLVED" in threshold_adjacent_generation
