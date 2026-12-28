@@ -42,11 +42,19 @@ jobs:
         "$mpi_root/bin/python" -m pip install --only-binary=:all: --require-hashes \
           --index-url https://pypi.org/simple -r "$RUNNER_TEMP/peak-intel-mpi-requirements.txt"
         "$mpi_root/bin/python" -m pip check
-        export I_MPI_ROOT="$mpi_root" I_MPI_CC=gcc I_MPI_CXX=g++
+        # The wheel places the GNU Fortran modules under include/mpi/gfortran,
+        # but its mpif90 wrapper selects include/gfortran/<compiler-version>.
+        # Alias the actual vendor-supplied modules, never an empty directory.
+        if [[ ! -e "$mpi_root/include/gfortran" ]]; then
+          test -d "$mpi_root/include/mpi/gfortran"
+          ln -s mpi/gfortran "$mpi_root/include/gfortran"
+        fi
+        export I_MPI_ROOT="$mpi_root" I_MPI_CC=gcc I_MPI_CXX=g++ I_MPI_F90=gfortran
         export PATH="$mpi_root/bin:$PATH"
         export LD_LIBRARY_PATH="$mpi_root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         mpicc -show
         mpicxx -show
+        mpif90 -show
         mpirun --version
         # Check the library (not just the launcher) and execute a real collective.
         cat > "$RUNNER_TEMP/peak-intel-mpi-smoke.c" <<'EOF'
@@ -68,11 +76,29 @@ jobs:
         EOF
         mpicc "$RUNNER_TEMP/peak-intel-mpi-smoke.c" -o "$RUNNER_TEMP/peak-intel-mpi-smoke"
         timeout 30 mpiexec -n 2 "$RUNNER_TEMP/peak-intel-mpi-smoke"
+        cat > "$RUNNER_TEMP/peak-intel-mpi-smoke.f90" <<'EOF'
+        program smoke
+          use mpi
+          implicit none
+          integer :: rank, n, total, ierr, length
+          character(MPI_MAX_LIBRARY_VERSION_STRING) :: version
+          call MPI_Init(ierr)
+          call MPI_Comm_rank(MPI_COMM_WORLD, rank, ierr)
+          call MPI_Comm_size(MPI_COMM_WORLD, n, ierr)
+          call MPI_Allreduce(rank, total, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, ierr)
+          call MPI_Get_library_version(version, length, ierr)
+          call MPI_Finalize(ierr)
+          if (n /= 2 .or. total /= 1 .or. index(version, "Intel(R) MPI Library 2021.20.0") == 0) stop 1
+        end program
+        EOF
+        mpif90 "$RUNNER_TEMP/peak-intel-mpi-smoke.f90" -o "$RUNNER_TEMP/peak-intel-mpi-smoke-f"
+        timeout 30 mpiexec -n 2 "$RUNNER_TEMP/peak-intel-mpi-smoke-f"
         printf '%s\n' "$mpi_root/bin" >> "$GITHUB_PATH"
         {
           printf 'I_MPI_ROOT=%s\n' "$I_MPI_ROOT"
           printf 'I_MPI_CC=%s\n' "$I_MPI_CC"
           printf 'I_MPI_CXX=%s\n' "$I_MPI_CXX"
+          printf 'I_MPI_F90=%s\n' "$I_MPI_F90"
           printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH"
         } >> "$GITHUB_ENV"
 
