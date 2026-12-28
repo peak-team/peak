@@ -75,13 +75,13 @@ Checkpoint CSV rows count completed calls only and omit calls that are still in 
 
 ## Forked Children and Internal Helpers
 
-With Linux preload, a `fork()` child inherits patched CPU entries but has no
-heartbeat thread and does not publish the parent's report. PEAK suspends new
-CPU measurements in that child. With the bundled Linux Gum provider, a
-trampoline owned exclusively by a PEAK direct CPU listener takes new calls
-straight to the relocated prologue. Calls already active at fork keep their
-return path. The parent keeps measuring, and a successful profiled exec starts
-a fresh runtime.
+A Linux preload `fork()` child inherits installed CPU hooks. Their callbacks
+continue to run, including the return callbacks of calls active at fork. A
+fork child has no inherited heartbeat thread, and its measurements stay in
+the child's copy of the runtime. The parent report includes only the
+parent's measurements. PEAK does not publish a separate report for the
+inherited runtime at child exit. A successful profiled exec starts a fresh
+runtime.
 
 After `fork()` or `vfork()`, PEAK uses a bounded, allocation-free child path
 before the subsequent exec. It does not run the normal checkpoint or mutate

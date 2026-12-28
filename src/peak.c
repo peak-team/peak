@@ -1457,12 +1457,6 @@ peak_activate_runtime(void)
     if (peak_requested_work.cpu) {
         PeakProfilerCapabilityManifest capabilities;
 
-#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
-        /* The child inherits patched entries but no heartbeat or report owner.
-         * Skip new measurements there until exec initializes a fresh runtime. */
-        if (pthread_atfork(NULL, NULL, peak_general_listener_after_fork_child) != 0)
-            peak_log_warn("[peak] could not suspend profiling in fork children\n");
-#endif
         peak_general_listener_attach();
 #ifdef PEAK_ATTACH_RUNTIME
         peak_attach_capture_cpu_startup();

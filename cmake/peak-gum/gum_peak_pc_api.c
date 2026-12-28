@@ -1724,12 +1724,6 @@ static guintptr peak_invoke_normalize_address(guintptr pc);
 #include "peak_gum_unwind_frames.inc"
 #include "peak_gum_invoke_cfi.inc"
 
-/* The preload runtime supplies storage for the post-fork callback identity. */
-#ifndef PEAK_GUM_DYNAMIC_TLS
-__attribute__((weak, visibility("hidden")))
-GumPeakFastEnterFunc peak_gum_fork_child_bypass_enter = NULL;
-#endif
-
 gboolean PEAK_GUM_FAST_DISPATCH_SECTION
 _gum_function_context_begin_invocation(
     PeakGumFunctionContext17 * function_ctx,
@@ -1737,21 +1731,6 @@ _gum_function_context_begin_invocation(
     gpointer * caller_ret_addr,
     gpointer * next_hop)
 {
-#ifndef PEAK_GUM_DYNAMIC_TLS
-    GumPeakFastEnterFunc bypass_enter = __atomic_load_n(
-        &peak_gum_fork_child_bypass_enter, __ATOMIC_RELAXED);
-    if (G_UNLIKELY(bypass_enter != NULL)) {
-        GumPeakFastListener * listener =
-            peak_gum_context_fast_listener_for_enter(function_ctx);
-        if (listener != NULL && listener->on_enter == bypass_enter) {
-            /* The child has no controller or report owner for this listener.
-             * Leave inherited return frames alone and run new calls without
-             * creating an invocation frame. */
-            *next_hop = function_ctx->on_invoke_trampoline;
-            return FALSE;
-        }
-    }
-#endif
 #ifdef PEAK_GUM_DYNAMIC_TLS
     gpointer previous_guard = gum_tls_key_get_value(peak_gum_interceptor_guard_key);
     if (previous_guard == function_ctx->interceptor)

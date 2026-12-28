@@ -3,6 +3,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern unsigned long peak_general_listener_test_call_count(size_t hook_id)
+    __attribute__((weak));
+
 __attribute__((noinline, visibility("default")))
 int peak_preload_wait_target(int value)
 {
@@ -33,7 +36,14 @@ int main(void)
         return 1;
     }
     if (child == 0) {
-        _exit(peak_preload_wait_target(41));
+        unsigned long before = peak_general_listener_test_call_count != NULL
+            ? peak_general_listener_test_call_count(0) : 0;
+        int result = peak_preload_wait_target(41);
+        if (peak_general_listener_test_call_count != NULL &&
+            peak_general_listener_test_call_count(0) != before + 1) {
+            _exit(1);
+        }
+        _exit(result);
     }
 
     int status;

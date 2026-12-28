@@ -7077,19 +7077,6 @@ peak_general_listener_fast_on_enter(gpointer user_data,
     return GUM_PEAK_FAST_ENTER_INVOKE;
 }
 
-#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
-__attribute__((visibility("hidden")))
-GumPeakFastEnterFunc peak_gum_fork_child_bypass_enter;
-
-void
-peak_general_listener_after_fork_child(void)
-{
-    peak_general_listener_suspend_callbacks();
-    __atomic_store_n(&peak_gum_fork_child_bypass_enter,
-                     peak_general_listener_fast_on_enter, __ATOMIC_RELAXED);
-}
-#endif
-
 #if GUM_PEAK_FAST_LISTENER_VERSION >= 9
 static gpointer
 peak_general_listener_fast_translate_return_address(gpointer code_address)
