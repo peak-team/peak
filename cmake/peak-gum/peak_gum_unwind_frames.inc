@@ -58,6 +58,32 @@ static gboolean peak_uw_key_ready;
 static GMutex peak_uw_owners_lock;
 static PeakUwThread *peak_uw_owners;
 static guint64 peak_uw_next_cookie;
+#ifndef PEAK_GUM_DYNAMIC_TLS
+/* Only the forking thread survives in the child. Its inherited TLS and live
+ * return trampolines remain valid, but its old kernel TID does not exist in
+ * the child's task directory. Publish the new identity before another thread
+ * can reap that owner; do not discard frames on the inherited call stack. */
+static void peak_uw_fork_prepare(void) {
+  int saved_errno = errno;
+  g_mutex_lock(&peak_uw_owners_lock);
+  errno = saved_errno;
+}
+static void peak_uw_fork_parent(void) {
+  int saved_errno = errno;
+  g_mutex_unlock(&peak_uw_owners_lock);
+  errno = saved_errno;
+}
+static void peak_uw_fork_child(void) {
+  int saved_errno = errno;
+  if (peak_uw_thread != NULL) {
+    peak_uw_thread->tid = getpid();
+    peak_uw_thread->thread = pthread_self();
+    g_atomic_int_set(&peak_uw_thread->retired, 0);
+  }
+  g_mutex_unlock(&peak_uw_owners_lock);
+  errno = saved_errno;
+}
+#endif
 static void peak_uw_gum_context_destroy(gpointer data) {
   int saved_errno = errno;
 
@@ -85,6 +111,11 @@ gboolean gum_interceptor_peak_unwind_lifecycle_init(void) {
   if (peak_gum_interceptor_context_private.notify !=
       peak_gum_release_interceptor_thread_context_original)
     return FALSE;
+#ifndef PEAK_GUM_DYNAMIC_TLS
+  if (pthread_atfork(peak_uw_fork_prepare, peak_uw_fork_parent,
+                     peak_uw_fork_child) != 0)
+    return FALSE;
+#endif
   peak_gum_interceptor_context_private.notify = peak_uw_gum_context_destroy;
   return TRUE;
 }
