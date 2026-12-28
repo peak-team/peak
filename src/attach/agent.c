@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "internal/attach_protocol.h"
 #include "internal/attach_runtime_config.h"
+#ifdef __linux__
+#include "internal/attach_target_lock.h"
+#endif
 #include "frida-gum.h"
 #include "pthread_listener.h"
 
@@ -313,6 +316,15 @@ activate_runtime(void *data)
     configured = TRUE;
     if (!peak_attach_runtime_start(&message))
         goto failed;
+#ifdef __linux__
+    int runtime_fd = peak_attach_open_target_lock(getpid(), 0);
+    if (runtime_fd >= 0) {
+        struct flock runtime_lock = peak_attach_runtime_lock();
+        /* A successful lock stays held until exit or exec. */
+        if (fcntl(runtime_fd, F_SETLK, &runtime_lock) != 0)
+            close(runtime_fd);
+    }
+#endif
     send_ack(fd, "ready", message != NULL ? message :
         "PEAK is profiling until this process exits; normal PEAK reporting runs at exit");
     goto done;

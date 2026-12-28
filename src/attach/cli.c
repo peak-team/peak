@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "internal/attach_protocol.h"
 #include "internal/attach_runtime_config.h"
+#include "internal/attach_target_lock.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -906,36 +907,11 @@ static GVariant *build_configuration(GPtrArray *targets, const char *output)
     g_hash_table_unref(config);
     return configuration;
 }
-/* Keep lock inodes persistent: unlinking a held file permits a second inode
- * to admit another injector for the same target. */
 static int lock_target(guint pid)
 {
-    char directory[128], name[64];
-    snprintf(directory, sizeof(directory), "/tmp/peak-attach-locks-%lu",
-             (unsigned long)getuid());
-    if (mkdir(directory, 0700) && errno != EEXIST)
-        return -1;
-    int dir = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    struct stat info;
-    if (dir < 0)
-        return -1;
-    if (fstat(dir, &info) || !S_ISDIR(info.st_mode) ||
-        info.st_uid != getuid() || (info.st_mode & 0777) != 0700) {
-        close(dir);
-        errno = EPERM;
-        return -1;
-    }
-    snprintf(name, sizeof(name), "%u.lock", pid);
-    int fd = openat(dir, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    close(dir);
+    int fd = peak_attach_open_target_lock((pid_t)pid, 1);
     if (fd < 0)
         return -1;
-    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != getuid() ||
-        (info.st_mode & 0777) != 0600 || info.st_nlink != 1) {
-        close(fd);
-        errno = EPERM;
-        return -1;
-    }
     if (flock(fd, LOCK_EX | LOCK_NB)) {
         int saved = errno;
         close(fd);
@@ -1047,6 +1023,14 @@ int main(int argc, char **argv)
             perror("peak-attach: target activation lock");
         goto args_done;
     }
+#ifdef __linux__
+    struct flock runtime_lock = peak_attach_runtime_lock();
+    if (fcntl(target_lock, F_GETLK, &runtime_lock) == 0 &&
+        runtime_lock.l_type == F_WRLCK && runtime_lock.l_pid == (pid_t)pid) {
+        fprintf(stderr, "peak-attach: PEAK is already active in this process\n");
+        goto args_done;
+    }
+#endif
     char directory[] = "/tmp/peak-attach-XXXXXX";
     char socket_path[108] = {0};
     int listener = -1, peer = -1;

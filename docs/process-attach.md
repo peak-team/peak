@@ -111,6 +111,11 @@ PEAK begins runtime activation and registers process-exit handling. From that
 point onward, retries are refused even if startup fails after partially
 activating the runtime; its configuration and any callback-visible state must
 remain resident. A process with an existing PEAK runtime cannot be attached.
+On Linux, a successful attach records activation in the existing lock file
+when the CLI and target share that file and PID. Subsequent commands can then
+refuse a repeated attach before loading the agent again, including a renamed
+copy. The kernel releases the record on process exit or exec.
+
 Once activation is confirmed, `peak-attach` exits successfully while profiling
 continues in the target. The injected runtime stays resident until normal
 process exit, when PEAK writes its usual report. The command does not provide a
