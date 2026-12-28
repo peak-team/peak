@@ -5278,11 +5278,9 @@ peak_general_listener_refresh_hook_sample_cache_unlocked(
     gulong total_num_calls = 0;
     /* Published slots hold PeakGeneralListener objects. Only the heartbeat
      * passes a bounded slot limit and may skip an untouched listener. */
-    PeakGeneralListener* listener = (PeakGeneralListener*)array_listener[hook_id];
+    PeakGeneralListener* pg_listener = (PeakGeneralListener*)array_listener[hook_id];
     if (slot_limit == SIZE_MAX ||
-        atomic_load_explicit(&listener->calls_seen, memory_order_acquire) != 0) {
-        PeakGeneralListener* pg_listener =
-            PEAKGENERAL_LISTENER(array_listener[hook_id]);
+        atomic_load_explicit(&pg_listener->calls_seen, memory_order_acquire)) {
         total_num_calls =
             peak_general_listener_total_calls_prefix_unlocked(pg_listener,
                                                               slot_limit);

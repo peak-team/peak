@@ -266,6 +266,13 @@ def main():
         ),
         "full and bounded call snapshots must use the same modular aggregation",
     )
+    require(
+        "G_UNLIKELY(next == 1)" in increment
+        and "atomic_store_explicit(&listener->calls_seen, 1, memory_order_release)" in increment
+        and "slot_limit == SIZE_MAX ||" in refresh_hook_sample
+        and "atomic_load_explicit(&pg_listener->calls_seen, memory_order_acquire)" in refresh_hook_sample,
+        "only bounded heartbeat reads may skip the slots before the first call",
+    )
     global_lock = "pthread_mutex_lock(&lock)"
     global_unlock = "pthread_mutex_unlock(&lock)"
     retired_lock = "g_mutex_lock(&listener->retired_mutex)"

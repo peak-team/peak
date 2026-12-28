@@ -114,7 +114,10 @@ remain resident. A process with an existing PEAK runtime cannot be attached.
 On Linux, a successful attach records activation in the existing lock file
 when the CLI and target share that file and PID. Subsequent commands can then
 refuse a repeated attach before loading the agent again, including a renamed
-copy. The kernel releases the record on process exit or exec.
+copy. The kernel releases the record on process exit or exec. Closing any
+descriptor for the same lock file in the target also releases a POSIX record
+lock. If the record is unavailable, duplicate detection falls back to the
+agent after loading.
 
 Once activation is confirmed, `peak-attach` exits successfully while profiling
 continues in the target. The injected runtime stays resident until normal
