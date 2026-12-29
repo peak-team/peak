@@ -188,11 +188,20 @@ architecture-specific SHA-256 before exposing its arena pointers. Recheck
 both layouts when upgrading Gum. Rebuild externally provided patched
 devkits to pick up the fork changes.
 
-A user atfork handler registered before PEAK may run inside this critical
-section. The forking thread treats intercepted calls in that window as
-reentrant, so they run without profiling. Normal application callbacks
-resume after the locks are released. An atfork handler must not wait for
-another thread to perform work requiring the locked Gum state.
+In a Linux glibc preload, PEAK forwards the application's first
+`__register_atfork` call after registering its own callbacks. Registration
+preserves the application's callback pointers and DSO handle. The callbacks
+remain dormant until Gum initializes. Prepare handlers run in reverse
+order, so an application handler can create and join a profiled worker
+before Gum takes its locks. The parent and child release those locks
+before application callbacks run. Child measurements start in a fresh
+mapping, even when an early application child callback exits immediately.
+
+This ordering covers registrations that resolve through the preload
+library. Private libc calls, direct symbol lookups and handlers already
+registered when the library is dynamically loaded can bypass this ordering.
+The same-thread reentry guard still protects those cases. An unobserved
+handler waiting for another thread that needs a held Gum lock can block.
 
 ## Runtime Behavior
 

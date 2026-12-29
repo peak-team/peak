@@ -2634,6 +2634,80 @@ _Exit(int status)
 }
 #endif
 
+#if defined(PEAK_HAVE_FORK_PROFILE) && defined(__GLIBC__) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
+/* Register before forwarding the first application handler. Prepare runs
+ * in reverse registration order, so Gum takes its locks after that handler. */
+typedef void (*PeakAtforkCallback)(void);
+typedef int (*PeakRegisterAtfork)(PeakAtforkCallback, PeakAtforkCallback,
+                                   PeakAtforkCallback, void*);
+extern void *__dso_handle;
+
+static pthread_once_t peak_preload_atfork_once = PTHREAD_ONCE_INIT;
+static PeakRegisterAtfork peak_real_register_atfork;
+static int peak_preload_atfork_result = ENOSYS;
+static _Atomic(PeakAtforkCallback) peak_gum_atfork_prepare;
+static PeakAtforkCallback peak_gum_atfork_parent;
+static PeakAtforkCallback peak_gum_atfork_child;
+
+static void
+peak_preload_prepare_fork(void)
+{
+    PeakAtforkCallback prepare =
+        atomic_load_explicit(&peak_gum_atfork_prepare, memory_order_acquire);
+    if (prepare != NULL)
+        prepare();
+}
+
+static void
+peak_preload_parent_after_fork(void)
+{
+    if (atomic_load_explicit(&peak_gum_atfork_prepare, memory_order_acquire) != NULL)
+        peak_gum_atfork_parent();
+}
+
+static void
+peak_preload_child_after_fork(void)
+{
+    if (atomic_load_explicit(&peak_gum_atfork_prepare, memory_order_acquire) != NULL) {
+        peak_gum_atfork_child();
+        peak_fork_profile_early_child();
+    }
+}
+
+static void
+peak_preload_register_atfork_once(void)
+{
+    peak_real_register_atfork = (PeakRegisterAtfork)dlsym(RTLD_NEXT, "__register_atfork");
+    if (peak_real_register_atfork != NULL)
+        peak_preload_atfork_result = peak_real_register_atfork(
+            peak_preload_prepare_fork, peak_preload_parent_after_fork,
+            peak_preload_child_after_fork, __dso_handle);
+}
+
+PEAK_API int
+__register_atfork(PeakAtforkCallback prepare, PeakAtforkCallback parent,
+                  PeakAtforkCallback child, void* dso_handle)
+{
+    pthread_once(&peak_preload_atfork_once, peak_preload_register_atfork_once);
+    if (peak_real_register_atfork == NULL)
+        return ENOSYS;
+    return peak_real_register_atfork(prepare, parent, child, dso_handle);
+}
+
+__attribute__((visibility("hidden"))) int
+peak_gum_register_preload_atfork(PeakAtforkCallback prepare, PeakAtforkCallback parent,
+                                PeakAtforkCallback child)
+{
+    pthread_once(&peak_preload_atfork_once, peak_preload_register_atfork_once);
+    if (peak_preload_atfork_result == 0) {
+        peak_gum_atfork_parent = parent;
+        peak_gum_atfork_child = child;
+        atomic_store_explicit(&peak_gum_atfork_prepare, prepare, memory_order_release);
+    }
+    return peak_preload_atfork_result;
+}
+#endif
+
 static int main_wrapper(int argc, char** argv, char** envp) {
     /* Initialize PEAK immediately before the application main(). */
     peak_init();

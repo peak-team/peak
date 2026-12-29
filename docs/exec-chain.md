@@ -99,8 +99,10 @@ PEAK_TARGET_FILE=targets.txt LD_PRELOAD=/path/to/libpeak.so ./application
 
 Only select this mode when the child can use pthreads and the C runtime.
 In particular a child restricted to async-signal-safe operations until
-exec must keep it off. The child creates a private heartbeat on the
-first profiled call, outside the fork handler. Each heartbeat uses the
+exec must keep it off. The child starts its private heartbeat on
+the first profiled call after PEAK's child setup. Calls in earlier glibc
+child handlers can already contribute measurements without starting
+the heartbeat. Each heartbeat uses the
 previous interval's call count, calibrated callback time and global
 target ratio to choose a power-of-two timing stride. The first call of
 each function in a counter row is timed. Every observed entry is counted

@@ -18,7 +18,7 @@ CHILD_REPORT_KEY = "PEAK_FORK_CHILD_REPORT="
 
 def check_case(library, executable, mode):
     direct_children = {"churn": ("churn_child_pid", 8, 2),
-                       "earlier-prepare": ("earlier_child_pid", 1, 1)}
+                       "earlier-prepare": ("earlier_child_pid", 1, 2)}
     normal_exit = mode != "raw-exit"
     heartbeat = mode in ("warm", "parallel-warm")
     full_timing = mode == "timing" or mode in direct_children
@@ -55,7 +55,7 @@ def check_case(library, executable, mode):
             rows = list(csv.DictReader(stream))
         counts = [(row["function"], int(row["count"])) for row in rows
                   if row["function"] in (WAIT_TARGET, FORK_TARGET)]
-        expected_parent = {WAIT_TARGET: 2}
+        expected_parent = {WAIT_TARGET: 4 if mode == "earlier-prepare" else 2}
         if mode not in direct_children and not mode.startswith("parallel-"):
             expected_parent[FORK_TARGET] = 1 if normal_exit else 2
         if sorted(counts) != sorted(expected_parent.items()):

@@ -209,24 +209,29 @@ static void earlier_prepare(void)
     if (!earlier_prepare_enabled)
         return;
 
-    /* Exercise both regular Gum dispatch and the fast join replacement.
-     * This helper does no profiled work and can finish under the fork guard. */
     pthread_t thread;
+    int profile = 1;
     if (peak_preload_wait_target(41) != 42 ||
-        pthread_create(&thread, NULL, churn_leaf, NULL) != 0 ||
+        pthread_create(&thread, NULL, churn_leaf, &profile) != 0 ||
         pthread_join(thread, NULL) != 0)
         abort();
     earlier_prepare_called = 1;
 }
 
+static void earlier_child(void)
+{
+    if (earlier_prepare_enabled && peak_preload_wait_target(41) != 42)
+        _exit(1);
+}
+
 static void register_earlier_prepare(void)
 {
-    if (pthread_atfork(earlier_prepare, NULL, NULL) != 0)
+    if (pthread_atfork(earlier_prepare, NULL, earlier_child) != 0)
         abort();
 }
 
 /* Main executable preinit runs before the preload library's constructors.
- * Its prepare callback runs after PEAK's, with Gum locks already held. */
+ * Its prepare callback runs before PEAK acquires Gum locks. */
 __attribute__((used, section(".preinit_array")))
 static void (*const earlier_prepare_registration)(void) = register_earlier_prepare;
 

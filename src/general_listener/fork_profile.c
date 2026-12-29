@@ -50,6 +50,7 @@ typedef struct {
     pid_t pid;
     uint64_t started_ns;
     _Atomic int state;
+    _Atomic bool early;
     _Atomic int heartbeat_status;
     _Atomic uint64_t heartbeat_ticks;
     _Atomic uint64_t time_sample_mask;
@@ -68,14 +69,14 @@ static double overhead_ratio;
 static double call_cost_seconds;
 /* Each address space has one PID, including after nested forks. Keep
  * just a one-based row index in TLS to fit the preload DSO's TLS budget. */
-static pid_t process_pid;
+static _Atomic pid_t process_pid;
 static _Thread_local _Atomic unsigned local_row
     __attribute__((tls_model("initial-exec")));
 static PeakForkChild* child;
 
 bool peak_fork_child_active;
 
-_Static_assert(ATOMIC_INT_LOCK_FREE == 2 &&
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2 &&
                ATOMIC_LONG_LOCK_FREE == 2 &&
                ATOMIC_LLONG_LOCK_FREE == 2, "fork profiling requires lock-free counters");
 
@@ -133,11 +134,14 @@ peak_fork_counter(size_t hook)
 }
 
 static void
-peak_fork_child(void)
+peak_fork_reset_child(bool early)
 {
     int saved_errno = errno;
-    pid_t parent_pid = process_pid;
-    process_pid = (pid_t)RAW(SYS_getpid, 0, 0, 0, 0);
+    pid_t parent_pid = atomic_load_explicit(&process_pid, memory_order_acquire);
+    if (parent_pid == 0)
+        return;
+    pid_t pid = (pid_t)RAW(SYS_getpid, 0, 0, 0, 0);
+    atomic_store_explicit(&process_pid, pid, memory_order_relaxed);
     PeakForkChild* inherited = child;
     child = NULL;
     if (inherited != NULL)
@@ -152,8 +156,9 @@ peak_fork_child(void)
              * the initial representation of all lock-free integer atomics. */
             PeakForkChild* fresh = (PeakForkChild*)mapping;
             fresh->parent_pid = parent_pid;
-            fresh->pid = process_pid;
+            fresh->pid = pid;
             fresh->started_ns = peak_fork_monotonic_ns();
+            atomic_init(&fresh->early, early);
             child = fresh;
         } else {
             static const char failure[] = "[peak] Could not allocate fork child profile\n";
@@ -161,6 +166,27 @@ peak_fork_child(void)
         }
     }
     peak_fork_child_active = true;
+    errno = saved_errno;
+}
+
+__attribute__((visibility("hidden"))) void
+peak_fork_profile_early_child(void)
+{
+    peak_fork_reset_child(true);
+}
+
+static void
+peak_fork_child(void)
+{
+    int saved_errno = errno;
+    if (atomic_load_explicit(&process_pid, memory_order_acquire) !=
+        (pid_t)RAW(SYS_getpid, 0, 0, 0, 0)) {
+        peak_fork_reset_child(false);
+    } else if (child != NULL) {
+        /* Keep earlier application handlers' observations. The next
+         * invocation can start the heartbeat. */
+        atomic_store_explicit(&child->early, false, memory_order_relaxed);
+    }
     errno = saved_errno;
 }
 
@@ -215,15 +241,19 @@ peak_fork_profile_init(size_t count, char** names, unsigned interval_us,
     call_cost_seconds = cost_seconds;
 
 register_handlers:
-    process_pid = getpid();
     if (pthread_atfork(NULL, peak_fork_parent, peak_fork_child) != 0) {
         free(targets);
         targets = NULL;
         target_count = 0;
         child_size = 0;
         peak_log_warn("[peak] Could not register fork profiling handlers\n");
-    } else if (count != 0 && targets == NULL) {
-        peak_log_warn("[peak] Fork child reports unavailable: could not prepare report path or copy selectors\n");
+    } else {
+        /* The early callback may run in a child while startup is still
+         * publishing the report configuration or registering this callback. */
+        atomic_store_explicit(&process_pid, (pid_t)RAW(SYS_getpid, 0, 0, 0, 0),
+                              memory_order_release);
+        if (count != 0 && targets == NULL)
+            peak_log_warn("[peak] Fork child reports unavailable: could not prepare report path or copy selectors\n");
     }
 }
 
@@ -300,14 +330,17 @@ static bool
 peak_fork_activate(void)
 {
     int state = atomic_load_explicit(&child->state, memory_order_relaxed);
-    if (state == CHILD_IDLE &&
-        atomic_compare_exchange_strong_explicit(&child->state, &state, CHILD_ACTIVE,
-                                                memory_order_relaxed, memory_order_relaxed)) {
-        state = CHILD_ACTIVE;
-        if (heartbeat_interval_us != 0) {
-            int saved_errno = errno;
-            peak_fork_start_heartbeat();
-            errno = saved_errno;
+    if (state == CHILD_IDLE) {
+        if (atomic_load_explicit(&child->early, memory_order_relaxed))
+            return true;
+        if (atomic_compare_exchange_strong_explicit(&child->state, &state, CHILD_ACTIVE,
+                                                     memory_order_relaxed, memory_order_relaxed)) {
+            state = CHILD_ACTIVE;
+            if (heartbeat_interval_us != 0) {
+                int saved_errno = errno;
+                peak_fork_start_heartbeat();
+                errno = saved_errno;
+            }
         }
     }
     return state == CHILD_ACTIVE;
@@ -357,7 +390,7 @@ peak_fork_profile_leave(size_t hook, uint64_t start_ns, uint64_t end_ns)
 {
     if (child == NULL || hook >= target_count || start_ns == 0 || start_ns < child->started_ns ||
         end_ns < start_ns ||
-        atomic_load_explicit(&child->state, memory_order_relaxed) != CHILD_ACTIVE)
+        atomic_load_explicit(&child->state, memory_order_relaxed) == CHILD_FINISHED)
         return;
     PeakForkCounter* entry = peak_fork_counter(hook);
     atomic_fetch_add_explicit(&entry->timed_ns, end_ns - start_ns, memory_order_relaxed);
@@ -504,9 +537,8 @@ peak_fork_profile_finish(void)
         return;
     if ((pid_t)RAW(SYS_getpid, 0, 0, 0, 0) != child->pid)
         return;
-    int expected = CHILD_ACTIVE;
-    if (!atomic_compare_exchange_strong_explicit(&child->state, &expected, CHILD_FINISHED,
-                                                 memory_order_acq_rel, memory_order_acquire))
+    int state = atomic_exchange_explicit(&child->state, CHILD_FINISHED, memory_order_acq_rel);
+    if (state == CHILD_FINISHED || (state == CHILD_IDLE && peak_fork_total_calls() == 0))
         return;
     int saved_errno = errno;
     const char* directory = peak_output_identity_fork_directory();

@@ -1739,6 +1739,18 @@ peak_gum_fork_guard_active(void)
     return (peak_uw_internal & PEAK_GUM_FORK_GUARD) != 0;
 }
 
+extern int peak_gum_register_preload_atfork(void (*)(void), void (*)(void), void (*)(void))
+    __attribute__((weak, visibility("hidden")));
+
+static int
+peak_gum_register_fork_callbacks(void (*prepare)(void), void (*parent)(void),
+                                void (*child)(void))
+{
+    if (peak_gum_register_preload_atfork != NULL)
+        return peak_gum_register_preload_atfork(prepare, parent, child);
+    return pthread_atfork(prepare, parent, child);
+}
+
 G_GNUC_INTERNAL extern gpointer peak_gum_mspace_main;
 G_GNUC_INTERNAL extern gpointer peak_gum_mspace_internal;
 

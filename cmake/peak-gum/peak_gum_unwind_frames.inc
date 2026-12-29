@@ -70,6 +70,8 @@ static void peak_uw_fork_prepare(void) {
   errno = saved_errno;
 }
 static void peak_uw_fork_parent(void) {
+  if (!peak_gum_fork_guard_active())
+    return;
   int saved_errno = errno;
   peak_gum_fork_unlock();
   g_mutex_unlock(&peak_uw_owners_lock);
@@ -77,6 +79,8 @@ static void peak_uw_fork_parent(void) {
   errno = saved_errno;
 }
 static void peak_uw_fork_child(void) {
+  if (!peak_gum_fork_guard_active())
+    return;
   int saved_errno = errno;
   peak_gum_fork_unlock();
   if (peak_uw_thread != NULL) {
@@ -117,7 +121,7 @@ gboolean gum_interceptor_peak_unwind_lifecycle_init(void) {
       peak_gum_release_interceptor_thread_context_original)
     return FALSE;
 #ifndef PEAK_GUM_DYNAMIC_TLS
-  if (pthread_atfork(peak_uw_fork_prepare, peak_uw_fork_parent,
+  if (peak_gum_register_fork_callbacks(peak_uw_fork_prepare, peak_uw_fork_parent,
                      peak_uw_fork_child) != 0)
     return FALSE;
 #endif
@@ -685,12 +689,14 @@ static void peak_gum_fork_prepare(void) {
 }
 
 static void peak_gum_fork_finish(void) {
+  if (!peak_gum_fork_guard_active())
+    return;
   peak_gum_fork_unlock();
   peak_uw_internal &= ~PEAK_GUM_FORK_GUARD;
 }
 
 static void peak_gum_register_fork_handlers(void) {
-  peak_gum_fork_ready = pthread_atfork(peak_gum_fork_prepare, peak_gum_fork_finish,
+  peak_gum_fork_ready = peak_gum_register_fork_callbacks(peak_gum_fork_prepare, peak_gum_fork_finish,
                                       peak_gum_fork_finish) == 0;
 }
 #endif
