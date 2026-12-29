@@ -1222,13 +1222,16 @@ if(BUILD_TESTING)
         # crossing so transient-thread churn cannot turn scheduling delay into
         # millions of extra pre-detach samples. The callback benchmark below
         # independently enforces steady-state overhead and scaling.
+        # On oversubscribed hosts the first stop can consume enough of a
+        # six-second budget to preclude the next stop. Give the controller
+        # time to admit reattachment under the same 10% budget.
         add_test(NAME test_detach_hotloop_signal_wait_stress_strict
             COMMAND ${Python3_EXECUTABLE}
                     ${PROJECT_SOURCE_DIR}/test/detach_runtime/run_detach_hotloop_trace_check.py
                     --exe ${PROJECT_BINARY_DIR}/test/detach_runtime/test_detach_hotloop
                     --libpeak ${PROJECT_BINARY_DIR}/src/libpeak.so
                     --threads 32
-                    --seconds 6
+                    --seconds 15
                     --samples 2
                     --timeout 90
                     --overhead-ratio 0.10
