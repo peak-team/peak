@@ -10,6 +10,7 @@
 #include "pthread_listener.h"
 #include "logging.h"
 #include "internal/general_listener/attach_policy.h"
+#include "internal/general_listener/fork_profile.h"
 #include "internal/gum_module_mutation.h"
 #include "internal/unsafe_gum_prologue.h"
 #include "internal/target_resolver.h"
@@ -2812,12 +2813,9 @@ dlopen_interceptor_attach_candidates(
         *retry_later = TRUE;
         return;
     }
-    if (!peak_gum_module_mutation_try_begin()) {
-        for (size_t i = 0; i < candidate_count; i++)
-            dlopen_interceptor_release_attach_candidate(&candidates[i]);
-        *retry_later = TRUE;
-        return;
-    }
+#ifndef PEAK_HAVE_FORK_PROFILE
+    peak_gum_module_mutation_begin();
+#endif
     if (use_batch) {
         dlopen_interceptor_attach_candidate_batch(candidates,
                                                   mutation_requests,
@@ -2832,7 +2830,9 @@ dlopen_interceptor_attach_candidates(
                                                    retained_handle_for_hooks,
                                                    retry_later);
     }
+#ifndef PEAK_HAVE_FORK_PROFILE
     peak_gum_module_mutation_end();
+#endif
 }
 
 static gboolean
@@ -3311,6 +3311,13 @@ dlopen_interceptor_attach_from_request(PeakDlopenDynamicAttachRequest* request,
     }
 
 publish_resolved_targets:
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* Preserve the drain's publication order. Acquire the module gate before
+     * the listener mutex so fork can take the mutex while module sync waits
+     * for the loader. Runtime CPU transitions try the gate without waiting. */
+    if (resolved_count != 0)
+        peak_gum_module_mutation_begin();
+#endif
     peak_general_listener_controller_lock();
     if (interceptor != target_interceptor ||
         hook_address == NULL ||
@@ -3319,6 +3326,10 @@ publish_resolved_targets:
         peak_demangled_strings == NULL ||
         peak_hook_address_count < target_count) {
         peak_general_listener_controller_unlock();
+#ifdef PEAK_HAVE_FORK_PROFILE
+        if (resolved_count != 0)
+            peak_gum_module_mutation_end();
+#endif
         gum_interceptor_unignore_current_thread(target_interceptor);
         peak_general_listener_fast_unignore_current_thread();
         g_free(attach_statuses);
@@ -3430,6 +3441,10 @@ publish_resolved_targets:
     }
     dlopen_interceptor_refresh_unresolved_non_fftw_unlocked();
     peak_general_listener_controller_unlock();
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (resolved_count != 0)
+        peak_gum_module_mutation_end();
+#endif
     gum_interceptor_unignore_current_thread(target_interceptor);
     peak_general_listener_fast_unignore_current_thread();
     g_free(attach_statuses);
