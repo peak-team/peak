@@ -596,8 +596,8 @@ int main(void)
     (void) sync_available;
     (void) invocation_stack_entry_matches;
     (void) unwind_thread_joined;
-#if !defined(GUM_PEAK_UNWIND_FRAME_API_VERSION) || GUM_PEAK_UNWIND_FRAME_API_VERSION != 4
-#error Missing PEAK unwind frame capability
+#if !defined(GUM_PEAK_UNWIND_FRAME_API_VERSION) || GUM_PEAK_UNWIND_FRAME_API_VERSION != 5
+#error Missing PEAK fork-aware unwind frame revision 5
 #endif
     if (gum_interceptor_peak_unwind_frame_api_version() != GUM_PEAK_UNWIND_FRAME_API_VERSION) return 2;
     (void) gum_interceptor_peak_unwind_reconcile_current_thread;
@@ -629,7 +629,7 @@ int main(void)
     if(NOT PEAK_GUM_HAS_PEAK_PC_API)
         message(FATAL_ERROR
             "The selected Frida Gum devkit does not expose a linkable PEAK PC classification API. "
-            "Update the caller-provided patched devkit (including checked entry-range revision 3), or use PEAK_FRIDA_GUM_PROVIDER=auto with FRIDA_GUM_* unset.")
+            "Update the caller-provided patched devkit (including checked entry-range revision 3 and fork-aware unwind frame revision 5), or use PEAK_FRIDA_GUM_PROVIDER=auto with FRIDA_GUM_* unset.")
     endif()
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -101,7 +101,10 @@ cmake -S . -B build-patched-gum \
 
 Selecting `patched-devkit` fails configuration unless the selected headers and
 `libfrida-gum.a` expose the current revision query, native entry-range classifier, and a linkable
-PEAK PC-classification API. On Linux x86_64,
+PEAK PC-classification API. Linux x86-64 and Arm64 also require unwind
+frame revision 5 for fork-aware thread ownership and callback ordering.
+Rebuild the header and archive together when upgrading from revision 4.
+On Linux x86_64,
 the devkit must also expose the exact-entry attach API shown below; otherwise
 Gum can follow an exported tail jump and attribute wrapper calls to the
 downstream implementation. See
