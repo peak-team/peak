@@ -388,6 +388,30 @@ main(int argc, char** argv)
                     wrong_owner_stats.module_symbol_enumerations == 0,
                     "ordinary fallback skips enumeration of a different owned link-map");
         peak_target_resolution_clear(&ordinary.resolution);
+        if (owned_available) {
+            struct link_map* owner_a = NULL;
+            expect_true(module_a != NULL &&
+                        dlinfo(module_a, RTLD_DI_LINKMAP, &owner_a) == 0 &&
+                        owner_a != NULL,
+                        "obtain first module's link-map for path diagnostics");
+            if (owner_a != NULL) {
+                PeakTargetResolveRequest correct_owner = {
+                    .selector = ordinary.selector,
+                    .module_path = PEAK_TEST_SYMBOL_MODULE_A,
+                    .ordinary_first_match = TRUE,
+                    .owned_module = owner_a,
+                };
+                PeakTargetResolverDiagnostics correct_owner_stats;
+                peak_target_resolver_reset_diagnostics();
+                peak_target_resolver_resolve_many(&correct_owner, 1);
+                peak_target_resolver_get_diagnostics(&correct_owner_stats);
+                expect_true(correct_owner.result == PEAK_TARGET_RESOLVE_UNIQUE &&
+                            correct_owner_stats.module_path_canonicalizations + 1 ==
+                                wrong_owner_stats.module_path_canonicalizations,
+                            "only the eligible link-map can incur canonicalization");
+                peak_target_resolution_clear(&correct_owner.resolution);
+            }
+        }
         PeakTargetResolveRequest mixed_owner[2] = {
             {
                 .selector = ordinary.selector,

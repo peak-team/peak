@@ -1246,8 +1246,13 @@ peak_target_collect_batch_module(GumModule* module, gpointer user_data)
 
         if (context->selector == NULL)
             continue;
-        if (context->owned_module != NULL && context->owned_module == module_owner)
+        if (context->owned_module != NULL && module_owner != NULL) {
+            if (context->owned_module != module_owner) {
+                context->matches_current_module = FALSE;
+                continue;
+            }
             *context->owned_module_seen = TRUE;
+        }
 
         context->matches_current_module =
             peak_target_module_matches(context->selector->module, current_module,
