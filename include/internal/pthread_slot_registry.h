@@ -31,6 +31,7 @@ typedef struct {
     PeakPthreadSlotToken token;
     pid_t kernel_tid;
     bool occupied;
+    bool tid_reused;
     bool detached;
     bool final_destructor_pass;
     bool exit_pending;
@@ -99,7 +100,8 @@ bool peak_pthread_slot_registry_mark_detached(
 bool peak_pthread_slot_registry_mark_final_destructor(
     PeakPthreadSlotRegistry* registry,
     PeakPthreadSlotToken token,
-    bool* became_exit_pending);
+    bool* became_exit_pending,
+    bool* last_application_thread);
 size_t peak_pthread_slot_registry_snapshot_exit_pending(
     PeakPthreadSlotRegistry* registry,
     PeakPthreadDetachedCandidate* candidates,

@@ -4,6 +4,7 @@
 #include "detach_controller.h"
 #include "logging.h"
 #include "internal/general_listener/fork_profile.h"
+#include "internal/general_listener/output_identity.h"
 #include "internal/pthread_slot_registry.h"
 #include "internal/signal_policy_internal.h"
 #include "internal/gum_module_mutation.h"
@@ -281,9 +282,21 @@ peak_pthread_slot_destructor(void* data)
         };
         bool became_exit_pending = false;
 
+        bool* last = NULL;
+#ifdef PEAK_HAVE_FORK_PROFILE
+        bool last_in_child = false;
+        if (peak_output_identity_is_fork_child())
+            last = &last_in_child;
+#endif
         (void)peak_pthread_slot_registry_mark_final_destructor(
-            &pthread_slot_registry, token, &became_exit_pending);
+            &pthread_slot_registry, token, &became_exit_pending, last);
         pthread_listener_wake_reclaimer_if_pending(became_exit_pending);
+#ifdef PEAK_HAVE_FORK_PROFILE
+        /* Returning from a worker or calling pthread_exit does not run
+         * process destructors while our controller is still alive. */
+        if (last_in_child)
+            peak_fork_profile_finish();
+#endif
     }
 }
 
@@ -307,6 +320,10 @@ peak_pthread_start(void* data)
     /* The handshake can call instrumented libc functions before the slot
      * exists. Keep profiler bootstrap calls from caching an invalid slot. */
     pthread_thread_excluded = TRUE;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (peak_output_identity_is_fork_child())
+        peak_gum_clear_reused_child_thread_context();
+#endif
     gboolean wait_clock_available =
         clock_gettime(CLOCK_MONOTONIC, &wait_started) == 0;
 
@@ -1337,7 +1354,7 @@ pthread_listener_test_mark_current_thread_final_destructor(void)
         .generation = pthread_slot_identity.generation,
     };
     int marked = peak_pthread_slot_registry_mark_final_destructor(
-        &pthread_slot_registry, token, &became_exit_pending);
+        &pthread_slot_registry, token, &became_exit_pending, NULL);
     pthread_listener_wake_reclaimer_if_pending(became_exit_pending);
     return marked;
 }

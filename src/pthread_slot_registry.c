@@ -131,7 +131,7 @@ peak_pthread_slot_registry_find_unlocked(PeakPthreadSlotRegistry* registry,
     for (size_t index = 0; index < registry->capacity; index++) {
         PeakPthreadSlotRegistryEntry* entry = &registry->entries[index];
 
-        if (entry->occupied &&
+        if (entry->occupied && !entry->tid_reused &&
             peak_pthread_slot_registry_tid_equal(entry->tid, tid)) {
             return entry;
         }
@@ -285,6 +285,13 @@ peak_pthread_slot_registry_reserve_insert(PeakPthreadSlotRegistry* registry,
 
     (void)pthread_mutex_lock(&registry->mutex);
     old_entry = peak_pthread_slot_registry_find_unlocked(registry, tid);
+    /* libc may reuse a pthread_t between the real join returning and
+     * PEAK retiring its captured generation. Hide that identity without
+     * invalidating the old token or losing its physical slot. */
+    if (old_entry != NULL && old_entry->final_destructor_pass) {
+        old_entry->tid_reused = true;
+        old_entry = NULL;
+    }
     if (registry->reusable_count != 0) {
         slot = registry->reusable[registry->reusable_head];
         registry->reusable_head =
@@ -530,11 +537,14 @@ bool
 peak_pthread_slot_registry_mark_final_destructor(
     PeakPthreadSlotRegistry* registry,
     PeakPthreadSlotToken token,
-    bool* became_exit_pending)
+    bool* became_exit_pending,
+    bool* last_application_thread)
 {
     PeakPthreadSlotRegistryEntry* entry;
     bool became_pending = false;
 
+    if (last_application_thread != NULL)
+        *last_application_thread = false;
     if (became_exit_pending != NULL) {
         *became_exit_pending = false;
     }
@@ -546,6 +556,18 @@ peak_pthread_slot_registry_mark_final_destructor(
     entry = peak_pthread_slot_registry_find_token_unlocked(registry, token);
     if (entry != NULL) {
         entry->final_destructor_pass = true;
+        /* The child registers only application threads. Test under the
+         * registration lock so concurrent exits elect a single finalizer. */
+        if (last_application_thread != NULL) {
+            *last_application_thread = true;
+            for (size_t i = 0; i < registry->next_slot; ++i) {
+                const PeakPthreadSlotRegistryEntry* peer = &registry->entries[i];
+                if (peer->occupied && !peer->final_destructor_pass) {
+                    *last_application_thread = false;
+                    break;
+                }
+            }
+        }
         became_pending =
             peak_pthread_slot_registry_update_exit_pending_unlocked(
                 registry, entry);
@@ -671,7 +693,7 @@ peak_pthread_slot_registry_snapshot(PeakPthreadSlotRegistry* registry,
     for (size_t index = 0; index < registry->capacity; index++) {
         PeakPthreadSlotRegistryEntry* entry = &registry->entries[index];
 
-        if (!entry->occupied) {
+        if (!entry->occupied || entry->tid_reused) {
             continue;
         }
         if (tids == NULL || slots == NULL || count == capacity) {

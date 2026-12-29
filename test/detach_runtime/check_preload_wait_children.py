@@ -20,6 +20,8 @@ CHILD_REPORT_KEY = "PEAK_FORK_CHILD_REPORT="
 def check_case(library, executable, mode):
     direct_children = {"churn": ("churn_child_pid", 8, 2),
                        "earlier-prepare": ("earlier_child_pid", 1, 2)}
+    thread_exit_cases = {"thread-return": {WAIT_TARGET: 2},
+                         "thread-pthread-exit": {WAIT_TARGET: 3}}
     normal_exit = mode not in ("raw-exit", "signal-exit", "signal-exit-stalled-report",
                                "live-worker-exit")
     heartbeat = mode in ("warm", "parallel-warm")
@@ -70,7 +72,12 @@ def check_case(library, executable, mode):
         counts = [(row["function"], int(row["count"])) for row in rows
                   if row["function"] in (WAIT_TARGET, FORK_TARGET)]
         expected_parent = {WAIT_TARGET: 4 if mode == "earlier-prepare" else 2}
-        if mode not in direct_children and not mode.startswith("parallel-"):
+        if mode in thread_exit_cases:
+            expected_parent = {WAIT_TARGET: 1}
+        if mode == "churn":
+            completed, = re.findall(r"^churn_completed ([0-9]+)$", output, re.MULTILINE)
+            expected_parent[WAIT_TARGET] += int(completed)
+        if mode not in direct_children and mode not in thread_exit_cases and not mode.startswith("parallel-"):
             expected_parent[FORK_TARGET] = 1 if normal_exit else 2
         if sorted(counts) != sorted(expected_parent.items()):
             raise SystemExit(f"expected parent calls {expected_parent}, got {counts}")
@@ -86,6 +93,13 @@ def check_case(library, executable, mode):
             if len(children) != number or len(set(children)) != number:
                 raise SystemExit(f"expected {number} distinct {key} values, got {children}")
             expected_processes = {int(pid): (process.pid, {WAIT_TARGET: calls}) for pid in children}
+        elif mode in thread_exit_cases:
+            children = re.findall(r"^thread_child_pid ([0-9]+)$", output, re.MULTILINE)
+            if len(children) != 1:
+                raise SystemExit(f"expected one thread_child_pid value, got {children}")
+            expected_processes = {
+                int(children[0]): (process.pid, thread_exit_cases[mode])
+            }
         else:
             fields = {}
             keys = (("child_pid", "grandchild_pid", "child_calls") if normal_exit else
@@ -151,7 +165,7 @@ def main():
     failures = []
     for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit", "signal-exit",
                  "signal-exit-stalled-report", "live-worker-exit", "churn",
-                 "earlier-prepare"):
+                 "earlier-prepare", "thread-return", "thread-pthread-exit"):
         print(f"Checking fork probe mode: {mode}", flush=True)
         try:
             check_case(library, executable, mode)

@@ -308,7 +308,7 @@ run_detached_reclamation_checks(void)
     CHECK(peak_pthread_slot_registry_mark_kernel_tid(
         &registry, late_detach_token, 1001));
     CHECK(peak_pthread_slot_registry_mark_final_destructor(
-        &registry, late_detach_token, &became_exit_pending));
+        &registry, late_detach_token, &became_exit_pending, NULL));
     CHECK(!became_exit_pending);
     CHECK(peak_pthread_slot_registry_exit_pending_count(
               &registry, &max_pending) == 0);
@@ -380,7 +380,7 @@ run_detached_reclamation_checks(void)
     CHECK(peak_pthread_slot_registry_exit_pending_count(
               &registry, NULL) == 0);
     CHECK(peak_pthread_slot_registry_mark_final_destructor(
-        &registry, detached_at_create_token, &became_exit_pending));
+        &registry, detached_at_create_token, &became_exit_pending, NULL));
     CHECK(became_exit_pending);
 
     /* Every snapshot is bounded by its caller-supplied scan budget and the
@@ -428,6 +428,22 @@ main(void)
     peak_pthread_slot_registry_destroy(&registry);
     CHECK(peak_pthread_slot_registry_init(&registry, 4));
     CHECK(run_detached_reclamation_checks() == 0);
+    peak_pthread_slot_registry_destroy(&registry);
+    /* A successful join may retire its captured generation after another
+     * creator already reused the pthread_t. Neither generation is lost. */
+    CHECK(peak_pthread_slot_registry_init(&registry, 2));
+    PeakPthreadSlotToken previous, current, found;
+    pthread_t tid = pthread_self();
+    CHECK(peak_pthread_slot_registry_reserve_insert(&registry, tid, &previous));
+    CHECK(peak_pthread_slot_registry_mark_final_destructor(&registry, previous, NULL, NULL));
+    CHECK(peak_pthread_slot_registry_reserve_insert(&registry, tid, &current));
+    CHECK(peak_pthread_slot_registry_capture(&registry, tid, &found));
+    CHECK(found.generation == current.generation && found.slot != previous.slot);
+    CHECK(peak_pthread_slot_registry_begin_retire(&registry, previous));
+    CHECK(peak_pthread_slot_registry_complete_retire(&registry, previous, true));
+    CHECK(registry.reusable_count == 1);
+    CHECK(peak_pthread_slot_registry_capture(&registry, tid, &found));
+    CHECK(found.generation == current.generation);
     peak_pthread_slot_registry_destroy(&registry);
     puts("pthread_slot_registry_ok");
     return 0;

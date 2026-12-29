@@ -15,6 +15,7 @@
 
 #ifdef PEAK_HAVE_FORK_PROFILE
 bool peak_fork_report_immediate_exit(void) { abort(); }
+void peak_fork_profile_finish(void) { abort(); }
 #endif
 
 gboolean* peak_need_detach;
@@ -1043,6 +1044,15 @@ main(int argc, char** argv)
     /* Match PEAK's production initialization contract before any mutation. */
     peak_detach_controller_configure_mpi_process(FALSE);
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (strcmp(argv[1], "fork-budget") == 0) {
+        check_true("no parent credit", peak_fork_budget_reserve(0.25, 2, 0.25, 1) == 0);
+        check_true("carry excess", peak_fork_budget_reserve(0.625, 2, 0.25, 1) == 0.125);
+        check_true("cap at one interval", peak_fork_budget_reserve(5, 2, 0.25, 1) == 0.25);
+        check_true("no heartbeat", peak_fork_budget_reserve(5, 2, 0.25, 0) == 0);
+        return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
+#endif
     if (strcmp(argv[1], "general-listener-shutdown-prepare-fail-closed") == 0) {
         return run_shutdown_prepare_fail_closed();
     }

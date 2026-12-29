@@ -259,8 +259,20 @@ static void peak_uw_owner_free(PeakUwThread *owner) {
   PeakUwBlock *b = owner->blocks;
   while (b) {
     PeakUwBlock *next = b->next;
+#ifndef PEAK_GUM_DYNAMIC_TLS
+    /* Atfork takes the owners mutex before cloning the process. Libgcc
+     * releases registration objects through free, which may be selected
+     * as a PEAK target. Suppress nested dispatch while holding the mutex. */
+    guint previous_internal = peak_uw_internal;
+    peak_uw_internal |= PEAK_GUM_FORK_GUARD;
+    g_mutex_lock(&peak_uw_owners_lock);
+#endif
     for (guint i = 0; i < PEAK_UW_SLOTS; i++)
       __deregister_frame(b->frames[i].eh);
+#ifndef PEAK_GUM_DYNAMIC_TLS
+    g_mutex_unlock(&peak_uw_owners_lock);
+    peak_uw_internal = previous_internal;
+#endif
     munmap(b, b->bytes);
     b = next;
   }
@@ -544,10 +556,16 @@ static gboolean peak_uw_grow(void) {
     munmap(b, bytes);
     return FALSE;
   }
-  /* Cancellation is disabled by prepare until every FDE has an owner. */
+  /* Cancellation is disabled by prepare until every FDE has an owner.
+   * Keep libgcc registration inside the fork snapshot's lock. */
+#ifndef PEAK_GUM_DYNAMIC_TLS
+  g_mutex_lock(&peak_uw_owners_lock);
+#endif
   for (guint i = 0; i < PEAK_UW_SLOTS; i++)
     __register_frame(b->frames[i].eh);
+#ifdef PEAK_GUM_DYNAMIC_TLS
   g_mutex_lock(&peak_uw_owners_lock);
+#endif
   b->next = peak_uw_thread->blocks;
   peak_uw_thread->blocks = b;
   g_mutex_unlock(&peak_uw_owners_lock);

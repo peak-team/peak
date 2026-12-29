@@ -552,6 +552,11 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
       ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict;PEAK_DETACH_BACKEND=helper;PEAK_DETACH_HELPER=$<TARGET_FILE:test_detach_fake_helper>;FAKE_DETACH_HELPER_SCENARIO=shutdown-missing-response"
       PASS_REGULAR_EXPRESSION "general-listener-idle-shutdown-io-fail-closed-ok")
 
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+     CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64|ARM64)$")
+    add_test(NAME test_fork_budget_reserve COMMAND test_detach_listener_shutdown fork-budget)
+  endif()
+
   add_test(NAME test_detach_controller_general_listener_final_freeze_after_controller_stop
     COMMAND test_detach_listener_shutdown general-listener-final-freeze-after-controller-stop)
   set_tests_properties(test_detach_controller_general_listener_final_freeze_after_controller_stop

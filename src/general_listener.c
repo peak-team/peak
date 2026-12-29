@@ -8834,11 +8834,10 @@ bool peak_general_listener_after_fork(double parent_elapsed)
     peak_general_controller_batch_cursor = 0;
     peak_general_controller_next_batch_id = 1;
     fork_start_time = peak_main_time;
-    /* Never copy parent credit or charge it in the child's report. Limit
-     * the reserve for reattachment to one heartbeat's allowance. */
-    double cap = enable_global_heartbeat ? global_target_ratio * (heartbeat_time / 1e6) : 0.0;
-    fork_budget_debit = clipd(fork_budget_debit + last_heartbeat_cost -
-                              global_target_ratio * parent_elapsed, 0.0, cap);
+    fork_budget_debit = enable_global_heartbeat
+        ? peak_fork_budget_reserve(fork_budget_debit + last_heartbeat_cost,
+                                   parent_elapsed, global_target_ratio, heartbeat_time / 1e6)
+        : 0.0;
     last_heartbeat_cost = 0.0;
     bool detached = false;
     for (size_t i = 0; i < peak_hook_address_count; i++) {
@@ -9488,7 +9487,10 @@ peak_general_listener_build_report_snapshot(
         &peak_general_listener_dropped_calls, memory_order_relaxed);
     snapshot->dropped_threads = atomic_load_explicit(
         &peak_general_listener_dropped_threads, memory_order_relaxed);
-    peak_jit_provider_get_diagnostics(&snapshot->jit);
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (fork_start_time == 0)
+#endif
+        peak_jit_provider_get_diagnostics(&snapshot->jit);
     snapshot->rank_count = rank_count;
     if (report_overhead != NULL) {
         snapshot->overhead = *report_overhead;
@@ -10130,6 +10132,27 @@ peak_general_listener_print_with_mpi_job_policy(
             peak_report_snapshot_degraded_mask();
         local_snapshot->capabilities =
             peak_report_capability_manifest();
+#ifdef PEAK_HAVE_FORK_PROFILE
+        if (fork_start_time > 0) {
+            /* The build capabilities still describe this binary, but the
+             * child starts only CPU control and writes a local report. */
+            const uint32_t child_capabilities = PEAK_CAPABILITY_CPU_TARGET |
+                PEAK_CAPABILITY_STRICT_MUTATION | PEAK_CAPABILITY_LOCAL_REPORT;
+            PeakProfilerCapabilityManifest* manifest = &local_snapshot->capabilities;
+            manifest->requested &= child_capabilities;
+            manifest->active &= child_capabilities;
+            manifest->partial &= child_capabilities;
+            manifest->retained &= child_capabilities;
+            manifest->failed &= child_capabilities;
+            manifest->cuda_found_apis = 0;
+            manifest->cuda_installed_apis = 0;
+            manifest->cuda_failed_apis = 0;
+            local_snapshot->degraded_mask &=
+                ~(PEAK_PROFILER_DEGRADED_MEMORY_TRACKING |
+                  PEAK_PROFILER_DEGRADED_CUDA | PEAK_PROFILER_DEGRADED_JIT |
+                  PEAK_PROFILER_DEGRADED_DYNAMIC_DSO);
+        }
+#endif
     }
 
 #ifdef HAVE_MPI

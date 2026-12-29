@@ -1061,6 +1061,25 @@ peak_gum_get_interceptor_thread_context(void);
 #if defined(__linux__)
 G_GNUC_INTERNAL extern GumTlsKey peak_gum_interceptor_guard_key;
 
+#if !defined(PEAK_GUM_DYNAMIC_TLS) && defined(__GLIBC__)
+G_GNUC_INTERNAL extern GPrivate peak_gum_interceptor_context_private;
+
+G_GNUC_INTERNAL void
+peak_gum_clear_reused_child_thread_context(void)
+{
+    /* glibc can recycle a vanished thread's stack during fork while its
+     * pthread-key destructor sweep is in progress. Only a new child thread
+     * may discard these keys. In the pinned Gum devkit GPrivate.p points to
+     * a pthread_key_t. Clear the value directly so GLib does not enqueue or
+     * destroy a context owned by the vanished thread. */
+    const pthread_key_t * context_key =
+        g_atomic_pointer_get(&peak_gum_interceptor_context_private.p);
+    if (context_key != NULL)
+        (void)pthread_setspecific(*context_key, NULL);
+    gum_tls_key_set_value(peak_gum_interceptor_guard_key, NULL);
+}
+#endif
+
 #ifdef PEAK_GUM_DYNAMIC_TLS
 G_GNUC_INTERNAL gboolean
 peak_gum_attach_guard_is_allocation_free(void)

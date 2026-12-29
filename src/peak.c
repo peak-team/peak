@@ -2779,7 +2779,7 @@ peak_fork_report_immediate_exit(void)
     return true;
 }
 
-__attribute__((destructor)) static void
+__attribute__((destructor)) void
 peak_fork_profile_finish(void)
 {
     if (!peak_output_identity_is_fork_child() ||

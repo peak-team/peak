@@ -102,8 +102,10 @@ cmake -S . -B build-patched-gum \
 Selecting `patched-devkit` fails configuration unless the selected headers and
 `libfrida-gum.a` expose the current revision query, native entry-range classifier, and a linkable
 PEAK PC-classification API. Linux x86-64 and Arm64 also require unwind
-frame revision 6 and deferred module-sync revision 6 for fork-safe thread
-cleanup and module mutation. Rebuild the header and archive together when
+frame revision 7 and deferred module-sync revision 6 for fork-safe thread
+cleanup and module mutation. Unwind frame revision 7 clears Gum context
+when glibc reuses a vanished thread's stack in a fork child.
+Rebuild the header and archive together when
 upgrading from an older revision.
 On Linux x86_64,
 the devkit must also expose the exact-entry attach API shown below; otherwise

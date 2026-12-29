@@ -148,7 +148,8 @@ static atomic_int churn_stop;
 
 static void* churn_leaf(void* profile)
 {
-    if (profile != NULL && peak_preload_wait_target(41) != 42)
+    (void)profile;
+    if (peak_preload_wait_target(41) != 42)
         abort();
     return NULL;
 }
@@ -203,6 +204,7 @@ static int churn_case(void)
     for (size_t i = 0; i < CHURN_THREADS; i++)
         if (pthread_join(churners[i], NULL) != 0)
             abort();
+    printf("churn_completed %u\n", atomic_load(&churn_completed));
     return peak_preload_wait_target(42) == 43 ? 0 : 1;
 }
 
@@ -291,6 +293,62 @@ static int earlier_prepare_case(void)
     return peak_preload_wait_target(42) == 43 ? 0 : 1;
 }
 
+typedef struct {
+    pid_t child;
+    bool wait_in_child_thread;
+} ForkThreadArgs;
+
+static void* delayed_child_target(void* unused)
+{
+    (void)unused;
+    const struct timespec delay = { .tv_nsec = 10000000L };
+    (void)nanosleep(&delay, NULL);
+    if (peak_preload_wait_target(40) != 41)
+        abort();
+    return NULL;
+}
+
+/* The fork caller is the only application thread in the child. In one mode
+ * it returns from the start routine. In the other it exits while a peer
+ * continues and records a delayed final call. */
+static void* fork_from_worker(void* data)
+{
+    ForkThreadArgs* args = data;
+    pid_t child = fork();
+    if (child < 0)
+        abort();
+    if (child == 0) {
+        if (peak_preload_wait_target(40) != 41 ||
+            peak_preload_wait_target(41) != 42)
+            _exit(2);
+        if (args->wait_in_child_thread) {
+            pthread_t peer;
+            if (pthread_create(&peer, NULL, delayed_child_target, NULL) != 0)
+                _exit(3);
+            pthread_exit(NULL);
+        }
+        return NULL;
+    }
+    args->child = child;
+    return NULL;
+}
+
+static int fork_worker_exit_case(bool wait_in_child_thread)
+{
+    if (peak_preload_wait_target(39) != 40)
+        return 1;
+
+    ForkThreadArgs args = { .child = -1, .wait_in_child_thread = wait_in_child_thread };
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, fork_from_worker, &args) != 0 ||
+        pthread_join(worker, NULL) != 0 || args.child < 0)
+        abort();
+
+    printf("thread_child_pid %ld\n", (long)args.child);
+    fflush(stdout);
+    return wait_for(args.child, 0) ? 0 : 1;
+}
+
 static atomic_bool stall_child_report;
 
 /* Block the report writer on a stdio lock held by the interrupted caller. */
@@ -333,6 +391,10 @@ static void* live_exit_worker(void* unused)
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && strcmp(argv[1], "thread-return") == 0)
+        return fork_worker_exit_case(false);
+    if (argc == 2 && strcmp(argv[1], "thread-pthread-exit") == 0)
+        return fork_worker_exit_case(true);
     if (argc == 2 && strcmp(argv[1], "churn") == 0)
         return churn_case();
     if (argc == 2 && strcmp(argv[1], "earlier-prepare") == 0)
