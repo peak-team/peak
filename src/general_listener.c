@@ -423,10 +423,9 @@ static gboolean peak_detach_count_overridden = FALSE;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef PEAK_HAVE_FORK_PROFILE
 static double fork_start_time;
-/* The prepare/child pair owns lock across the snapshot. Only the child
- * changes its inherited debit, before starting its own heartbeat. */
-static size_t fork_parent_slot_limit;
-static double fork_parent_control;
+/* The heartbeat publishes under the existing listener lock held at fork.
+ * Only the child sets its debit, before starting its own heartbeat. */
+static double last_heartbeat_cost;
 static double fork_budget_debit;
 #endif
 _Atomic gboolean heartbeat_running = true;
@@ -5844,13 +5843,15 @@ void* peak_heartbeat_monitor(void* arg) {
                 attached_lifetime_sum += ratio;
             }
         }
-        pthread_mutex_unlock(&lock);
-
         peak_general_listener_runtime_accounting_snapshot(&detach_accounting);
         control_pause_wall_ns =
             peak_general_listener_control_wall_ns_since_heartbeat(
                 &detach_accounting);
         control_spent_seconds = (double)control_pause_wall_ns / 1e9;
+#ifdef PEAK_HAVE_FORK_PROFILE
+        last_heartbeat_cost = profile_spent_seconds + control_spent_seconds;
+#endif
+        pthread_mutex_unlock(&lock);
         peak_general_listener_management_cpu_checkpoint(
             &management_cpu_checkpoint_ns,
             &management_cpu_checkpoint_valid);
@@ -5915,13 +5916,6 @@ void* peak_heartbeat_monitor(void* arg) {
                 }
             }
         }
-#endif
-
-#ifdef PEAK_HAVE_FORK_PROFILE
-        /* Debit only the lifetime allowance. The recent rate, per-target
-         * counters and the report remain measurements of this process. */
-        if (fork_budget_debit > 0)
-            lifetime_target = fmax(0.0, lifetime_target - fork_budget_debit / total_execution_time);
 #endif
 
         /* 1) Per-target detach. */
@@ -6123,6 +6117,13 @@ void* peak_heartbeat_monitor(void* arg) {
             enable_reattach &&
             (scheduled_reattach_check || short_reattach_retry_ready)) {
             last_reattach_check = now;
+#ifdef PEAK_HAVE_FORK_PROFILE
+            /* Reserve inherited overspend only when admitting more work.
+             * A parent's cost alone must never send a cold child target
+             * through an entire detach cooldown. This snapshot is local
+             * to this heartbeat, so the debit is never accumulated twice. */
+            profile_spent_seconds += fork_budget_debit;
+#endif
             double reattach_gate_ratio = 0.0;
             double reattach_spent_seconds = 0.0;
             double reattach_risk_spent_ratio = 0.0;
@@ -8809,13 +8810,6 @@ bool peak_general_listener_prepare_fork(void)
     if (thread_data.fast_ignore_level != 0)
         return false;
     pthread_mutex_lock(&lock);
-    if (enable_global_heartbeat && heartbeat_time != 0) {
-        PeakDetachAccountingSnapshot accounting;
-        fork_parent_slot_limit = pthread_listener_reserved_slot_limit();
-        fork_parent_control = peak_general_listener_runtime_accounting_snapshot(&accounting)
-            ? (double)peak_general_listener_control_wall_ns_since_heartbeat(&accounting) / 1e9
-            : 0.0;
-    }
     return true;
 }
 
@@ -8840,23 +8834,17 @@ bool peak_general_listener_after_fork(double parent_elapsed)
     peak_general_controller_batch_cursor = 0;
     peak_general_controller_next_batch_id = 1;
     fork_start_time = peak_main_time;
-    const double cap = enable_global_heartbeat ? global_target_ratio * (heartbeat_time / 1e6) : 0.0;
-    double excess = fork_budget_debit + fork_parent_control - global_target_ratio * parent_elapsed;
+    /* Never copy parent credit or charge it in the child's report. Limit
+     * the reserve for reattachment to one heartbeat's allowance. */
+    double cap = enable_global_heartbeat ? global_target_ratio * (heartbeat_time / 1e6) : 0.0;
+    fork_budget_debit = clipd(fork_budget_debit + last_heartbeat_cost -
+                              global_target_ratio * parent_elapsed, 0.0, cap);
+    last_heartbeat_cost = 0.0;
     bool detached = false;
     for (size_t i = 0; i < peak_hook_address_count; i++) {
         PeakGeneralListener* listener = (PeakGeneralListener*)array_listener[i];
-        if (heartbeat_overhead != NULL) {
-            excess += heartbeat_overhead[i];
-            heartbeat_overhead[i] = 0;
-        }
         if (listener == NULL)
             continue;
-        if (cap > 0 && excess < cap &&
-            atomic_load_explicit(&listener->calls_seen, memory_order_relaxed)) {
-            gulong calls = peak_general_listener_total_calls_prefix_unlocked(
-                listener, fork_parent_slot_limit);
-            excess += (double)calls * peak_general_overhead;
-        }
         if (listener->fast_active != NULL &&
             madvise(listener->fast_active, listener->fast_stats_mapping_size, MADV_DONTNEED) != 0)
             memset(listener->fast_active, 0, listener->fast_stats_mapping_size);
@@ -8881,10 +8869,6 @@ bool peak_general_listener_after_fork(double parent_elapsed)
             detached |= peak_general_listener_request_reattach_unlocked(i);
         }
     }
-    /* Carry only overspend, never unused parent credit. Limit it to one
-     * regular heartbeat's allowance even across nested or concurrent forks. */
-    fork_budget_debit = clipd(excess, 0.0, cap);
-
     /* Only this stack survives fork. Preserve its return trampoline leases
      * but exclude intervals that started in a different process. */
     if (thread_data.initialized) {
@@ -10001,7 +9985,8 @@ gboolean
 peak_general_listener_print_with_mpi_job_policy(
     PeakOutputAggregationMode aggregation_mode,
     gboolean active_mpi_job,
-    gboolean* report_write_succeeded)
+    gboolean* report_write_succeeded,
+    size_t timing_slot)
 {
     gboolean used_mpi_aggregation = FALSE;
     gboolean write_succeeded = FALSE;
@@ -10067,9 +10052,19 @@ peak_general_listener_print_with_mpi_job_policy(
             sum_max_time[i] = pg_listener->retired_max_time;
             sum_min_time[i] = pg_listener->retired_min_time;
             thread_count[i] = pg_listener->retired_thread_count;
+            gulong timed_threads = thread_count[i];
             for (size_t j = 0; j < pg_listener->fast_stats_capacity; j++) {
                 gulong calls = peak_general_listener_num_calls_load(
                     peak_general_listener_num_calls_slot(pg_listener, j));
+                sum_num_calls[i] += calls;
+                if (calls != 0)
+                    thread_count[i]++;
+                /* A fork child can exit while peers are still in callbacks.
+                 * Their live counters are atomic. Timing is readable only
+                 * for retired slots and the thread requesting exit. */
+                if (timing_slot != SIZE_MAX && j != timing_slot)
+                    continue;
+
                 gdouble total_time =
                     *peak_general_listener_total_time_slot(pg_listener, j);
                 gdouble exclusive_time =
@@ -10079,23 +10074,22 @@ peak_general_listener_print_with_mpi_job_policy(
                 gfloat min_time =
                     *peak_general_listener_min_time_slot(pg_listener, j);
 
-                sum_num_calls[i] += calls;
                 sum_total_time[i] += total_time;
                 sum_exclusive_time[i] += exclusive_time;
                 if (calls != 0) {
-                    thread_count[i]++;
+                    timed_threads++;
                     if (total_time > max_total_time[i]) {
                         max_total_time[i] = total_time;
                     }
                     if (total_time < min_total_time[i] ||
-                        thread_count[i] == 1) {
+                        timed_threads == 1) {
                         min_total_time[i] = total_time;
                     }
                     if (max_time > sum_max_time[i]) {
                         sum_max_time[i] = max_time;
                     }
                     if (min_time < sum_min_time[i] ||
-                        thread_count[i] == 1) {
+                        timed_threads == 1) {
                         sum_min_time[i] = min_time;
                     }
                 }
@@ -10104,6 +10098,9 @@ peak_general_listener_print_with_mpi_job_policy(
             if (thread_count[i] == 0) {
                 min_total_time[i] = DBL_MAX;
                 sum_min_time[i] = FLT_MAX;
+            } else if (timed_threads == 0) {
+                min_total_time[i] = 0.0;
+                sum_min_time[i] = 0.0f;
             }
         }
     }
@@ -10346,8 +10343,18 @@ peak_general_listener_print(PeakOutputAggregationMode aggregation_mode,
     return peak_general_listener_print_with_mpi_job_policy(
         aggregation_mode,
         FALSE,
-        report_write_succeeded);
+        report_write_succeeded,
+        SIZE_MAX);
 }
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+void
+peak_general_listener_print_fork_child(size_t timing_slot)
+{
+    (void)peak_general_listener_print_with_mpi_job_policy(
+        PEAK_OUTPUT_AGGREGATION_LOCAL, FALSE, NULL, timing_slot);
+}
+#endif
 
 gboolean peak_general_listener_dettach()
 {

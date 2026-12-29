@@ -140,6 +140,10 @@ PeakMallocInterceptorAttachResult malloc_interceptor_attach(void);
  */
 void malloc_interceptor_detach();
 
+/** Put inherited allocation replacements into forwarding mode after fork. */
+__attribute__((visibility("hidden"))) void
+malloc_interceptor_child_forward_only(void);
+
 #ifdef PEAK_ENABLE_TEST_HOOKS
 #define PEAK_MALLOC_TEST_API __attribute__((visibility("default")))
 

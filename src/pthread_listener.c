@@ -4,7 +4,6 @@
 #include "detach_controller.h"
 #include "logging.h"
 #include "internal/general_listener/fork_profile.h"
-#include "internal/exec_raw_syscall.h"
 #include "internal/pthread_slot_registry.h"
 #include "internal/signal_policy_internal.h"
 #include "internal/gum_module_mutation.h"
@@ -48,7 +47,6 @@ static unsigned int pthread_start_handshake_timeout_ms =
     PEAK_PTHREAD_START_HANDSHAKE_TIMEOUT_MS_DEFAULT;
 static PeakEnvWarningState pthread_start_timeout_config_warning;
 static _Atomic int pthread_start_timeout_warning_emitted;
-static int pthread_task_directory_fd = -1;
 static pthread_mutex_t pthread_reclaim_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct timespec pthread_reclaim_last_scan;
 static gboolean pthread_reclaim_last_scan_valid;
@@ -719,7 +717,7 @@ pthread_listener_reclaim_detached_slots(void)
     size_t candidate_count;
     gboolean did_work = FALSE;
 
-    if (!tid_mapping_initialized || pthread_task_directory_fd < 0 ||
+    if (!tid_mapping_initialized ||
         peak_pthread_slot_registry_exit_pending_count(
             &pthread_slot_registry, NULL) == 0 ||
         clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
@@ -733,6 +731,14 @@ pthread_listener_reclaim_detached_slots(void)
     }
     pthread_reclaim_last_scan = now;
     pthread_reclaim_last_scan_valid = TRUE;
+    /* A fork child must resolve its own task directory. Never retain a
+     * descriptor that the application could close and reuse. Treat an
+     * unavailable procfs as unknown, not evidence of thread exit. */
+    struct stat task_directory;
+    if (fstatat(AT_FDCWD, "/proc/self/task", &task_directory, 0) != 0) {
+        (void)pthread_mutex_unlock(&pthread_reclaim_mutex);
+        return FALSE;
+    }
     candidate_count = peak_pthread_slot_registry_snapshot_exit_pending(
         &pthread_slot_registry,
         candidates,
@@ -743,9 +749,9 @@ pthread_listener_reclaim_detached_slots(void)
     pthread_reclaim_diagnostics.candidates_checked += candidate_count;
 
     for (size_t index = 0; index < candidate_count; index++) {
-        char tid_name[32];
+        char tid_name[48];
         struct stat task_stat;
-        int written = snprintf(tid_name, sizeof(tid_name), "%ld",
+        int written = snprintf(tid_name, sizeof(tid_name), "/proc/self/task/%ld",
                                (long)candidates[index].kernel_tid);
 
         if (written <= 0 || (size_t)written >= sizeof(tid_name)) {
@@ -753,7 +759,7 @@ pthread_listener_reclaim_detached_slots(void)
             continue;
         }
         errno = 0;
-        if (fstatat(pthread_task_directory_fd, tid_name, &task_stat,
+        if (fstatat(AT_FDCWD, tid_name, &task_stat,
                     AT_SYMLINK_NOFOLLOW) == 0) {
             pthread_reclaim_diagnostics.deferred_alive++;
             continue;
@@ -992,14 +998,6 @@ void pthread_listener_attach()
     }
     gum_interceptor_end_transaction(pthread_create_interceptor);
 
-
-#endif
-
-#if defined(__linux__)
-    if (pthread_task_directory_fd < 0) {
-        pthread_task_directory_fd = open("/proc/self/task",
-                                         O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    }
 #endif
 }
 
@@ -1189,11 +1187,6 @@ pthread_listener_after_fork(void)
     pthread_reclaim_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     pthread_reclaim_last_scan_valid = FALSE;
     memset(&pthread_reclaim_diagnostics, 0, sizeof(pthread_reclaim_diagnostics));
-    if (pthread_task_directory_fd >= 0)
-        (void)peak_exec_raw_syscall6(SYS_close, pthread_task_directory_fd, 0, 0, 0, 0, 0);
-    pthread_task_directory_fd = (int)peak_exec_raw_syscall6(
-        SYS_openat, AT_FDCWD, (long)(uintptr_t)"/proc/self/task",
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
     pthread_next_create_is_helper = FALSE;
     pthread_thread_excluded = FALSE;
 

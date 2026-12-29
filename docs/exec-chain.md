@@ -95,9 +95,10 @@ With global control enabled the first child observation uses the shorter
 of the configured interval and the earliest allowed observation window
 (normally 10 ms). Later intervals use the usual adaptive heartbeat.
 
-If the parent has already spent more than its global allowance, the child
-deducts the excess from its lifetime budget, capped at one configured
-heartbeat interval's allowance. A nested fork includes any outstanding
+When the last heartbeat's measured cost exceeds the parent's allowance
+at fork, the child reserves the excess before admitting reattachments.
+The reserve is capped at one configured interval's allowance. It cannot
+by itself trigger a physical detach. A nested fork includes any outstanding
 debit in this calculation. A child never receives unused parent credit.
 Counters, recent rates and reported costs are local to each process.
 
@@ -126,6 +127,11 @@ For `_exit` and `_Exit`, the existing controller attempts to publish the
 report while the calling thread waits up to 100 ms. Another signal or a
 blocked writer can interrupt this best-effort report. The process still
 exits with the requested status.
+
+When a fork child exits with other application threads still running,
+its report includes their atomic call counts. Timing comes from the exiting
+thread and retired threads. A target used only by those live peers has zero
+timing fields in the final report.
 
 ### Exec and helper boundaries
 

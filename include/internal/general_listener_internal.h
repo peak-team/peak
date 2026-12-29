@@ -36,12 +36,17 @@ gboolean peak_general_listener_checkpoint_for_exec(
  * An active MPI job requires launcher metadata for any no-more-MPI socket
  * path and host-disambiguates rank-local fallback when that metadata is
  * unavailable. Non-MPI callers use the public wrapper and preserve legacy
- * single-process naming.
+ * single-process naming. SIZE_MAX includes timing from every slot. An
+ * explicit slot includes timing only from that slot and retired threads,
+ * with atomic call counts still included for all slots.
  */
 gboolean peak_general_listener_print_with_mpi_job_policy(
     PeakOutputAggregationMode aggregation_mode,
     gboolean active_mpi_job,
-    gboolean* report_write_succeeded);
+    gboolean* report_write_succeeded,
+    size_t timing_slot);
+
+void peak_general_listener_print_fork_child(size_t timing_slot);
 
 /* Starts target lifecycle processing after startup-only Gum hooks are ready. */
 void peak_general_listener_controller_start(void);

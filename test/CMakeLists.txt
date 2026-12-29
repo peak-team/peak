@@ -698,6 +698,15 @@ if(BUILD_TESTING)
                     $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_fork_controller>)
         set_tests_properties(test_preload_fork_controller PROPERTIES TIMEOUT 50)
 
+        add_executable(test_preload_fork_memory detach_runtime/test_preload_fork_memory.c)
+        set_target_properties(test_preload_fork_memory PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(test_preload_fork_memory peak)
+        add_test(NAME test_preload_fork_memory
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_fork_memory.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_fork_memory>)
+        set_tests_properties(test_preload_fork_memory PROPERTIES TIMEOUT 12)
+
         add_executable(test_fork_wait_budget detach_runtime/fork_wait_budget.c)
         set_target_properties(test_fork_wait_budget PROPERTIES ENABLE_EXPORTS ON)
         add_dependencies(test_fork_wait_budget peak)

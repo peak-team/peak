@@ -26,17 +26,18 @@ BAD_OUTPUT = re.compile(
     r"abandoning .* (detach|reattach)|retry-abandoned|segmentation fault",
     re.IGNORECASE,
 )
+# Several seconds of fixed work per active process on the benchmark hosts.
+WORK = 4_000_000_000
 CASE = {
-    "hot-parent": ("serial", 20_000_000, 30_000_000, 1),
-    "serial": ("serial", 20_000_000, 3_000_000, 12),
-    "parallel": ("parallel", 20_000_000, 15_000_000, 8),
-    "nested": ("nested", 20_000_000, 10_000_000, 6),
-    "cold-parent": ("serial", 1, 30_000_000, 1),
-    "cold-parent-long": ("serial", 1, 500_000_000, 1),
+    "hot-parent": ("serial", WORK, WORK, 1),
+    "serial": ("serial", WORK, WORK, 3),
+    "parallel": ("parallel", WORK, WORK, 8),
+    "nested": ("nested", WORK, WORK, 3),
+    "cold-parent": ("serial", 1, WORK, 1),
 }
 
 
-def call(executable, args, folder, library, parameters, timeout=45):
+def call(executable, args, folder, library, parameters, timeout=120):
     env = {key: val for key, val in os.environ.items()
            if not key.startswith("PEAK_") and key not in ("LD_PRELOAD", "LD_AUDIT")}
     if library:
@@ -160,55 +161,48 @@ def compile_probe(folder):
 
 
 def check_debit(executable, library, folder):
-    """The same 500 child calls fit the initial budget only for a cold parent."""
+    """A parent's spending can defer recovery but cannot detach a cold hook."""
     parameters = {
         "PEAK_HEARTBEAT_INTERVAL": "0.4",
         "PEAK_HB_MIN_US": "10000",
-        "PEAK_HB_MAX_US": "400000",
-        "PEAK_ENABLE_REATTACH": "0",
+        "PEAK_HB_MAX_US": "10000",
+        "PEAK_HIBERNATION_CYCLE": "1",
+        "PEAK_REATTACH_COOLDOWN_MS": "0",
     }
-    for label, parent_calls in (("cold", 1), ("hot", 250_000)):
+    for label, parent_calls, child_calls in (
+            ("low-use", 450_000, 500), ("cold", 1, 100_000), ("hot", 450_000, 100_000)):
         run_folder = folder / label
         run_folder.mkdir()
-        # Idle after making the calls so the first child heartbeat sees the
-        # same count in both arms. The parent is still on its first interval.
-        result = call(executable, ("serial", parent_calls, 500, 1, 60),
-                      run_folder, library, parameters, timeout=4)
+        # The child's first hot burst ends before the admission checks.
+        # Fixed polling keeps the recovery comparison independent of backoff.
+        result = call(executable, ("serial", parent_calls, child_calls, 1, 1300),
+                      run_folder, library, parameters, timeout=5)
         root, = (row for row in result["processes"].values() if row["depth"] == 0)
         child, = (row for row in result["processes"].values() if row["depth"] == 1)
-        assert root["profiled_calls"] == parent_calls and not root["physical"], root
-        assert child["profiled_calls"] == 500, child
-        if label == "cold":
-            assert not child["physical"], child
+        assert root["profiled_calls"] == parent_calls, root
+        if label == "low-use":
+            assert child["profiled_calls"] == child_calls and not child["physical"], child
         else:
-            assert len(child["physical"]) == 1, child
-            event, = child["physical"]
-            assert (event["operation"], event["source"], event["calls"]) == (
-                "detach", "global-heartbeat", 500), event
-            # A positive local cost below the 10% target could trigger this
-            # observation only with a smaller lifetime budget.
-            assert 0 < event["requested_global_ratio"] < 0.10, event
-            assert 0.010 <= event["observation_s"] < 0.060, event
+            events = child["physical"]
+            assert [e["operation"] for e in events[:2]] == ["detach", "reattach"], events
+            assert events[0]["source"] == "global-heartbeat", events
+            recovery = events[1]["observation_s"]
+            if label == "cold":
+                cold_recovery = recovery
+            else:
+                # The measured parent burst saturates at one 400 ms
+                # allowance. Only the admission decision includes it.
+                assert recovery >= 0.4 and recovery > cold_recovery, events
+                assert child["profile_overhead_s"] < root["profile_overhead_s"], child
         (run_folder / "result.json").write_text(json.dumps(result, indent=2))
-    print("fork child budget decision: cold parent attached, hot parent detached")
-
-
-def scaled_case(name, scale):
-    mode, parent_calls, child_calls, child_count = CASE[name]
-    if parent_calls > 1:
-        parent_calls *= scale
-    if name != "cold-parent-long":
-        child_calls *= scale
-    if max(parent_calls, child_calls) >= 2 ** 64:
-        raise ValueError("scaled call count exceeds uint64_t")
-    return mode, parent_calls, child_calls, child_count
+    print("fork child budget: cold target preserved, hot target recovered after debit")
 
 
 def benchmark(executable, library, folder, options):
     params = dict(item.split("=", 1) for item in options.env)
 
     for name in options.case or CASE:
-        args = scaled_case(name, options.scale)
+        args = CASE[name]
         results = {"native": [], "peak": []}
         for i in range(options.repeat):
             for arm in ("native", "peak") if i % 2 == 0 else ("peak", "native"):
@@ -240,16 +234,14 @@ def main():
     parser.add_argument("--executable", type=Path, help="use an existing compiled probe")
     parser.add_argument("--case", choices=CASE, action="append")
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--scale", type=int, default=1,
-                        help="multiply calls except cold parent and fixed 500M-call control")
-    parser.add_argument("--check-debit", action="store_true", help="check the initial child decision")
+    parser.add_argument("--check-debit", action="store_true", help="check fork recovery budget")
     parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
     options = parser.parse_args()
-    if options.repeat < 1 or options.scale < 1:
-        parser.error("--repeat and --scale must be positive")
+    if options.repeat < 1:
+        parser.error("--repeat must be positive")
     if not options.check_debit and options.output is None:
         parser.error("--output is required for benchmarks")
-    if options.check_debit and (options.env or options.case or options.scale != 1):
+    if options.check_debit and (options.env or options.case):
         parser.error("--check-debit requires the fixed test configuration")
 
     def run(folder):

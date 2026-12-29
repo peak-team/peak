@@ -12,6 +12,7 @@ import tempfile
 
 WAIT_TARGET = "peak_preload_wait_target"
 FORK_TARGET = "peak_preload_fork_target"
+LIVE_TARGET = "peak_preload_exit_worker_target"
 DIRECTORY_KEY = "PEAK_FORK_REPORT_DIRECTORY="
 CHILD_REPORT_KEY = "PEAK_FORK_CHILD_REPORT="
 
@@ -19,7 +20,8 @@ CHILD_REPORT_KEY = "PEAK_FORK_CHILD_REPORT="
 def check_case(library, executable, mode):
     direct_children = {"churn": ("churn_child_pid", 8, 2),
                        "earlier-prepare": ("earlier_child_pid", 1, 2)}
-    normal_exit = mode not in ("raw-exit", "signal-exit", "signal-exit-stalled-report")
+    normal_exit = mode not in ("raw-exit", "signal-exit", "signal-exit-stalled-report",
+                               "live-worker-exit")
     heartbeat = mode in ("warm", "parallel-warm")
     full_timing = mode == "timing" or mode in direct_children
     env = {name: value for name, value in os.environ.items()
@@ -37,6 +39,8 @@ def check_case(library, executable, mode):
         PEAK_COST="100",
         PEAK_HEARTBEAT_INTERVAL="0" if full_timing else "0.01",
     )
+    if mode == "live-worker-exit":
+        env["PEAK_TARGET"] += f",{LIVE_TARGET}"
     if mode == "signal-exit-stalled-report":
         env["PEAK_OUTPUT_ALLOW_OVERWRITE"] = "1"
     if heartbeat:
@@ -128,6 +132,13 @@ def check_case(library, executable, mode):
             counts = [(row["function"], int(row["count"])) for row in targets]
             if sorted(counts) != sorted(expected_counts.items()):
                 raise SystemExit(f"incorrect fork counters for {pid}: {counts}, expected {expected_counts}")
+            if mode == "live-worker-exit" and pid == child:
+                worker_rows = [row for row in rows if row["function"] == LIVE_TARGET]
+                if (len(worker_rows) != 1 or int(worker_rows[0]["count"]) == 0 or
+                        any(float(worker_rows[0][column]) != 0
+                            for column in ("total_s", "exclusive_s", "call_min_s",
+                                           "call_max_s", "thread_min_s", "thread_max_s"))):
+                    raise SystemExit(f"expected count-only capture from live peer: {worker_rows}")
             for row in targets:
                 if (row["ever_detached"], row["ever_reattached"]) != ("0", "0"):
                     raise SystemExit(f"unexpected physical transition in {mode}: {row}")
@@ -139,7 +150,7 @@ def main():
     library, executable = (str(Path(path).resolve()) for path in sys.argv[1:])
     failures = []
     for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit", "signal-exit",
-                 "signal-exit-stalled-report", "churn",
+                 "signal-exit-stalled-report", "live-worker-exit", "churn",
                  "earlier-prepare"):
         print(f"Checking fork probe mode: {mode}", flush=True)
         try:

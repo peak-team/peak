@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -242,11 +243,35 @@ static void (*const earlier_prepare_registration)(void) = register_earlier_prepa
 static void* fork_with_earlier_prepare(void* unused)
 {
     (void)unused;
+    /* Applications can repurpose a descriptor left open by a library.
+     * Replacing an inherited task directory must not lose the pipe. */
+    int fds[2];
+    struct stat tasks;
+    if (pipe(fds) != 0 || stat("/proc/self/task", &tasks) != 0)
+        abort();
+    for (int fd = 3; fd < 64; ++fd) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_dev == tasks.st_dev && st.st_ino == tasks.st_ino) {
+            if (dup2(fds[1], fd) < 0)
+                abort();
+            close(fds[1]);
+            fds[1] = fd;
+            break;
+        }
+    }
     pid_t child = fork();
     if (child < 0)
         abort();
-    if (child == 0)
+    if (child == 0) {
+        if (write(fds[1], "x", 1) != 1)
+            _exit(2);
         _exit(earlier_prepare_called ? peak_preload_wait_target(41) : 1);
+    }
+    close(fds[1]);
+    char byte;
+    if (read(fds[0], &byte, 1) != 1 || byte != 'x')
+        abort();
+    close(fds[0]);
     printf("earlier_child_pid %ld\n", (long)child);
     fflush(stdout);
     if (!wait_for(child, 42))
@@ -287,6 +312,25 @@ static void immediate_exit_signal_handler(int signal_number)
     _exit(42);
 }
 
+static atomic_bool live_worker_completed_call;
+
+__attribute__((noinline, visibility("default")))
+void peak_preload_exit_worker_target(void)
+{
+    const struct timespec duration = { .tv_nsec = 1000000L };
+    (void)nanosleep(&duration, NULL);
+}
+
+static void* live_exit_worker(void* unused)
+{
+    (void)unused;
+    for (;;) {
+        peak_preload_exit_worker_target();
+        atomic_store_explicit(&live_worker_completed_call, true, memory_order_release);
+    }
+    return NULL;
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && strcmp(argv[1], "churn") == 0)
@@ -295,7 +339,8 @@ int main(int argc, char** argv)
         return earlier_prepare_case();
 
     int stalled_report = argc == 2 && strcmp(argv[1], "signal-exit-stalled-report") == 0;
-    int signal_exit = stalled_report || (argc == 2 && strcmp(argv[1], "signal-exit") == 0);
+    int live_exit = argc == 2 && strcmp(argv[1], "live-worker-exit") == 0;
+    int signal_exit = live_exit || stalled_report || (argc == 2 && strcmp(argv[1], "signal-exit") == 0);
     int raw_exit = signal_exit || (argc == 2 && strcmp(argv[1], "raw-exit") == 0);
     int parallel_warm = argc == 2 && strcmp(argv[1], "parallel-warm") == 0;
     int warm = parallel_warm || (argc == 2 && strcmp(argv[1], "warm") == 0);
@@ -320,6 +365,13 @@ int main(int argc, char** argv)
                 sigaction(SIGUSR1, &action, NULL) != 0 ||
                 peak_preload_wait_target(41) != 42)
                 _exit(1);
+            if (live_exit) {
+                pthread_t worker;
+                if (pthread_create(&worker, NULL, live_exit_worker, NULL) != 0)
+                    _exit(1);
+                while (!atomic_load_explicit(&live_worker_completed_call, memory_order_acquire))
+                    sched_yield();
+            }
             if (stalled_report) {
                 atomic_store_explicit(&stall_child_report, true, memory_order_relaxed);
                 flockfile(stdout);
