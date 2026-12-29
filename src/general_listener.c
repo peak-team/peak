@@ -6907,8 +6907,10 @@ peak_general_listener_on_leave(GumInvocationListener* listener,
     }
     thread_data.in_callback = TRUE;
 #ifdef PEAK_HAVE_FORK_PROFILE
-    if (G_UNLIKELY(peak_fork_child_active) && priv->stack_level == 0) {
-        if (listener != NULL)
+    if (G_UNLIKELY(peak_fork_child_active)) {
+        if (priv->stack_level != 0)
+            peak_general_listener_abandon_current_invocation(priv, FALSE);
+        else if (listener != NULL)
             peak_fork_profile_leave(((PeakGeneralListener*)listener)->hook_id,
                                     (uint64_t)(priv->start_time * 1e9),
                                     peak_general_listener_monotonic_ns());
@@ -7057,14 +7059,16 @@ peak_general_listener_fast_on_enter(gpointer user_data,
         return GUM_PEAK_FAST_ENTER_SKIP;
     }
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* A timed child entry uses Gum's invocation record, including on the
+     * surviving fork thread. Never acquire a slot from the parent. */
+    if (G_UNLIKELY(peak_fork_child_active))
+        return GUM_PEAK_FAST_ENTER_FALLBACK;
+#endif
     if (G_UNLIKELY(!thread_data.initialized)) {
         return GUM_PEAK_FAST_ENTER_FALLBACK;
     }
     if (G_UNLIKELY(!thread_data.self_mapped_valid)) {
-#ifdef PEAK_HAVE_FORK_PROFILE
-        if (peak_fork_child_active)
-            return GUM_PEAK_FAST_ENTER_FALLBACK;
-#endif
         peak_general_listener_note_dropped_current_thread();
         return GUM_PEAK_FAST_ENTER_SKIP;
     }
@@ -7076,14 +7080,6 @@ peak_general_listener_fast_on_enter(gpointer user_data,
         thread_data.in_callback = FALSE;
         return GUM_PEAK_FAST_ENTER_FALLBACK;
     }
-#ifdef PEAK_HAVE_FORK_PROFILE
-    if (G_UNLIKELY(peak_fork_child_active) &&
-        !peak_fork_profile_enter(self->hook_id)) {
-        peak_general_listener_fast_active_remove(self, index);
-        thread_data.in_callback = FALSE;
-        return GUM_PEAK_FAST_ENTER_SKIP;
-    }
-#endif
     peak_general_listener_fast_reap_unwound(stack_address);
 
     PeakGeneralInvocationEntry* entry =
@@ -7095,13 +7091,6 @@ peak_general_listener_fast_on_enter(gpointer user_data,
     entry->gum_stack_depth = gum_stack_depth;
     entry->fast_dispatch = TRUE;
 
-#ifdef PEAK_HAVE_FORK_PROFILE
-    if (G_UNLIKELY(peak_fork_child_active)) {
-        entry->start_ns = peak_general_listener_monotonic_ns();
-        thread_data.in_callback = FALSE;
-        return GUM_PEAK_FAST_ENTER_INVOKE;
-    }
-#endif
     gulong current_num_calls = peak_general_listener_num_calls_increment(
         self, peak_general_listener_num_calls_slot(self, index));
 #ifdef PEAK_ATTACH_RUNTIME
@@ -7210,7 +7199,7 @@ peak_general_listener_fast_on_leave(gpointer user_data,
         guint64 end_ns = peak_general_listener_monotonic_ns();
 #ifdef PEAK_HAVE_FORK_PROFILE
         if (G_UNLIKELY(peak_fork_child_active)) {
-            peak_fork_profile_leave(self->hook_id, entry.start_ns, end_ns);
+            /* Only a call entered before fork can have a direct frame. */
             goto release_frame;
         }
 #endif

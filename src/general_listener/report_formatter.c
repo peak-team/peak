@@ -7,6 +7,7 @@
 
 #include "logging.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
@@ -17,6 +18,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -620,6 +622,53 @@ peak_report_formatter_fork_report_directory(void)
         ? peak_output_identity_fork_directory() : NULL;
 }
 
+static bool
+peak_report_formatter_write_fork_metadata(FILE* csv, const char* name)
+{
+    return peak_report_formatter_write_csv_name(csv, name) &&
+           fputs(",0,0,0,0,0,0,0,0,0,0,0,0,"
+                 "0,0,0,0,0,0,0,0,0,0,0,0,"
+                 "0,0,0,0,0,0,0,0\n", csv) != EOF;
+}
+
+static bool
+peak_report_formatter_list_fork_reports(FILE* csv, const char* directory)
+{
+    DIR* reports = opendir(directory);
+    if (reports == NULL)
+        return true;
+
+    bool success = true;
+    struct dirent* entry;
+    while (success && (entry = readdir(reports)) != NULL) {
+        const char* name = entry->d_name;
+        char parent[11], pid[11];
+        int length = 0;
+        if (sscanf(name, "fork-%10[0-9]-%10[0-9]-%*20[0-9].csv%n",
+                   parent, pid, &length) != 2 || length == 0 || name[length] != '\0')
+            continue;
+
+        struct stat info;
+        if (fstatat(dirfd(reports), name, &info, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(info.st_mode))
+            continue;
+
+        if (csv != NULL) {
+            char row[sizeof("PEAK_FORK_CHILD_REPORT=") + PATH_MAX + NAME_MAX + 1];
+            (void)snprintf(row, sizeof(row), "PEAK_FORK_CHILD_REPORT=%s/%s",
+                           directory, name);
+            success = peak_report_formatter_write_fork_metadata(csv, row);
+        } else {
+            peak_log_report("  PID %s (parent PID %s)  %s/%s\n",
+                            pid, parent, directory, name);
+        }
+    }
+    int saved_errno = errno;
+    closedir(reports);
+    errno = saved_errno;
+    return success;
+}
+
 static char*
 peak_report_formatter_truncate_name(const char* name,
                                     int max_length,
@@ -972,10 +1021,8 @@ peak_report_formatter_write_csv_scoped(const PeakReportSnapshot* snapshot,
         char row_name[sizeof("PEAK_FORK_REPORT_DIRECTORY=") + PATH_MAX];
         (void)snprintf(row_name, sizeof(row_name),
                        "PEAK_FORK_REPORT_DIRECTORY=%s", fork_directory);
-        success = peak_report_formatter_write_csv_name(csv, row_name) &&
-                  fputs(",0,0,0,0,0,0,0,0,0,0,0,0,"
-                        "0,0,0,0,0,0,0,0,0,0,0,0,"
-                        "0,0,0,0,0,0,0,0\n", csv) != EOF;
+        success = peak_report_formatter_write_fork_metadata(csv, row_name) &&
+                  peak_report_formatter_list_fork_reports(csv, fork_directory);
     }
     if (!success || ferror(csv)) {
         success = false;
@@ -1145,6 +1192,7 @@ peak_report_formatter_write_text(
     }
     if (fork_directory != NULL) {
         peak_log_report("Fork child reports: %s\n", fork_directory);
+        (void)peak_report_formatter_list_fork_reports(NULL, fork_directory);
     }
     peak_log_report("Instrumented targets: %zu\n",
                     summary.instrumented_targets);

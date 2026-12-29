@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <time.h>
@@ -44,26 +45,31 @@ enum {
     HEARTBEAT_FAILED
 };
 
+typedef struct {
+    pid_t parent_pid;
+    pid_t pid;
+    uint64_t started_ns;
+    _Atomic int state;
+    _Atomic int heartbeat_status;
+    _Atomic uint64_t heartbeat_ticks;
+    _Atomic uint64_t time_sample_mask;
+    _Atomic size_t rows_claimed;
+    PeakForkCounter counters[];
+} PeakForkChild;
+
 static const char** targets;
-static PeakForkCounter* counters;
+static size_t target_count;
 static size_t counter_stride;
 static size_t private_rows;
-static _Atomic size_t rows_claimed;
-static _Thread_local _Atomic(PeakForkCounter*) local_counters
-    __attribute__((tls_model("initial-exec")));
-static size_t target_count;
+static size_t child_size;
 static bool timing_enabled;
 static unsigned heartbeat_interval_us;
 static double overhead_ratio;
 static double call_cost_seconds;
 static _Thread_local pid_t fork_caller_pid;
-static pid_t fork_parent_pid;
-static pid_t child_pid;
-static uint64_t child_started_ns;
-static _Atomic int child_state;
-static _Atomic int heartbeat_status;
-static _Atomic uint64_t heartbeat_ticks;
-static _Atomic uint64_t time_sample_mask;
+static _Thread_local _Atomic(PeakForkCounter*) local_counters
+    __attribute__((tls_model("initial-exec")));
+static PeakForkChild* child;
 
 bool peak_fork_child_active;
 
@@ -99,13 +105,13 @@ peak_fork_parent(void)
 static PeakForkCounter*
 peak_fork_counter_row(size_t row)
 {
-    return counters + row * counter_stride;
+    return child->counters + row * counter_stride;
 }
 
 static size_t
 peak_fork_used_rows(void)
 {
-    return atomic_load_explicit(&rows_claimed, memory_order_relaxed);
+    return atomic_load_explicit(&child->rows_claimed, memory_order_relaxed);
 }
 
 static PeakForkCounter*
@@ -116,7 +122,7 @@ peak_fork_counter(size_t hook)
         size_t row = peak_fork_used_rows();
         while (row < private_rows &&
                !atomic_compare_exchange_weak_explicit(
-                   &rows_claimed, &row, row + 1,
+                   &child->rows_claimed, &row, row + 1,
                    memory_order_relaxed, memory_order_relaxed))
             ;
         /* Row zero is shared by threads beyond the private-row limit. */
@@ -131,46 +137,32 @@ peak_fork_counter(size_t hook)
 }
 
 static void
-peak_fork_reset_counters(bool initialize)
-{
-    for (size_t row = 0; row <= private_rows; ++row) {
-        PeakForkCounter* entries = peak_fork_counter_row(row);
-        for (size_t i = 0; i < target_count; ++i) {
-            PeakForkCounter* entry = &entries[i];
-            if (initialize) {
-                atomic_init(&entry->calls, 0);
-                atomic_init(&entry->timed_calls, 0);
-                atomic_init(&entry->timed_ns, 0);
-            } else {
-                atomic_store_explicit(&entry->calls, 0, memory_order_relaxed);
-                atomic_store_explicit(&entry->timed_calls, 0, memory_order_relaxed);
-                atomic_store_explicit(&entry->timed_ns, 0, memory_order_relaxed);
-            }
-        }
-    }
-}
-
-static void
 peak_fork_child(void)
 {
     int saved_errno = errno;
-
-    fork_parent_pid = fork_caller_pid;
-    child_pid = (pid_t)RAW(SYS_getpid, 0, 0, 0, 0);
-    child_started_ns = peak_fork_monotonic_ns();
-    if (peak_fork_child_active) {
-        /* The parent can claim rows while fork copies the address space.
-         * Clear the full bounded table before assigning rows in this child. */
-        if (target_count != 0)
-            peak_fork_reset_counters(false);
-        atomic_store_explicit(&local_counters, NULL, memory_order_relaxed);
-        atomic_store_explicit(&rows_claimed, 0, memory_order_relaxed);
-        atomic_store_explicit(&heartbeat_status, HEARTBEAT_OFF, memory_order_relaxed);
-        atomic_store_explicit(&heartbeat_ticks, 0, memory_order_relaxed);
-        atomic_store_explicit(&time_sample_mask, 0, memory_order_relaxed);
+    PeakForkChild* inherited = child;
+    child = NULL;
+    if (inherited != NULL)
+        (void)RAW(SYS_munmap, inherited, child_size, 0, 0);
+    atomic_store_explicit(&local_counters, NULL, memory_order_relaxed);
+    if (child_size != 0) {
+        long mapping = peak_exec_raw_syscall6(SYS_mmap, 0, (long)child_size,
+                                              PROT_READ | PROT_WRITE,
+                                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapping != -1) {
+            /* Linux supplies zero-filled storage. On these targets, zero is
+             * the initial representation of all lock-free integer atomics. */
+            PeakForkChild* fresh = (PeakForkChild*)mapping;
+            fresh->parent_pid = fork_caller_pid;
+            fresh->pid = (pid_t)RAW(SYS_getpid, 0, 0, 0, 0);
+            fresh->started_ns = peak_fork_monotonic_ns();
+            child = fresh;
+        } else {
+            static const char failure[] = "[peak] Could not allocate fork child profile\n";
+            (void)RAW(SYS_write, STDERR_FILENO, failure, sizeof(failure) - 1, 0);
+        }
     }
     peak_fork_child_active = true;
-    atomic_store_explicit(&child_state, CHILD_IDLE, memory_order_relaxed);
     errno = saved_errno;
 }
 
@@ -189,31 +181,27 @@ peak_fork_profile_init(size_t count, char** names, unsigned interval_us,
     /* Leave a cache-line gap without requiring an aligned allocation. */
     const size_t padding = (FORK_ROW_CACHE_GAP + sizeof(PeakForkCounter) - 1) /
                            sizeof(PeakForkCounter);
-    if (count > SIZE_MAX / sizeof(PeakForkCounter) - padding)
+    if (count > (SIZE_MAX - sizeof(PeakForkChild)) / sizeof(PeakForkCounter) - padding)
         goto register_handlers;
     size_t stride = count + padding;
     size_t row_bytes = stride * sizeof(PeakForkCounter);
     size_t rows = FORK_ROW_MAX_BYTES / row_bytes;
     if (rows > FORK_ROW_MAX_PRIVATE)
         rows = FORK_ROW_MAX_PRIVATE;
-    size_t counter_bytes = (rows + 1) * row_bytes;
-    if (count > (SIZE_MAX - counter_bytes) / sizeof(*targets))
-        goto register_handlers;
-    size_t size = counter_bytes + count * sizeof(*targets);
+    size_t size = count * sizeof(*targets);
     for (size_t i = 0; i < count; ++i) {
         size_t length = names[i] != NULL ? strlen(names[i]) + 1 : 1;
         if (length > SIZE_MAX - size)
             goto register_handlers;
         size += length;
     }
-    counters = calloc(1, size);
-    if (counters == NULL)
+    targets = malloc(size);
+    if (targets == NULL)
         goto register_handlers;
     counter_stride = stride;
     private_rows = rows;
     target_count = count;
-    targets = (const char**)((char*)counters + counter_bytes);
-    peak_fork_reset_counters(true);
+    child_size = sizeof(PeakForkChild) + (rows + 1) * row_bytes;
     char* storage = (char*)(targets + count);
     for (size_t i = 0; i < count; ++i) {
         const char* name = names[i] != NULL ? names[i] : "";
@@ -230,13 +218,13 @@ peak_fork_profile_init(size_t count, char** names, unsigned interval_us,
 
 register_handlers:
     if (pthread_atfork(peak_fork_prepare, peak_fork_parent, peak_fork_child) != 0) {
+        free(targets);
         targets = NULL;
         target_count = 0;
-        free(counters);
-        counters = NULL;
+        child_size = 0;
         peak_log_warn("[peak] Could not register fork profiling handlers\n");
-    } else if (count != 0 && counters == NULL) {
-        peak_log_warn("[peak] Fork child reports unavailable: could not prepare report path or allocate counters\n");
+    } else if (count != 0 && targets == NULL) {
+        peak_log_warn("[peak] Fork child reports unavailable: could not prepare report path or copy selectors\n");
     }
 }
 
@@ -265,9 +253,9 @@ peak_fork_heartbeat(void* unused)
     uint64_t previous_ns = peak_fork_monotonic_ns();
     uint64_t previous_calls = peak_fork_total_calls();
 
-    while (atomic_load_explicit(&child_state, memory_order_acquire) == CHILD_ACTIVE) {
+    while (atomic_load_explicit(&child->state, memory_order_acquire) == CHILD_ACTIVE) {
         (void)RAW(SYS_nanosleep, &interval, 0, 0, 0);
-        if (atomic_load_explicit(&child_state, memory_order_acquire) != CHILD_ACTIVE)
+        if (atomic_load_explicit(&child->state, memory_order_acquire) != CHILD_ACTIVE)
             break;
         uint64_t now_ns = peak_fork_monotonic_ns();
         uint64_t calls = peak_fork_total_calls();
@@ -280,9 +268,9 @@ peak_fork_heartbeat(void* unused)
             uint64_t stride = 1;
             while ((double)stride < factor && stride < (UINT64_C(1) << 31))
                 stride *= 2;
-            atomic_store_explicit(&time_sample_mask, stride - 1, memory_order_relaxed);
+            atomic_store_explicit(&child->time_sample_mask, stride - 1, memory_order_relaxed);
         }
-        atomic_fetch_add_explicit(&heartbeat_ticks, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&child->heartbeat_ticks, 1, memory_order_relaxed);
         previous_ns = now_ns;
         previous_calls = calls;
     }
@@ -304,7 +292,7 @@ peak_fork_start_heartbeat(void)
         }
         pthread_attr_destroy(&attr);
     }
-    atomic_store_explicit(&heartbeat_status,
+    atomic_store_explicit(&child->heartbeat_status,
                           status == 0 ? HEARTBEAT_RUNNING : HEARTBEAT_FAILED,
                           memory_order_relaxed);
 }
@@ -312,9 +300,9 @@ peak_fork_start_heartbeat(void)
 static bool
 peak_fork_activate(void)
 {
-    int state = atomic_load_explicit(&child_state, memory_order_relaxed);
+    int state = atomic_load_explicit(&child->state, memory_order_relaxed);
     if (state == CHILD_IDLE &&
-        atomic_compare_exchange_strong_explicit(&child_state, &state, CHILD_ACTIVE,
+        atomic_compare_exchange_strong_explicit(&child->state, &state, CHILD_ACTIVE,
                                                 memory_order_relaxed, memory_order_relaxed)) {
         state = CHILD_ACTIVE;
         if (heartbeat_interval_us != 0) {
@@ -329,10 +317,10 @@ peak_fork_activate(void)
 bool
 peak_fork_profile_try_count(size_t hook)
 {
-    if (hook >= target_count)
+    if (child == NULL || hook >= target_count)
         return true;
     uint64_t mask = timing_enabled ?
-        atomic_load_explicit(&time_sample_mask, memory_order_relaxed) : 0;
+        atomic_load_explicit(&child->time_sample_mask, memory_order_relaxed) : 0;
     if (timing_enabled && mask == 0)
         return false;
     if (!peak_fork_activate())
@@ -358,19 +346,19 @@ peak_fork_profile_try_count(size_t hook)
 bool
 peak_fork_profile_enter(size_t hook)
 {
-    if (hook >= target_count || !peak_fork_activate())
+    if (child == NULL || hook >= target_count || !peak_fork_activate())
         return false;
     PeakForkCounter* entry = peak_fork_counter(hook);
     uint64_t index = atomic_fetch_add_explicit(&entry->calls, 1, memory_order_relaxed);
-    return timing_enabled && (index & atomic_load_explicit(&time_sample_mask, memory_order_relaxed)) == 0;
+    return timing_enabled && (index & atomic_load_explicit(&child->time_sample_mask, memory_order_relaxed)) == 0;
 }
 
 void
 peak_fork_profile_leave(size_t hook, uint64_t start_ns, uint64_t end_ns)
 {
-    if (hook >= target_count || start_ns == 0 || start_ns < child_started_ns ||
+    if (child == NULL || hook >= target_count || start_ns == 0 || start_ns < child->started_ns ||
         end_ns < start_ns ||
-        atomic_load_explicit(&child_state, memory_order_relaxed) != CHILD_ACTIVE)
+        atomic_load_explicit(&child->state, memory_order_relaxed) != CHILD_ACTIVE)
         return;
     PeakForkCounter* entry = peak_fork_counter(hook);
     atomic_fetch_add_explicit(&entry->timed_ns, end_ns - start_ns, memory_order_relaxed);
@@ -438,11 +426,11 @@ peak_fork_write_report(const char* directory)
 
     PeakForkOutput out = { .fd = -1 };
     peak_fork_text(&out, "fork-");
-    peak_fork_number(&out, (uint64_t)fork_parent_pid);
+    peak_fork_number(&out, (uint64_t)child->parent_pid);
     peak_fork_put(&out, '-');
-    peak_fork_number(&out, (uint64_t)child_pid);
+    peak_fork_number(&out, (uint64_t)child->pid);
     peak_fork_put(&out, '-');
-    peak_fork_number(&out, child_started_ns);
+    peak_fork_number(&out, child->started_ns);
     peak_fork_text(&out, ".csv");
     size_t name_size = out.used;
     peak_fork_text(&out, ".tmp");
@@ -462,8 +450,8 @@ peak_fork_write_report(const char* directory)
         return false;
     }
     peak_fork_text(&out, "function,count,timed_calls,timed_total_ns,fork_parent_pid,pid,heartbeat_ticks,heartbeat_status\n");
-    uint64_t ticks = atomic_load_explicit(&heartbeat_ticks, memory_order_relaxed);
-    int status = atomic_load_explicit(&heartbeat_status, memory_order_relaxed);
+    uint64_t ticks = atomic_load_explicit(&child->heartbeat_ticks, memory_order_relaxed);
+    int status = atomic_load_explicit(&child->heartbeat_status, memory_order_relaxed);
     size_t used_rows = peak_fork_used_rows();
     for (size_t i = 0; i < target_count; ++i) {
         /* Acquire timing completions before reading their sums and entry
@@ -488,8 +476,8 @@ peak_fork_write_report(const char* directory)
             calls,
             timed,
             ns,
-            (uint64_t)fork_parent_pid,
-            (uint64_t)child_pid,
+            (uint64_t)child->parent_pid,
+            (uint64_t)child->pid,
             ticks,
             (uint64_t)status
         };
@@ -513,12 +501,12 @@ peak_fork_write_report(const char* directory)
 __attribute__((destructor)) void
 peak_fork_profile_finish(void)
 {
-    if (!peak_fork_child_active)
+    if (child == NULL)
         return;
-    if ((pid_t)RAW(SYS_getpid, 0, 0, 0, 0) != child_pid)
+    if ((pid_t)RAW(SYS_getpid, 0, 0, 0, 0) != child->pid)
         return;
     int expected = CHILD_ACTIVE;
-    if (!atomic_compare_exchange_strong_explicit(&child_state, &expected, CHILD_FINISHED,
+    if (!atomic_compare_exchange_strong_explicit(&child->state, &expected, CHILD_FINISHED,
                                                  memory_order_acq_rel, memory_order_acquire))
         return;
     int saved_errno = errno;

@@ -78,8 +78,11 @@ Checkpoint CSV rows count completed calls only and omit calls that are still in 
 ### CPU workers that continue after fork
 
 Linux x86-64 and Arm64 preload counts calls to inherited, installed CPU
-targets in a separate process-local table. The parent retains its own
-counts. The child starts at zero, including after nested forks. A return
+targets. Each fork creates a fresh private mapping for the child's PID,
+start time, counters, heartbeat and sampling budget. Only launch settings,
+selector names and the output location are needed from the parent.
+The child never claims a parent accounting slot or merges its data into
+the parent. Nested forks start from zero as well. A return
 from a call entered before the fork does not count as a new child call.
 An entry that was already physically detached in the parent has no
 interceptor in the child. This does not recreate a parent's MPI, CUDA,
@@ -100,8 +103,8 @@ exec must keep it off. The child creates a private heartbeat on the
 first profiled call, outside the fork handler. Each heartbeat uses the
 previous interval's call count, calibrated callback time and global
 target ratio to choose a power-of-two timing stride. The first call of
-each function in a counter row is timed. Every observed entry is counted even when its
-duration is not measured. Setting the interval to zero with child timing
+each function in a counter row is timed. Every observed entry is counted
+even when its duration is not measured. Setting the interval to zero with child timing
 enabled times every call without a worker. The child does not patch code
 using inherited controller locks. Entry and counting costs remain even at
 the largest stride, so the ratio cannot guarantee a wall-clock bound.
@@ -114,7 +117,11 @@ The heartbeat and report sum all claimed rows, including the shared one.
 A root report identifies the family directory in the text output and in
 the CSV metadata row `PEAK_FORK_REPORT_DIRECTORY=<absolute path>`. Each
 reporting descendant writes `fork-<parent pid>-<pid>-<start ns>.csv`
-under that directory, even for fixed parent filename templates. Only
+under that directory, even for fixed parent filename templates. When it
+writes its own report, the root lists published reports with their PID
+and parent PID in the text output and one `PEAK_FORK_CHILD_REPORT=<path>`
+metadata row per file in the CSV. It does not wait for a child to exit.
+Use the directory to find reports published after the root exits. Only
 children with observed calls produce files. The location is reserved
 on fork and may be empty or absent while descendants run, after a failed
 fork or when all children immediately exec. Return from `main`, `exit`,

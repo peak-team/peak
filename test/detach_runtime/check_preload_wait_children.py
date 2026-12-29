@@ -13,6 +13,7 @@ import tempfile
 WAIT_TARGET = "peak_preload_wait_target"
 FORK_TARGET = "peak_preload_fork_target"
 DIRECTORY_KEY = "PEAK_FORK_REPORT_DIRECTORY="
+CHILD_REPORT_KEY = "PEAK_FORK_CHILD_REPORT="
 
 
 def check_case(library, executable, mode):
@@ -92,6 +93,10 @@ def check_case(library, executable, mode):
                     fields["second_child_pid"]: (process.pid, {WAIT_TARGET: 2}),
                 }
         reports = list(paths[0].glob("*.csv"))
+        linked_reports = [Path(row["function"][len(CHILD_REPORT_KEY):]) for row in rows
+                          if row["function"].startswith(CHILD_REPORT_KEY)]
+        if sorted(linked_reports) != sorted(reports):
+            raise SystemExit(f"parent report lists {linked_reports}, expected {reports}")
         if len(reports) != len(expected_processes):
             raise SystemExit(f"expected {len(expected_processes)} separate fork reports, got {reports}")
         for pid, (parent_pid, expected_counts) in expected_processes.items():
