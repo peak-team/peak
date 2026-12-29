@@ -21,11 +21,13 @@ def check_case(library, executable, mode):
     direct_children = {"churn": ("churn_child_pid", 8, 2),
                        "earlier-prepare": ("earlier_child_pid", 1, 2)}
     thread_exit_cases = {"thread-return": {WAIT_TARGET: 2},
-                         "thread-pthread-exit": {WAIT_TARGET: 3}}
+                         "thread-pthread-exit": {WAIT_TARGET: 3, LIVE_TARGET: 1},
+                         "thread-destructor-second": {WAIT_TARGET: 3},
+                         "thread-destructor-final": {WAIT_TARGET: 1}}
     normal_exit = mode not in ("raw-exit", "signal-exit", "signal-exit-stalled-report",
                                "live-worker-exit")
     heartbeat = mode in ("warm", "parallel-warm")
-    full_timing = mode == "timing" or mode in direct_children
+    full_timing = mode in ("timing", "thread-destructor-second") or mode in direct_children
     env = {name: value for name, value in os.environ.items()
            if not name.startswith("PEAK_") and name not in ("LD_AUDIT", "LD_PRELOAD")}
     # This fixture checks exact counts. The separate controller fixture
@@ -41,7 +43,7 @@ def check_case(library, executable, mode):
         PEAK_COST="100",
         PEAK_HEARTBEAT_INTERVAL="0" if full_timing else "0.01",
     )
-    if mode == "live-worker-exit":
+    if mode in ("live-worker-exit", "thread-pthread-exit"):
         env["PEAK_TARGET"] += f",{LIVE_TARGET}"
     if mode == "signal-exit-stalled-report":
         env["PEAK_OUTPUT_ALLOW_OVERWRITE"] = "1"
@@ -141,8 +143,10 @@ def check_case(library, executable, mode):
                            if r["function"].startswith(CHILD_REPORT_KEY)]
             if sorted(descendants) != sorted(paths[0].glob(f"fork-{pid}-*.csv")):
                 raise SystemExit(f"wrong descendants for {pid}: {descendants}")
-            targets = [row for row in rows
-                       if row["function"] in (WAIT_TARGET, FORK_TARGET)]
+            checked_targets = {WAIT_TARGET, FORK_TARGET}
+            if mode == "thread-pthread-exit":
+                checked_targets.add(LIVE_TARGET)
+            targets = [row for row in rows if row["function"] in checked_targets]
             counts = [(row["function"], int(row["count"])) for row in targets]
             if sorted(counts) != sorted(expected_counts.items()):
                 raise SystemExit(f"incorrect fork counters for {pid}: {counts}, expected {expected_counts}")
@@ -165,7 +169,8 @@ def main():
     failures = []
     for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit", "signal-exit",
                  "signal-exit-stalled-report", "live-worker-exit", "churn",
-                 "earlier-prepare", "thread-return", "thread-pthread-exit"):
+                 "earlier-prepare", "thread-return", "thread-pthread-exit",
+                 "thread-destructor-second", "thread-destructor-final"):
         print(f"Checking fork probe mode: {mode}", flush=True)
         try:
             check_case(library, executable, mode)

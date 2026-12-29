@@ -94,8 +94,7 @@ bool peak_pthread_slot_registry_mark_kernel_tid(
     pid_t kernel_tid);
 bool peak_pthread_slot_registry_mark_detached(
     PeakPthreadSlotRegistry* registry,
-    pthread_t tid,
-    uint64_t generation,
+    PeakPthreadSlotToken token,
     bool* became_exit_pending);
 bool peak_pthread_slot_registry_mark_final_destructor(
     PeakPthreadSlotRegistry* registry,

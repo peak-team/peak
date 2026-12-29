@@ -308,6 +308,13 @@ static void* delayed_child_target(void* unused)
     return NULL;
 }
 
+__attribute__((noinline, visibility("default")))
+void peak_preload_exit_worker_target(void)
+{
+    const struct timespec duration = { .tv_nsec = 1000000L };
+    (void)nanosleep(&duration, NULL);
+}
+
 /* The fork caller is the only application thread in the child. In one mode
  * it returns from the start routine. In the other it exits while a peer
  * continues and records a delayed final call. */
@@ -323,6 +330,9 @@ static void* fork_from_worker(void* data)
             _exit(2);
         if (args->wait_in_child_thread) {
             pthread_t peer;
+            /* Only the fork caller records this target. Its timing must
+             * survive pthread_exit even though the remaining peer never joins it. */
+            peak_preload_exit_worker_target();
             if (pthread_create(&peer, NULL, delayed_child_target, NULL) != 0)
                 _exit(3);
             pthread_exit(NULL);
@@ -349,6 +359,47 @@ static int fork_worker_exit_case(bool wait_in_child_thread)
     return wait_for(args.child, 0) ? 0 : 1;
 }
 
+static pthread_key_t destructor_fork_key;
+static unsigned int destructor_fork_round;
+static unsigned int destructor_round;
+static pid_t destructor_child = -1;
+
+static void fork_from_key_destructor(void* data)
+{
+    if (++destructor_round == destructor_fork_round) {
+        destructor_child = fork();
+        if (destructor_child < 0)
+            abort();
+    }
+    if (destructor_child == 0 && peak_preload_wait_target(40) != 41)
+        _exit(2);
+    if (destructor_round < 4 && pthread_setspecific(destructor_fork_key, data) != 0)
+        abort();
+}
+
+static void* set_destructor_fork_key(void* data)
+{
+    if (pthread_setspecific(destructor_fork_key, data) != 0)
+        abort();
+    return NULL;
+}
+
+static int fork_key_destructor_case(unsigned int round)
+{
+    if (peak_preload_wait_target(39) != 40)
+        return 1;
+    destructor_fork_round = round;
+    pthread_t worker;
+    int key_value;
+    if (pthread_key_create(&destructor_fork_key, fork_from_key_destructor) != 0 ||
+        pthread_create(&worker, NULL, set_destructor_fork_key, &key_value) != 0 ||
+        pthread_join(worker, NULL) != 0 || destructor_child < 0)
+        abort();
+    printf("thread_child_pid %ld\n", (long)destructor_child);
+    fflush(stdout);
+    return wait_for(destructor_child, 0) ? 0 : 1;
+}
+
 static atomic_bool stall_child_report;
 
 /* Block the report writer on a stdio lock held by the interrupted caller. */
@@ -372,13 +423,6 @@ static void immediate_exit_signal_handler(int signal_number)
 
 static atomic_bool live_worker_completed_call;
 
-__attribute__((noinline, visibility("default")))
-void peak_preload_exit_worker_target(void)
-{
-    const struct timespec duration = { .tv_nsec = 1000000L };
-    (void)nanosleep(&duration, NULL);
-}
-
 static void* live_exit_worker(void* unused)
 {
     (void)unused;
@@ -395,6 +439,10 @@ int main(int argc, char** argv)
         return fork_worker_exit_case(false);
     if (argc == 2 && strcmp(argv[1], "thread-pthread-exit") == 0)
         return fork_worker_exit_case(true);
+    if (argc == 2 && strcmp(argv[1], "thread-destructor-second") == 0)
+        return fork_key_destructor_case(2);
+    if (argc == 2 && strcmp(argv[1], "thread-destructor-final") == 0)
+        return fork_key_destructor_case(4);
     if (argc == 2 && strcmp(argv[1], "churn") == 0)
         return churn_case();
     if (argc == 2 && strcmp(argv[1], "earlier-prepare") == 0)

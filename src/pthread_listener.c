@@ -95,6 +95,11 @@ static _Atomic int pthread_test_join_detach_race_release;
 #endif
 
 static void peak_pthread_slot_destructor(void* data);
+#ifdef PTHREAD_DESTRUCTOR_ITERATIONS
+enum { PEAK_PTHREAD_DESTRUCTOR_ITERATIONS = PTHREAD_DESTRUCTOR_ITERATIONS };
+#else
+enum { PEAK_PTHREAD_DESTRUCTOR_ITERATIONS = 4 };
+#endif
 
 #ifdef PEAK_HAVE_FORK_PROFILE
 extern gboolean peak_gum_fork_guard_active(void)
@@ -261,11 +266,7 @@ peak_pthread_slot_destructor(void* data)
      * handoff or later Linux kernel-TID absence proof is still required.
      */
     identity->destructor_passes++;
-#ifdef PTHREAD_DESTRUCTOR_ITERATIONS
-    if (identity->destructor_passes < PTHREAD_DESTRUCTOR_ITERATIONS) {
-#else
-    if (identity->destructor_passes < 4U) {
-#endif
+    if (identity->destructor_passes < PEAK_PTHREAD_DESTRUCTOR_ITERATIONS) {
         (void)pthread_setspecific(pthread_slot_key, identity);
         return;
     }
@@ -292,10 +293,10 @@ peak_pthread_slot_destructor(void* data)
             &pthread_slot_registry, token, &became_exit_pending, last);
         pthread_listener_wake_reclaimer_if_pending(became_exit_pending);
 #ifdef PEAK_HAVE_FORK_PROFILE
-        /* Returning from a worker or calling pthread_exit does not run
-         * process destructors while our controller is still alive. */
+        /* Later application destructors may still enter targets. Let the
+         * controller wait for kernel confirmation before reading timings. */
         if (last_in_child)
-            peak_fork_profile_finish();
+            peak_fork_watch_thread_exit();
 #endif
     }
 }
@@ -420,7 +421,7 @@ pthread_listener_ensure_current_slot(void)
              * requires its final TLS destructor AND /proc task absence. This
              * proof also safely covers a pre-existing detached thread. */
             (void)peak_pthread_slot_registry_mark_detached(
-                &pthread_slot_registry, pthread_self(), token.generation,
+                &pthread_slot_registry, token,
                 &became_exit_pending);
         }
         pthread_slot_registration_active = FALSE;
@@ -519,8 +520,7 @@ pthread_listener_on_leave(GumInvocationListener* listener,
                     if (context->detached) {
                         (void)peak_pthread_slot_registry_mark_detached(
                             &pthread_slot_registry,
-                            *thread_state->child_tid,
-                            context->generation,
+                            token,
                             NULL);
                     }
                 } else {
@@ -698,10 +698,7 @@ peak_pthread_detach(pthread_t thread)
         bool became_exit_pending = false;
 
         (void)peak_pthread_slot_registry_mark_detached(
-            &pthread_slot_registry,
-            thread,
-            token.generation,
-            &became_exit_pending);
+            &pthread_slot_registry, token, &became_exit_pending);
         pthread_listener_wake_reclaimer_if_pending(became_exit_pending);
     }
     return ret;
@@ -1213,9 +1210,20 @@ pthread_listener_after_fork(void)
         pthread_listener_current_kernel_tid());
     if (!tid_mapping_initialized)
         return FALSE;
-    if (had_slot)
-        return pthread_listener_publish_current_slot(inherited_token.slot,
-                                                     inherited_token.generation);
+    if (had_slot) {
+        unsigned int passes = pthread_slot_identity.destructor_passes;
+        if (!pthread_listener_publish_current_slot(inherited_token.slot,
+                                                    inherited_token.generation))
+            return FALSE;
+        pthread_slot_identity.destructor_passes = passes;
+#ifdef PEAK_HAVE_FORK_PROFILE
+        /* libc continues the inherited destructor sweep. If our key already
+         * ran on its last pass, the child may get no further callback. */
+        if (passes >= PEAK_PTHREAD_DESTRUCTOR_ITERATIONS)
+            peak_fork_watch_thread_exit();
+#endif
+        return TRUE;
+    }
     return pthread_listener_insert_thread_unlocked(caller);
 }
 

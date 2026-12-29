@@ -4864,7 +4864,8 @@ peak_general_controller_thread_main(void* arg)
                                  memory_order_acquire);
 
 #ifdef PEAK_HAVE_FORK_PROFILE
-        if (!drain_providers && peak_fork_report_immediate_exit())
+        if (!drain_providers &&
+            (peak_fork_report_immediate_exit() || peak_fork_report_after_thread_exit()))
             break;
 #endif
 
@@ -4902,7 +4903,7 @@ peak_general_controller_thread_main(void* arg)
     return NULL;
 }
 
-void
+gboolean
 peak_general_listener_controller_start(void)
 {
     pthread_mutex_lock(&general_controller_wake_mutex);
@@ -4919,7 +4920,9 @@ peak_general_listener_controller_start(void)
             g_printerr("[peak] failed to start general detach controller thread\n");
         }
     }
+    gboolean started = general_controller_thread_started;
     pthread_mutex_unlock(&general_controller_wake_mutex);
+    return started;
 }
 
 void

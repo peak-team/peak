@@ -502,8 +502,7 @@ peak_pthread_slot_registry_mark_kernel_tid(
 bool
 peak_pthread_slot_registry_mark_detached(
     PeakPthreadSlotRegistry* registry,
-    pthread_t tid,
-    uint64_t generation,
+    PeakPthreadSlotToken token,
     bool* became_exit_pending)
 {
     PeakPthreadSlotRegistryEntry* entry;
@@ -517,14 +516,12 @@ peak_pthread_slot_registry_mark_detached(
     }
 
     (void)pthread_mutex_lock(&registry->mutex);
-    entry = peak_pthread_slot_registry_find_unlocked(registry, tid);
-    if (entry != NULL && entry->token.generation == generation) {
+    entry = peak_pthread_slot_registry_find_token_unlocked(registry, token);
+    if (entry != NULL) {
         entry->detached = true;
         became_pending =
             peak_pthread_slot_registry_update_exit_pending_unlocked(
                 registry, entry);
-    } else {
-        entry = NULL;
     }
     (void)pthread_mutex_unlock(&registry->mutex);
     if (became_exit_pending != NULL) {

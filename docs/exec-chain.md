@@ -122,7 +122,14 @@ kernel termination, or exec. Quiesce worker threads before exit for a complete
 snapshot. Nested children list their own children, so reports identify the
 process tree through parent PID in the filename and metadata links.
 
-Normal exit writes the report after application exit handlers have run.
+Returning from `main` or calling `exit` writes the report after application
+exit handlers have run. When the last application thread returns from its
+start routine or calls `pthread_exit`, the controller uses procfs to confirm
+thread exit so it can include timing from all application threads in the final
+report. If procfs is unavailable, the controller shuts down with atomic call
+counts and timing from retired threads only. Calls in process exit handlers
+that run after this report may be omitted.
+
 For `_exit` and `_Exit`, the existing controller attempts to publish the
 report while the calling thread waits up to 100 ms. Another signal or a
 blocked writer can interrupt this best-effort report. The process still

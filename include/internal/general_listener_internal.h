@@ -49,6 +49,6 @@ gboolean peak_general_listener_print_with_mpi_job_policy(
 void peak_general_listener_print_fork_child(size_t timing_slot);
 
 /* Starts target lifecycle processing after startup-only Gum hooks are ready. */
-void peak_general_listener_controller_start(void);
+gboolean peak_general_listener_controller_start(void);
 
 #endif /* PEAK_GENERAL_LISTENER_INTERNAL_H */

@@ -26,6 +26,8 @@
 #include "internal/general_listener/fork_profile.h"
 #ifdef PEAK_HAVE_FORK_PROFILE
 #include "internal/exec_raw_syscall.h"
+#include <fcntl.h>
+#include <unistd.h>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #endif
@@ -2657,6 +2659,7 @@ exit(int status)
 #ifdef PEAK_HAVE_FORK_PROFILE
 static bool fork_has_detached_targets;
 static _Atomic bool fork_child_started;
+static _Atomic bool fork_child_watch_thread_exit;
 enum {
     PEAK_CHILD_EXIT_IDLE,
     PEAK_CHILD_EXIT_REPORT_DONE,
@@ -2721,6 +2724,7 @@ peak_fork_profile_early_child(void)
     pid_t parent = profile_pid;
     profile_pid = (pid_t)peak_exec_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
     fork_child_started = false;
+    atomic_store(&fork_child_watch_thread_exit, false);
     atomic_store(&peak_child_exit_report, PEAK_CHILD_EXIT_IDLE);
     atomic_store(&peak_heartbeat_started, 0);
     atomic_store(&peak_fini_state, PEAK_FINI_NOT_STARTED);
@@ -2751,10 +2755,10 @@ peak_fork_profile_child(void)
         return;
     int saved_errno = errno;
     peak_general_listener_child_trace();
-    peak_general_listener_controller_start();
+    gboolean controller_started = peak_general_listener_controller_start();
     if (fork_has_detached_targets && !peak_general_listener_controller_drain(1000))
         peak_log_warn("[peak] child started with pending target reattach requests\n");
-    if (args != NULL && heartbeat_time != 0)
+    if (controller_started && args != NULL && heartbeat_time != 0)
         peak_start_heartbeat();
     fork_child_started = true;
     errno = saved_errno;
@@ -2779,7 +2783,74 @@ peak_fork_report_immediate_exit(void)
     return true;
 }
 
-__attribute__((destructor)) void
+void
+peak_fork_watch_thread_exit(void)
+{
+    atomic_store_explicit(&fork_child_watch_thread_exit, true, memory_order_relaxed);
+}
+
+/* Linux keeps the thread-group leader as a zombie after pthread_exit().
+ * The thread count includes that leader until the remaining threads exit. */
+static int
+peak_fork_application_threads_exited(void)
+{
+    int fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    char record[1024];
+    ssize_t length;
+    do {
+        length = read(fd, record, sizeof(record) - 1);
+    } while (length < 0 && errno == EINTR);
+    close(fd);
+    if (length <= 0)
+        return -1;
+    record[length] = '\0';
+
+    /* comm (field 2) can contain spaces and parentheses. */
+    const char* state = strrchr(record, ')');
+    if (state == NULL || state[1] != ' ' || state[2] == '\0' || state[3] != ' ')
+        return -1;
+    state += 2;
+    if (*state != 'Z' && *state != 'X')
+        return 0;
+    const char* count = state;
+    for (unsigned int field = 3; field < 20; ++field) {
+        count = strchr(count, ' ');
+        if (count == NULL)
+            return -1;
+        ++count;
+    }
+    char* end;
+    unsigned long threads = strtoul(count, &end, 10);
+    if (end == count || *end != ' ')
+        return -1;
+    const unsigned long helpers = 1 +
+        atomic_load_explicit(&peak_heartbeat_started, memory_order_acquire);
+    return threads == helpers + 1;
+}
+
+bool
+peak_fork_report_after_thread_exit(void)
+{
+    if (!atomic_load_explicit(&fork_child_watch_thread_exit, memory_order_relaxed) ||
+        !atomic_load_explicit(&fork_child_started, memory_order_acquire))
+        return false;
+    int exited = peak_fork_application_threads_exited();
+    if (exited == 0)
+        return false;
+
+    int expected = PEAK_FINI_NOT_STARTED;
+    if (atomic_compare_exchange_strong(&peak_fini_state, &expected, PEAK_FINI_IN_PROGRESS)) {
+        /* If procfs became unavailable, stop the helpers so they cannot
+         * keep the process alive. Only the atomic counts are safe then. */
+        peak_fini_impl(true, exited > 0 ? SIZE_MAX : SIZE_MAX - 1);
+        atomic_store(&peak_fini_state, PEAK_FINI_DONE);
+    }
+    return true;
+}
+
+__attribute__((destructor)) static void
 peak_fork_profile_finish(void)
 {
     if (!peak_output_identity_is_fork_child() ||

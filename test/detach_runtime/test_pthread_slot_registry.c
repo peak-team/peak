@@ -313,11 +313,12 @@ run_detached_reclamation_checks(void)
     CHECK(peak_pthread_slot_registry_exit_pending_count(
               &registry, &max_pending) == 0);
     CHECK(!peak_pthread_slot_registry_mark_detached(
-        &registry, holder_threads[0], late_detach_token.generation + 1,
-        &became_exit_pending));
+        &registry, (PeakPthreadSlotToken){
+            late_detach_token.slot, late_detach_token.generation + 1
+        }, &became_exit_pending));
     CHECK(!became_exit_pending);
     CHECK(peak_pthread_slot_registry_mark_detached(
-        &registry, holder_threads[0], late_detach_token.generation,
+        &registry, late_detach_token,
         &became_exit_pending));
     CHECK(became_exit_pending);
     CHECK(peak_pthread_slot_registry_exit_pending_count(
@@ -372,7 +373,7 @@ run_detached_reclamation_checks(void)
     CHECK(peak_pthread_slot_registry_reserve_insert(
         &registry, holder_threads[2], &detached_at_create_token));
     CHECK(peak_pthread_slot_registry_mark_detached(
-        &registry, holder_threads[2], detached_at_create_token.generation,
+        &registry, detached_at_create_token,
         &became_exit_pending));
     CHECK(!became_exit_pending);
     CHECK(peak_pthread_slot_registry_mark_kernel_tid(
@@ -414,12 +415,49 @@ run_detached_reclamation_checks(void)
     return 0;
 }
 
+static int
+run_detach_reuse_check(void)
+{
+    pthread_t tid = pthread_self();
+    PeakPthreadSlotToken previous, current, captured;
+    PeakPthreadDetachedCandidate candidate;
+    bool pending;
+
+    CHECK(peak_pthread_slot_registry_init(&registry, 2));
+    CHECK(peak_pthread_slot_registry_reserve_insert(&registry, tid, &previous));
+    CHECK(peak_pthread_slot_registry_mark_kernel_tid(&registry, previous, 1001));
+    CHECK(peak_pthread_slot_registry_mark_final_destructor(
+        &registry, previous, NULL, NULL));
+    CHECK(peak_pthread_slot_registry_capture(&registry, tid, &captured));
+
+    /* Reuse the identity before the successful detach is published. */
+    CHECK(peak_pthread_slot_registry_reserve_insert(&registry, tid, &current));
+    CHECK(peak_pthread_slot_registry_mark_detached(&registry, captured, &pending));
+    CHECK(pending);
+    CHECK(peak_pthread_slot_registry_snapshot_exit_pending(
+        &registry, &candidate, 1, NULL) == 1);
+    CHECK(candidate.token.slot == previous.slot);
+    CHECK(candidate.token.generation == previous.generation);
+    CHECK(peak_pthread_slot_registry_begin_retire(&registry, candidate.token));
+    CHECK(peak_pthread_slot_registry_complete_retire(&registry, candidate.token, true));
+
+    CHECK(peak_pthread_slot_registry_capture(&registry, tid, &captured));
+    CHECK(captured.generation == current.generation);
+    CHECK(peak_pthread_slot_registry_mark_kernel_tid(&registry, current, 1002));
+    CHECK(peak_pthread_slot_registry_mark_final_destructor(
+        &registry, current, &pending, NULL));
+    CHECK(!pending);
+    peak_pthread_slot_registry_destroy(&registry);
+    return 0;
+}
+
 int
 main(void)
 {
     pthread_t worker_threads[WORKER_COUNT];
 
     CHECK(run_handshake_checks() == 0);
+    CHECK(run_detach_reuse_check() == 0);
     CHECK(peak_pthread_slot_registry_init(&registry, WORKER_COUNT + 4));
     CHECK(run_concurrent_stress(worker_threads) == 0);
     peak_pthread_slot_registry_destroy(&registry);
