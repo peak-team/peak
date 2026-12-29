@@ -15,7 +15,8 @@
 
 #ifdef PEAK_HAVE_FORK_PROFILE
 bool peak_fork_report_immediate_exit(void) { abort(); }
-void peak_fork_profile_finish(void) { abort(); }
+void peak_fork_watch_thread_exit(void) { abort(); }
+bool peak_fork_report_after_thread_exit(void) { abort(); }
 #endif
 
 gboolean* peak_need_detach;
