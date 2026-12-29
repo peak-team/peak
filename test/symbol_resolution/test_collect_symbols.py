@@ -451,7 +451,6 @@ PyMODINIT_FUNC PyInit_peaknative(void) {
             build('thread-profile.c', r'''#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
 __attribute__((noinline)) int collector_thread_work(int n) {
     __asm__ volatile(".rept 32; nop; .endr");
     return n + 1;
@@ -464,9 +463,6 @@ static void *thread_main(void *unused) {
 int main(void) {
     pthread_t thread;
     void *result = NULL;
-    struct timespec now;
-    /* PEAK also calls clock_gettime before publishing a new thread slot. */
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 4;
     if (pthread_create(&thread, NULL, thread_main, NULL) != 0) return 2;
     if (pthread_join(thread, &result) != 0 || (long)result != 55) return 3;
     puts("collector_new_thread_originals_ok");
@@ -475,13 +471,13 @@ int main(void) {
 ''', threaded, '-pthread', '-Wl,--export-dynamic')
             all_thread_symbols = collect(threaded)
             selected_names = {'collector_thread_work', 'malloc', 'calloc', 'realloc',
-                              'free', 'pthread_mutex_lock', 'pthread_mutex_unlock',
-                              'clock_gettime'}
+                              'free', 'pthread_mutex_lock', 'pthread_mutex_unlock'}
             thread_symbols = {symbol for symbol in all_thread_symbols
                               if symbol.split('!', 1)[1] in selected_names}
             assert {symbol.split('!', 1)[1] for symbol in thread_symbols} == selected_names
             thread_targets = root/'thread-targets.txt'
-            thread_targets.write_text('\n'.join(sorted(thread_symbols))+'\n')
+            # PEAK calls clock_gettime before publishing a new thread slot.
+            thread_targets.write_text('\n'.join(sorted(thread_symbols | {'clock_gettime'}))+'\n')
             thread_env = env.copy()
             thread_env['PEAK_TARGET_FILE'] = str(thread_targets)
             report = run([threaded], env=thread_env, combined=True)
