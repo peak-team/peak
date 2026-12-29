@@ -20,11 +20,16 @@
 #include <unistd.h>
 
 typedef struct {
-    const char* name;
     _Atomic uint64_t calls;
     _Atomic uint64_t timed_calls;
     _Atomic uint64_t timed_ns;
-} PeakForkTarget;
+} PeakForkCounter;
+
+enum {
+    FORK_ROW_CACHE_GAP = 128,
+    FORK_ROW_MAX_PRIVATE = 64,
+    FORK_ROW_MAX_BYTES = 1024 * 1024
+};
 
 enum {
     CHILD_IDLE,
@@ -39,7 +44,13 @@ enum {
     HEARTBEAT_FAILED
 };
 
-static PeakForkTarget* targets;
+static const char** targets;
+static PeakForkCounter* counters;
+static size_t counter_stride;
+static size_t private_rows;
+static _Atomic size_t rows_claimed;
+static _Thread_local _Atomic(PeakForkCounter*) local_counters
+    __attribute__((tls_model("initial-exec")));
 static size_t target_count;
 static bool timing_enabled;
 static unsigned heartbeat_interval_us;
@@ -56,7 +67,8 @@ static _Atomic uint64_t time_sample_mask;
 
 bool peak_fork_child_active;
 
-_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2 &&
+_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2 &&
+               ATOMIC_LONG_LOCK_FREE == 2 &&
                ATOMIC_LLONG_LOCK_FREE == 2, "fork profiling requires lock-free counters");
 
 #define RAW(number, a, b, c, d) \
@@ -84,6 +96,60 @@ peak_fork_parent(void)
         peak_output_identity_note_fork_parent();
 }
 
+static PeakForkCounter*
+peak_fork_counter_row(size_t row)
+{
+    return counters + row * counter_stride;
+}
+
+static size_t
+peak_fork_used_rows(void)
+{
+    return atomic_load_explicit(&rows_claimed, memory_order_relaxed);
+}
+
+static PeakForkCounter*
+peak_fork_counter(size_t hook)
+{
+    PeakForkCounter* local = atomic_load_explicit(&local_counters, memory_order_relaxed);
+    if (__builtin_expect(local == NULL, 0)) {
+        size_t row = peak_fork_used_rows();
+        while (row < private_rows &&
+               !atomic_compare_exchange_weak_explicit(
+                   &rows_claimed, &row, row + 1,
+                   memory_order_relaxed, memory_order_relaxed))
+            ;
+        /* Row zero is shared by threads beyond the private-row limit. */
+        PeakForkCounter* candidate = peak_fork_counter_row(row < private_rows ? row + 1 : 0);
+        /* A signal handler can publish this thread's row while it is
+         * claiming one. Keep the published row for both entries and returns. */
+        if (atomic_compare_exchange_strong_explicit(&local_counters, &local, candidate,
+                                                    memory_order_relaxed, memory_order_relaxed))
+            local = candidate;
+    }
+    return &local[hook];
+}
+
+static void
+peak_fork_reset_counters(bool initialize)
+{
+    for (size_t row = 0; row <= private_rows; ++row) {
+        PeakForkCounter* entries = peak_fork_counter_row(row);
+        for (size_t i = 0; i < target_count; ++i) {
+            PeakForkCounter* entry = &entries[i];
+            if (initialize) {
+                atomic_init(&entry->calls, 0);
+                atomic_init(&entry->timed_calls, 0);
+                atomic_init(&entry->timed_ns, 0);
+            } else {
+                atomic_store_explicit(&entry->calls, 0, memory_order_relaxed);
+                atomic_store_explicit(&entry->timed_calls, 0, memory_order_relaxed);
+                atomic_store_explicit(&entry->timed_ns, 0, memory_order_relaxed);
+            }
+        }
+    }
+}
+
 static void
 peak_fork_child(void)
 {
@@ -93,11 +159,12 @@ peak_fork_child(void)
     child_pid = (pid_t)RAW(SYS_getpid, 0, 0, 0, 0);
     child_started_ns = peak_fork_monotonic_ns();
     if (peak_fork_child_active) {
-        for (size_t i = 0; i < target_count; i++) {
-            atomic_store_explicit(&targets[i].calls, 0, memory_order_relaxed);
-            atomic_store_explicit(&targets[i].timed_calls, 0, memory_order_relaxed);
-            atomic_store_explicit(&targets[i].timed_ns, 0, memory_order_relaxed);
-        }
+        /* The parent can claim rows while fork copies the address space.
+         * Clear the full bounded table before assigning rows in this child. */
+        if (target_count != 0)
+            peak_fork_reset_counters(false);
+        atomic_store_explicit(&local_counters, NULL, memory_order_relaxed);
+        atomic_store_explicit(&rows_claimed, 0, memory_order_relaxed);
         atomic_store_explicit(&heartbeat_status, HEARTBEAT_OFF, memory_order_relaxed);
         atomic_store_explicit(&heartbeat_ticks, 0, memory_order_relaxed);
         atomic_store_explicit(&time_sample_mask, 0, memory_order_relaxed);
@@ -116,30 +183,42 @@ peak_fork_profile_init(size_t count, char** names, unsigned interval_us,
         return;
     initialized = true;
 
-    PeakForkTarget* allocation = NULL;
-    if (count == 0)
+    if (count == 0 || names == NULL || peak_output_identity_fork_directory() == NULL)
         goto register_handlers;
-    if (names == NULL || peak_output_identity_fork_directory() == NULL ||
-        count > SIZE_MAX / sizeof(PeakForkTarget))
+
+    /* Leave a cache-line gap without requiring an aligned allocation. */
+    const size_t padding = (FORK_ROW_CACHE_GAP + sizeof(PeakForkCounter) - 1) /
+                           sizeof(PeakForkCounter);
+    if (count > SIZE_MAX / sizeof(PeakForkCounter) - padding)
         goto register_handlers;
-    size_t size = count * sizeof(PeakForkTarget);
+    size_t stride = count + padding;
+    size_t row_bytes = stride * sizeof(PeakForkCounter);
+    size_t rows = FORK_ROW_MAX_BYTES / row_bytes;
+    if (rows > FORK_ROW_MAX_PRIVATE)
+        rows = FORK_ROW_MAX_PRIVATE;
+    size_t counter_bytes = (rows + 1) * row_bytes;
+    if (count > (SIZE_MAX - counter_bytes) / sizeof(*targets))
+        goto register_handlers;
+    size_t size = counter_bytes + count * sizeof(*targets);
     for (size_t i = 0; i < count; ++i) {
         size_t length = names[i] != NULL ? strlen(names[i]) + 1 : 1;
         if (length > SIZE_MAX - size)
             goto register_handlers;
         size += length;
     }
-    allocation = calloc(1, size);
-    if (allocation == NULL)
+    counters = calloc(1, size);
+    if (counters == NULL)
         goto register_handlers;
-    char* storage = (char*)(allocation + count);
+    counter_stride = stride;
+    private_rows = rows;
+    target_count = count;
+    targets = (const char**)((char*)counters + counter_bytes);
+    peak_fork_reset_counters(true);
+    char* storage = (char*)(targets + count);
     for (size_t i = 0; i < count; ++i) {
         const char* name = names[i] != NULL ? names[i] : "";
         size_t length = strlen(name) + 1;
-        allocation[i].name = storage;
-        atomic_init(&allocation[i].calls, 0);
-        atomic_init(&allocation[i].timed_calls, 0);
-        atomic_init(&allocation[i].timed_ns, 0);
+        targets[i] = storage;
         memcpy(storage, name, length);
         storage += length;
     }
@@ -148,16 +227,15 @@ peak_fork_profile_init(size_t count, char** names, unsigned interval_us,
     heartbeat_interval_us = timing_enabled ? interval_us : 0;
     overhead_ratio = global_ratio;
     call_cost_seconds = cost_seconds;
-    target_count = count;
-    targets = allocation;
 
 register_handlers:
     if (pthread_atfork(peak_fork_prepare, peak_fork_parent, peak_fork_child) != 0) {
         targets = NULL;
         target_count = 0;
-        free(allocation);
+        free(counters);
+        counters = NULL;
         peak_log_warn("[peak] Could not register fork profiling handlers\n");
-    } else if (count != 0 && allocation == NULL) {
+    } else if (count != 0 && counters == NULL) {
         peak_log_warn("[peak] Fork child reports unavailable: could not prepare report path or allocate counters\n");
     }
 }
@@ -166,8 +244,12 @@ static uint64_t
 peak_fork_total_calls(void)
 {
     uint64_t calls = 0;
-    for (size_t i = 0; i < target_count; i++)
-        calls += atomic_load_explicit(&targets[i].calls, memory_order_relaxed);
+    size_t used_rows = peak_fork_used_rows();
+    for (size_t row = 0; row <= used_rows; ++row) {
+        PeakForkCounter* entries = peak_fork_counter_row(row);
+        for (size_t i = 0; i < target_count; ++i)
+            calls += atomic_load_explicit(&entries[i].calls, memory_order_relaxed);
+    }
     return calls;
 }
 
@@ -193,8 +275,8 @@ peak_fork_heartbeat(void* unused)
             double elapsed_s = (double)(now_ns - previous_ns) * 1e-9;
             double factor = (double)(calls - previous_calls) * call_cost_seconds /
                             (elapsed_s * overhead_ratio);
-            /* Each target starts with a timing sample. Subsequent calls
-             * share a process-wide timing budget and need only a bit test. */
+            /* Each row starts with a timing sample per target. Subsequent
+             * calls share a process-wide stride and need only a bit test. */
             uint64_t stride = 1;
             while ((double)stride < factor && stride < (UINT64_C(1) << 31))
                 stride *= 2;
@@ -256,7 +338,7 @@ peak_fork_profile_try_count(size_t hook)
     if (!peak_fork_activate())
         return true;
 
-    _Atomic uint64_t* calls = &targets[hook].calls;
+    _Atomic uint64_t* calls = &peak_fork_counter(hook)->calls;
     if (!timing_enabled) {
         atomic_fetch_add_explicit(calls, 1, memory_order_relaxed);
         return true;
@@ -264,7 +346,9 @@ peak_fork_profile_try_count(size_t hook)
 
     uint64_t count = atomic_load_explicit(calls, memory_order_relaxed);
     while ((count & mask) != 0) {
-        if (atomic_compare_exchange_weak_explicit(calls, &count, count + 1,
+        /* One writer per private row unless a signal interrupts this thread.
+         * Preserve the next timing sample even if the count changed. */
+        if (atomic_compare_exchange_strong_explicit(calls, &count, count + 1,
                                                   memory_order_relaxed, memory_order_relaxed))
             return true;
     }
@@ -276,7 +360,8 @@ peak_fork_profile_enter(size_t hook)
 {
     if (hook >= target_count || !peak_fork_activate())
         return false;
-    uint64_t index = atomic_fetch_add_explicit(&targets[hook].calls, 1, memory_order_relaxed);
+    PeakForkCounter* entry = peak_fork_counter(hook);
+    uint64_t index = atomic_fetch_add_explicit(&entry->calls, 1, memory_order_relaxed);
     return timing_enabled && (index & atomic_load_explicit(&time_sample_mask, memory_order_relaxed)) == 0;
 }
 
@@ -287,8 +372,9 @@ peak_fork_profile_leave(size_t hook, uint64_t start_ns, uint64_t end_ns)
         end_ns < start_ns ||
         atomic_load_explicit(&child_state, memory_order_relaxed) != CHILD_ACTIVE)
         return;
-    atomic_fetch_add_explicit(&targets[hook].timed_ns, end_ns - start_ns, memory_order_relaxed);
-    atomic_fetch_add_explicit(&targets[hook].timed_calls, 1, memory_order_release);
+    PeakForkCounter* entry = peak_fork_counter(hook);
+    atomic_fetch_add_explicit(&entry->timed_ns, end_ns - start_ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&entry->timed_calls, 1, memory_order_release);
 }
 
 typedef struct {
@@ -378,16 +464,21 @@ peak_fork_write_report(const char* directory)
     peak_fork_text(&out, "function,count,timed_calls,timed_total_ns,fork_parent_pid,pid,heartbeat_ticks,heartbeat_status\n");
     uint64_t ticks = atomic_load_explicit(&heartbeat_ticks, memory_order_relaxed);
     int status = atomic_load_explicit(&heartbeat_status, memory_order_relaxed);
+    size_t used_rows = peak_fork_used_rows();
     for (size_t i = 0; i < target_count; ++i) {
         /* Acquire timing completions before reading their sums and entry
          * count, so a sampled return cannot exceed the reported calls. */
-        uint64_t timed = atomic_load_explicit(&targets[i].timed_calls, memory_order_acquire);
-        uint64_t ns = atomic_load_explicit(&targets[i].timed_ns, memory_order_relaxed);
-        uint64_t calls = atomic_load_explicit(&targets[i].calls, memory_order_relaxed);
+        uint64_t timed = 0, ns = 0, calls = 0;
+        for (size_t row = 0; row <= used_rows; ++row) {
+            PeakForkCounter* entry = &peak_fork_counter_row(row)[i];
+            timed += atomic_load_explicit(&entry->timed_calls, memory_order_acquire);
+            ns += atomic_load_explicit(&entry->timed_ns, memory_order_relaxed);
+            calls += atomic_load_explicit(&entry->calls, memory_order_relaxed);
+        }
         if (calls == 0)
             continue;
         peak_fork_put(&out, '"');
-        for (const char* p = targets[i].name; *p != '\0'; ++p) {
+        for (const char* p = targets[i]; *p != '\0'; ++p) {
             if (*p == '"')
                 peak_fork_put(&out, '"');
             peak_fork_put(&out, *p);

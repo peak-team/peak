@@ -51,7 +51,6 @@ struct PeakUwThread {
 };
 /* Keep the unwind state on the same TLS model as the Gum stack cache. */
 static _Thread_local PeakUwThread *peak_uw_thread PEAK_GUM_TLS_MODEL;
-static _Thread_local guint peak_uw_internal PEAK_GUM_TLS_MODEL;
 static pthread_key_t peak_uw_key;
 static pthread_once_t peak_uw_once = PTHREAD_ONCE_INIT;
 static gboolean peak_uw_key_ready;
@@ -65,22 +64,28 @@ static guint64 peak_uw_next_cookie;
  * can reap that owner; do not discard frames on the inherited call stack. */
 static void peak_uw_fork_prepare(void) {
   int saved_errno = errno;
+  peak_uw_internal |= PEAK_GUM_FORK_GUARD;
   g_mutex_lock(&peak_uw_owners_lock);
+  peak_gum_fork_lock();
   errno = saved_errno;
 }
 static void peak_uw_fork_parent(void) {
   int saved_errno = errno;
+  peak_gum_fork_unlock();
   g_mutex_unlock(&peak_uw_owners_lock);
+  peak_uw_internal &= ~PEAK_GUM_FORK_GUARD;
   errno = saved_errno;
 }
 static void peak_uw_fork_child(void) {
   int saved_errno = errno;
+  peak_gum_fork_unlock();
   if (peak_uw_thread != NULL) {
     peak_uw_thread->tid = getpid();
     peak_uw_thread->thread = pthread_self();
     g_atomic_int_set(&peak_uw_thread->retired, 0);
   }
   g_mutex_unlock(&peak_uw_owners_lock);
+  peak_uw_internal &= ~PEAK_GUM_FORK_GUARD;
   errno = saved_errno;
 }
 #endif
@@ -668,7 +673,36 @@ static gboolean peak_uw_leave(gpointer context, gpointer stack,
   return FALSE;
 }
 #else
-gboolean gum_interceptor_peak_unwind_lifecycle_init(void) { return TRUE; }
+#ifndef PEAK_GUM_DYNAMIC_TLS
+static pthread_once_t peak_gum_fork_once = PTHREAD_ONCE_INIT;
+static gboolean peak_gum_fork_ready;
+
+static void peak_gum_fork_prepare(void) {
+  int saved_errno = errno;
+  peak_uw_internal |= PEAK_GUM_FORK_GUARD;
+  peak_gum_fork_lock();
+  errno = saved_errno;
+}
+
+static void peak_gum_fork_finish(void) {
+  peak_gum_fork_unlock();
+  peak_uw_internal &= ~PEAK_GUM_FORK_GUARD;
+}
+
+static void peak_gum_register_fork_handlers(void) {
+  peak_gum_fork_ready = pthread_atfork(peak_gum_fork_prepare, peak_gum_fork_finish,
+                                      peak_gum_fork_finish) == 0;
+}
+#endif
+
+gboolean gum_interceptor_peak_unwind_lifecycle_init(void) {
+#ifndef PEAK_GUM_DYNAMIC_TLS
+  return pthread_once(&peak_gum_fork_once, peak_gum_register_fork_handlers) == 0
+      && peak_gum_fork_ready;
+#else
+  return TRUE;
+#endif
+}
 gboolean gum_interceptor_peak_unwind_frame_is_live(gpointer identity,
                                                    gpointer slot) {
   (void)identity;
@@ -679,7 +713,6 @@ gboolean gum_interceptor_peak_unwind_reconcile_current_thread(void) {
   return TRUE;
 }
 typedef void PeakUwFrame;
-static guint peak_uw_internal;
 static PeakUwFrame *peak_uw_prepare(gpointer interceptor) { (void)interceptor; return NULL; }
 static void peak_uw_bind_gum_context(gpointer interceptor) { (void)interceptor; }
 static void peak_uw_cancel(PeakUwFrame *f) { (void)f; }

@@ -3,6 +3,7 @@
 #include "general_listener.h"
 #include "detach_controller.h"
 #include "logging.h"
+#include "internal/general_listener/fork_profile.h"
 #include "internal/pthread_slot_registry.h"
 #include "internal/signal_policy_internal.h"
 #include "internal/gum_module_mutation.h"
@@ -99,6 +100,31 @@ static _Atomic int pthread_test_join_detach_race_release;
 #endif
 
 static void peak_pthread_slot_destructor(void* data);
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+extern gboolean peak_gum_fork_guard_active(void)
+    __attribute__((weak, visibility("hidden")));
+#endif
+
+static inline gboolean
+pthread_listener_fork_guard_active(void)
+{
+#ifdef PEAK_HAVE_FORK_PROFILE
+    return peak_gum_fork_guard_active != NULL && peak_gum_fork_guard_active();
+#else
+    return FALSE;
+#endif
+}
+
+static inline gboolean
+pthread_listener_is_fork_child(void)
+{
+#ifdef PEAK_HAVE_FORK_PROFILE
+    return G_UNLIKELY(peak_fork_child_active);
+#else
+    return FALSE;
+#endif
+}
 
 static void
 pthread_listener_slot_key_create(void)
@@ -236,7 +262,7 @@ peak_pthread_slot_destructor(void* data)
 {
     PeakPthreadSlotIdentity* identity = data;
 
-    if (identity == NULL || !identity->valid) {
+    if (pthread_listener_is_fork_child() || identity == NULL || !identity->valid) {
         return;
     }
 
@@ -282,7 +308,8 @@ peak_pthread_start_cleanup(void* data)
 {
     PeakPthreadStartContext* context = data;
 
-    peak_pthread_start_context_release(context);
+    if (!pthread_listener_is_fork_child())
+        peak_pthread_start_context_release(context);
 }
 
 static void*
@@ -415,6 +442,12 @@ static void
 pthread_listener_on_enter(GumInvocationListener* listener,
                           GumInvocationContext* ic)
 {
+    /* The fork child accounts for targets without the parent's thread slots.
+     * Its application threads must not allocate Gum listener records or
+     * enter the inherited registry and mutation gate. */
+    if (pthread_listener_is_fork_child())
+        return;
+
     PthreadState* thread_state = GUM_IC_GET_THREAD_DATA(ic, PthreadState);
     pthread_t* tid = (pthread_t*)(gum_invocation_context_get_nth_argument(ic, 0));
     if (tid == NULL) {
@@ -461,6 +494,9 @@ static void
 pthread_listener_on_leave(GumInvocationListener* listener,
                           GumInvocationContext* ic)
 {
+    if (pthread_listener_is_fork_child())
+        return;
+
     PthreadState* thread_state = GUM_IC_GET_THREAD_DATA(ic, PthreadState);
     int create_ret = GPOINTER_TO_INT(gum_invocation_context_get_return_value(ic));
     PeakPthreadStartContext* context = thread_state->start_context;
@@ -606,9 +642,16 @@ pthread_listener_remove_thread_if_token_unlocked(pthread_t thread,
 static int
 peak_pthread_join(pthread_t thread, void **retval)
 {
+    /* A fast replacement can enter directly while an earlier-registered
+     * atfork callback runs under the calling thread's Gum fork guard. */
+    if (G_UNLIKELY(pthread_listener_fork_guard_active()))
+        return original_pthread_join(thread, retval);
+
     size_t slot = 0;
     uint64_t generation = 0;
+    /* A fork child may own new unwind frames but has no parent slot token. */
     gboolean captured =
+        !pthread_listener_is_fork_child() &&
         pthread_listener_capture_thread_token(thread, &slot, &generation);
     guint64 unwind_cookie =
         gum_interceptor_peak_unwind_thread_cookie((guintptr)thread);
@@ -649,6 +692,10 @@ peak_pthread_join(pthread_t thread, void **retval)
 static int
 peak_pthread_detach(pthread_t thread)
 {
+    if (pthread_listener_is_fork_child() ||
+        G_UNLIKELY(pthread_listener_fork_guard_active()))
+        return original_pthread_detach(thread);
+
     PeakPthreadSlotToken token;
     gboolean captured = tid_mapping_initialized &&
         peak_pthread_slot_registry_capture(&pthread_slot_registry,
@@ -1148,7 +1195,7 @@ void
 pthread_listener_exclude_current_thread(void)
 {
     pthread_thread_excluded = TRUE;
-    if (!pthread_slot_identity.valid) {
+    if (pthread_listener_is_fork_child() || !pthread_slot_identity.valid) {
         return;
     }
     peak_general_listener_release_current_thread_state();

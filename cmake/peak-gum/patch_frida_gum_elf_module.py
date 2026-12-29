@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 import struct
@@ -178,6 +179,37 @@ def route_redirect_resolver_through_overlay(
 
     replace_archive_member(ar, library, extracted)
     print(f"patched {object_name}: routed exact-entry attach resolver dispatch")
+
+
+def expose_fork_allocator_state(library, members, ar, nm, objcopy, work_dir):
+    # The fork handler uses the lock layout of these exact devkit objects.
+    fingerprints = {
+        62: "628cddec21443edbc9fb396114536407be962372e8cd385a35da106eb772b0ba",
+        183: "18f7529efcda313b2dc003a437e9d1f116ce1883b70fea2f87702064b36b1c85",
+    }
+    name = "gummemory.c.o"
+    obj = work_dir / name
+    if members.count(name) != 1 or run(
+            [ar, "x", str(library), name], cwd=work_dir).returncode != 0:
+        fail(f"could not extract unique {name} from {library}")
+
+    symbols = ("gum_mspace_main", "gum_mspace_internal")
+    kinds = symbol_kinds(nm, obj)
+    if all(("B", "peak_" + name) in kinds for name in symbols):
+        # This invocation already processed the pinned member.
+        return
+    if fingerprints.get(elf_machine(obj)) != hashlib.sha256(obj.read_bytes()).hexdigest():
+        fail(f"unsupported Gum allocator layout in {obj}")
+    if not all(("b", name) in kinds for name in symbols):
+        fail(f"missing Gum allocator state in {obj}")
+    for name in symbols:
+        result = run([objcopy, "--redefine-sym", f"{name}=peak_{name}", str(obj)])
+        if result.returncode != 0:
+            fail(f"could not rename {name} in {obj}: {result.stderr}")
+    result = run([objcopy, *(f"--globalize-symbol=peak_{name}" for name in symbols), str(obj)])
+    if result.returncode != 0:
+        fail(f"could not expose Gum allocator state in {obj}: {result.stderr}")
+    replace_archive_member(ar, library, obj)
 
 
 def route_invocation_dispatch_through_overlay(
@@ -1370,6 +1402,10 @@ def main() -> int:
         args.objcopy,
         work_dir,
     )
+
+    if machine in (62, 183):
+        expose_fork_allocator_state(library, members, args.ar, args.nm,
+                                    args.objcopy, work_dir)
 
     if machine == 62:
         route_x86_unwind_metadata(library,members,args.ar,args.nm,args.objcopy,work_dir)

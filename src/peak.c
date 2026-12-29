@@ -1366,6 +1366,14 @@ peak_activate_runtime(void)
         peak_runtime_activation_publish(PEAK_RUNTIME_ACTIVATION_REJECTED);
         return;
     }
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* Use the embedded Gum heap for GLib slices too. A thread creating its
+     * first Gum context after fork cannot use a magazine cache locked by
+     * a vanished thread. This only configures the devkit's private GLib. */
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    g_slice_set_config(G_SLICE_CONFIG_ALWAYS_MALLOC, TRUE);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+#endif
     gum_init_embedded();
 #endif
 

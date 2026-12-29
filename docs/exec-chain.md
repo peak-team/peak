@@ -100,11 +100,16 @@ exec must keep it off. The child creates a private heartbeat on the
 first profiled call, outside the fork handler. Each heartbeat uses the
 previous interval's call count, calibrated callback time and global
 target ratio to choose a power-of-two timing stride. The first call of
-each function is timed. Every observed entry is counted even when its
+each function in a counter row is timed. Every observed entry is counted even when its
 duration is not measured. Setting the interval to zero with child timing
 enabled times every call without a worker. The child does not patch code
 using inherited controller locks. Entry and counting costs remain even at
 the largest stride, so the ratio cannot guarantee a wall-clock bound.
+
+To reduce contention, the first threads to enter a child target claim
+separate rows of counters. Up to 64 private rows share a 1 MiB limit,
+and later threads use one shared row. Thread exit does not discard counts.
+The heartbeat and report sum all claimed rows, including the shared one.
 
 A root report identifies the family directory in the text output and in
 the CSV metadata row `PEAK_FORK_REPORT_DIRECTORY=<absolute path>`. Each

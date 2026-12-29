@@ -16,13 +16,16 @@ DIRECTORY_KEY = "PEAK_FORK_REPORT_DIRECTORY="
 
 
 def check_case(library, executable, mode):
+    direct_children = {"churn": ("churn_child_pid", 8, 2),
+                       "earlier-prepare": ("earlier_child_pid", 1, 1)}
     normal_exit = mode != "raw-exit"
-    timing = mode in ("timing", "warm", "parallel-warm")
     heartbeat = mode in ("warm", "parallel-warm")
+    full_timing = mode == "timing" or mode in direct_children
+    timing = heartbeat or full_timing
     env = {name: value for name, value in os.environ.items()
            if not name.startswith("PEAK_")}
     env.update(LD_PRELOAD=library, PEAK_TARGET=f"{WAIT_TARGET},{FORK_TARGET}",
-               PEAK_HEARTBEAT_INTERVAL="0" if mode == "timing" else "0.01")
+               PEAK_HEARTBEAT_INTERVAL="0" if full_timing else "0.01")
     if timing:
         env["PEAK_FORK_HEARTBEAT"] = "1"
     if heartbeat:
@@ -43,15 +46,6 @@ def check_case(library, executable, mode):
                 f"{mode}: preloaded wait probe exited with status {process.returncode}\n{output}"
             )
 
-        fields = {}
-        keys = (("child_pid", "grandchild_pid", "child_calls") if normal_exit else
-                ("child_pid", "second_child_pid"))
-        for key in keys:
-            values = re.findall(rf"^{key} ([0-9]+)$", output, re.MULTILINE)
-            if len(values) != 1:
-                raise SystemExit(f"expected one {key} from the probe, got {values}")
-            fields[key] = int(values[0])
-
         parent_reports = (list(root.glob("nested/fixed.csv")) if heartbeat else
                           list(root.glob("peak_statslog*.csv")))
         if len(parent_reports) != 1:
@@ -60,7 +54,9 @@ def check_case(library, executable, mode):
             rows = list(csv.DictReader(stream))
         counts = [(row["function"], int(row["count"])) for row in rows
                   if row["function"] in (WAIT_TARGET, FORK_TARGET)]
-        expected_parent = {WAIT_TARGET: 2, FORK_TARGET: 1 if normal_exit else 2}
+        expected_parent = {WAIT_TARGET: 2}
+        if mode not in direct_children and not mode.startswith("parallel-"):
+            expected_parent[FORK_TARGET] = 1 if normal_exit else 2
         if sorted(counts) != sorted(expected_parent.items()):
             raise SystemExit(f"expected parent calls {expected_parent}, got {counts}")
         paths = [Path(row["function"][len(DIRECTORY_KEY):]) for row in rows
@@ -68,20 +64,36 @@ def check_case(library, executable, mode):
         if len(paths) != 1 or paths[0].parent != parent_reports[0].parent:
             raise SystemExit(f"parent report does not identify its fork CSV directory: {paths}")
 
-        child = fields["child_pid"]
-        if normal_exit:
-            expected_processes = {
-                child: (process.pid, {WAIT_TARGET: fields["child_calls"] + 2, FORK_TARGET: 1}),
-                fields["grandchild_pid"]: (child, {WAIT_TARGET: 3}),
-            }
+        child = None
+        if mode in direct_children:
+            key, number, calls = direct_children[mode]
+            children = re.findall(rf"^{key} ([0-9]+)$", output, re.MULTILINE)
+            if len(children) != number or len(set(children)) != number:
+                raise SystemExit(f"expected {number} distinct {key} values, got {children}")
+            expected_processes = {int(pid): (process.pid, {WAIT_TARGET: calls}) for pid in children}
         else:
-            expected_processes = {
-                child: (process.pid, {WAIT_TARGET: 2}),
-                fields["second_child_pid"]: (process.pid, {WAIT_TARGET: 2}),
-            }
+            fields = {}
+            keys = (("child_pid", "grandchild_pid", "child_calls") if normal_exit else
+                    ("child_pid", "second_child_pid"))
+            for key in keys:
+                values = re.findall(rf"^{key} ([0-9]+)$", output, re.MULTILINE)
+                if len(values) != 1:
+                    raise SystemExit(f"expected one {key} from the probe, got {values}")
+                fields[key] = int(values[0])
+            child = fields["child_pid"]
+            if normal_exit:
+                expected_processes = {
+                    child: (process.pid, {WAIT_TARGET: fields["child_calls"] + 2, FORK_TARGET: 1}),
+                    fields["grandchild_pid"]: (child, {WAIT_TARGET: 3}),
+                }
+            else:
+                expected_processes = {
+                    child: (process.pid, {WAIT_TARGET: 2}),
+                    fields["second_child_pid"]: (process.pid, {WAIT_TARGET: 2}),
+                }
         reports = list(paths[0].glob("*.csv"))
         if len(reports) != len(expected_processes):
-            raise SystemExit(f"expected two separate fork reports, got {reports}")
+            raise SystemExit(f"expected {len(expected_processes)} separate fork reports, got {reports}")
         for pid, (parent_pid, expected_counts) in expected_processes.items():
             matches = list(paths[0].glob(f"fork-{parent_pid}-{pid}-*.csv"))
             if len(matches) != 1:
@@ -111,7 +123,8 @@ def check_case(library, executable, mode):
 def main():
     library, executable = (str(Path(path).resolve()) for path in sys.argv[1:])
     failures = []
-    for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit"):
+    for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit", "churn",
+                 "earlier-prepare"):
         print(f"Checking fork probe mode: {mode}", flush=True)
         try:
             check_case(library, executable, mode)

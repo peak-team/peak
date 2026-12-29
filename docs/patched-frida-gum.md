@@ -171,6 +171,29 @@ require revision 3 entry-range validation. `PEAK_REQUIRE_GUM_PEAK_API=ON` also
 requests the full PEAK PC API validation for a custom provider. The entry-range
 check alone does not establish PC classification or unwind API availability.
 
+## Fork safety in Linux preload builds
+
+A computing child may need a new Gum thread context on its first timed
+call. The preload library configures the devkit's embedded GLib to allocate
+slices from Gum's heap so a vanished parent thread cannot leave a locked
+slice cache behind. Before fork, PEAK locks the x86 unwind owner list,
+then the Gum thread-context table and the two private allocator arenas.
+Parent and child release these locks in reverse order. Only the fork
+handlers take the arena locks on PEAK's behalf. Ordinary target callbacks
+do not acquire additional locks for fork coordination.
+
+This uses the spinlock layout of the pinned 17.15.3 Linux x86-64 and Arm64
+devkits. The patcher checks the original allocator object against the
+architecture-specific SHA-256 before exposing its arena pointers. Recheck
+both layouts when upgrading Gum. Rebuild externally provided patched
+devkits to pick up the fork changes.
+
+A user atfork handler registered before PEAK may run inside this critical
+section. The forking thread treats intercepted calls in that window as
+reentrant, so they run without profiling. Normal application callbacks
+resume after the locks are released. An atfork handler must not wait for
+another thread to perform work requiring the locked Gum state.
+
 ## Runtime Behavior
 
 PEAK wires the selected Gum provider into runtime capability checks. Strict

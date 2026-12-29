@@ -1,5 +1,7 @@
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,14 +138,161 @@ static int child_work(int warm, int parallel)
     return wait_for(grandchild, 42) ? 42 : 1;
 }
 
+static atomic_uint churn_completed;
+static atomic_int churn_stop;
+
+static void* churn_leaf(void* profile)
+{
+    if (profile != NULL && peak_preload_wait_target(41) != 42)
+        abort();
+    return NULL;
+}
+
+static void* churn_create(void* profile)
+{
+    do {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, churn_leaf, profile) != 0 ||
+            pthread_join(thread, NULL) != 0)
+            abort();
+        if (profile != NULL)
+            return NULL;
+        atomic_fetch_add_explicit(&churn_completed, 1, memory_order_relaxed);
+    } while (!atomic_load_explicit(&churn_stop, memory_order_relaxed));
+    return NULL;
+}
+
+static int churn_case(void)
+{
+    enum { CHURN_THREADS = 12, CHURN_FORKS = 8 };
+    pthread_t churners[CHURN_THREADS];
+    if (peak_preload_wait_target(41) != 42)
+        return 1;
+    for (size_t i = 0; i < CHURN_THREADS; i++)
+        if (pthread_create(&churners[i], NULL, churn_create, NULL) != 0)
+            abort();
+    while (atomic_load_explicit(&churn_completed, memory_order_relaxed) < CHURN_THREADS)
+        sched_yield();
+
+    for (size_t i = 0; i < CHURN_FORKS; i++) {
+        /* The parent is still creating and joining threads. Exercise a
+         * fresh Gum hook and nested pthread_create after each fork. */
+        pid_t child = fork();
+        if (child < 0)
+            abort();
+        if (child == 0) {
+            pthread_t thread;
+            int profile = 1;
+            if (pthread_create(&thread, NULL, churn_create, &profile) != 0 ||
+                pthread_join(thread, NULL) != 0)
+                abort();
+            _exit(peak_preload_wait_target(41));
+        }
+        printf("churn_child_pid %ld\n", (long)child);
+        fflush(stdout);
+        if (!wait_for(child, 42))
+            abort();
+    }
+
+    atomic_store_explicit(&churn_stop, 1, memory_order_relaxed);
+    for (size_t i = 0; i < CHURN_THREADS; i++)
+        if (pthread_join(churners[i], NULL) != 0)
+            abort();
+    return peak_preload_wait_target(42) == 43 ? 0 : 1;
+}
+
+static int earlier_prepare_enabled;
+static int earlier_prepare_called;
+
+static void earlier_prepare(void)
+{
+    if (!earlier_prepare_enabled)
+        return;
+
+    /* Exercise both regular Gum dispatch and the fast join replacement.
+     * This helper does no profiled work and can finish under the fork guard. */
+    pthread_t thread;
+    if (peak_preload_wait_target(41) != 42 ||
+        pthread_create(&thread, NULL, churn_leaf, NULL) != 0 ||
+        pthread_join(thread, NULL) != 0)
+        abort();
+    earlier_prepare_called = 1;
+}
+
+static void register_earlier_prepare(void)
+{
+    if (pthread_atfork(earlier_prepare, NULL, NULL) != 0)
+        abort();
+}
+
+/* Main executable preinit runs before the preload library's constructors.
+ * Its prepare callback runs after PEAK's, with Gum locks already held. */
+__attribute__((used, section(".preinit_array")))
+static void (*const earlier_prepare_registration)(void) = register_earlier_prepare;
+
+static void* fork_with_earlier_prepare(void* unused)
+{
+    (void)unused;
+    pid_t child = fork();
+    if (child < 0)
+        abort();
+    if (child == 0)
+        _exit(earlier_prepare_called ? peak_preload_wait_target(41) : 1);
+    printf("earlier_child_pid %ld\n", (long)child);
+    fflush(stdout);
+    if (!wait_for(child, 42))
+        abort();
+    return NULL;
+}
+
+static int earlier_prepare_case(void)
+{
+    pthread_t thread;
+    if (peak_preload_wait_target(41) != 42)
+        return 1;
+    earlier_prepare_enabled = 1;
+    if (pthread_create(&thread, NULL, fork_with_earlier_prepare, NULL) != 0 ||
+        pthread_join(thread, NULL) != 0)
+        abort();
+    return peak_preload_wait_target(42) == 43 ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && strcmp(argv[1], "churn") == 0)
+        return churn_case();
+    if (argc == 2 && strcmp(argv[1], "earlier-prepare") == 0)
+        return earlier_prepare_case();
+
     int raw_exit = argc == 2 && strcmp(argv[1], "raw-exit") == 0;
     int parallel_warm = argc == 2 && strcmp(argv[1], "parallel-warm") == 0;
     int warm = parallel_warm || (argc == 2 && strcmp(argv[1], "warm") == 0);
     int parallel = parallel_warm ||
         (argc == 2 && strcmp(argv[1], "parallel-count") == 0);
-    if (peak_preload_wait_target(41) != 42) {
+    if (!parallel && peak_preload_wait_target(41) != 42)
+        return 1;
+    /* Fork before an exec/wait round trip can hide races with startup
+     * workers. Exercise pthread_create from a cold child as well as a
+     * return through an inherited profiled frame. */
+    pid_t child = parallel ? fork() : peak_preload_fork_target();
+    if (child < 0) {
+        perror("fork");
+        return 1;
+    }
+    if (child == 0) {
+        if (parallel && peak_preload_wait_target(41) != 42)
+            _exit(1);
+        if (raw_exit) {
+            _exit(peak_preload_wait_target(41));
+        }
+        return child_work(warm, parallel);
+    }
+    printf("child_pid %ld\n", (long)child);
+    if (!wait_for(child, 42)) {
+        return 1;
+    }
+
+    if (parallel && peak_preload_wait_target(41) != 42) {
         return 1;
     }
 
@@ -158,22 +307,6 @@ int main(int argc, char** argv)
         _exit(1);
     }
     if (!wait_for(exec_child, 0)) {
-        return 1;
-    }
-
-    pid_t child = peak_preload_fork_target();
-    if (child < 0) {
-        perror("fork");
-        return 1;
-    }
-    if (child == 0) {
-        if (raw_exit) {
-            _exit(peak_preload_wait_target(41));
-        }
-        return child_work(warm, parallel);
-    }
-    printf("child_pid %ld\n", (long)child);
-    if (!wait_for(child, 42)) {
         return 1;
     }
 
