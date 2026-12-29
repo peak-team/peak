@@ -306,6 +306,12 @@ peak_pthread_start_cleanup(void* data)
 {
     PeakPthreadStartContext* context = data;
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* An untracked application thread has no PEAK key destructor. If one
+     * of its application destructors forks, the child must watch for exit. */
+    if (!context->skip_tracking && !pthread_slot_identity.valid)
+        pthread_slot_identity.destructor_passes = PEAK_PTHREAD_DESTRUCTOR_ITERATIONS;
+#endif
     peak_pthread_start_context_release(context);
 }
 
@@ -1196,6 +1202,7 @@ pthread_listener_after_fork(void)
         .generation = pthread_slot_identity.generation,
     };
     gboolean had_slot = pthread_slot_identity.valid;
+    unsigned int passes = pthread_slot_identity.destructor_passes;
     pthread_t caller = pthread_self();
 
     pthread_reclaim_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
@@ -1210,21 +1217,22 @@ pthread_listener_after_fork(void)
         pthread_listener_current_kernel_tid());
     if (!tid_mapping_initialized)
         return FALSE;
-    if (had_slot) {
-        unsigned int passes = pthread_slot_identity.destructor_passes;
-        if (!pthread_listener_publish_current_slot(inherited_token.slot,
-                                                    inherited_token.generation))
-            return FALSE;
-        pthread_slot_identity.destructor_passes = passes;
+    gboolean published = had_slot
+        ? pthread_listener_publish_current_slot(inherited_token.slot,
+                                                inherited_token.generation)
+        : pthread_listener_insert_thread_unlocked(caller);
+    if (!published)
+        return FALSE;
+
+    pthread_slot_identity.destructor_passes = passes;
 #ifdef PEAK_HAVE_FORK_PROFILE
-        /* libc continues the inherited destructor sweep. If our key already
-         * ran on its last pass, the child may get no further callback. */
-        if (passes >= PEAK_PTHREAD_DESTRUCTOR_ITERATIONS)
-            peak_fork_watch_thread_exit();
+    /* libc continues the inherited destructor sweep. If our key already
+     * ran on its last pass or there was no key before cleanup, the child
+     * cannot rely on another destructor callback. */
+    if (passes >= PEAK_PTHREAD_DESTRUCTOR_ITERATIONS)
+        peak_fork_watch_thread_exit();
 #endif
-        return TRUE;
-    }
-    return pthread_listener_insert_thread_unlocked(caller);
+    return TRUE;
 }
 
 #endif

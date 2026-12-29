@@ -17,7 +17,7 @@ DIRECTORY_KEY = "PEAK_FORK_REPORT_DIRECTORY="
 CHILD_REPORT_KEY = "PEAK_FORK_CHILD_REPORT="
 
 
-def check_case(library, executable, mode):
+def check_case(library, executable, mode, *, max_threads=64):
     direct_children = {"churn": ("churn_child_pid", 8, 2),
                        "earlier-prepare": ("earlier_child_pid", 1, 2)}
     thread_exit_cases = {"thread-return": {WAIT_TARGET: 2},
@@ -35,7 +35,7 @@ def check_case(library, executable, mode):
     env.update(
         LD_PRELOAD=library,
         PEAK_TARGET=f"{WAIT_TARGET},{FORK_TARGET}",
-        PEAK_MAX_NUM_THREADS="64",
+        PEAK_MAX_NUM_THREADS=str(max_threads),
         PEAK_ENABLE_GLOBAL_HEARTBEAT="1",
         PEAK_ENABLE_PER_TARGET_HEARTBEAT="1",
         PEAK_OVERHEAD_RATIO="100",
@@ -171,12 +171,17 @@ def main():
                  "signal-exit-stalled-report", "live-worker-exit", "churn",
                  "earlier-prepare", "thread-return", "thread-pthread-exit",
                  "thread-destructor-second", "thread-destructor-final"):
-        print(f"Checking fork probe mode: {mode}", flush=True)
-        try:
-            check_case(library, executable, mode)
-        except (SystemExit, subprocess.TimeoutExpired) as err:
-            failures.append(mode)
-            print(f"{mode}: {err}", file=sys.stderr, flush=True)
+        # The parent's main thread owns the only slot in the second run.
+        # The fork caller acquires its first tracking slot in the child.
+        limits = (64, 1) if mode in ("thread-destructor-second", "thread-destructor-final") else (64,)
+        for max_threads in limits:
+            label = f"{mode} (max threads {max_threads})"
+            print(f"Checking fork probe mode: {label}", flush=True)
+            try:
+                check_case(library, executable, mode, max_threads=max_threads)
+            except (SystemExit, subprocess.TimeoutExpired) as err:
+                failures.append(label)
+                print(f"{label}: {err}", file=sys.stderr, flush=True)
     if failures:
         raise SystemExit(f"Fork probe failed modes: {', '.join(failures)}")
 
