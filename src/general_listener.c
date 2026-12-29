@@ -423,6 +423,11 @@ static gboolean peak_detach_count_overridden = FALSE;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef PEAK_HAVE_FORK_PROFILE
 static double fork_start_time;
+/* The prepare/child pair owns lock across the snapshot. Only the child
+ * changes its inherited debit, before starting its own heartbeat. */
+static size_t fork_parent_slot_limit;
+static double fork_parent_control;
+static double fork_budget_debit;
 #endif
 _Atomic gboolean heartbeat_running = true;
 static pthread_t general_controller_thread;
@@ -5589,13 +5594,20 @@ void* peak_heartbeat_monitor(void* arg) {
     double last_active_budget = -1.0;
 #endif
     size_t heartbeat_capacity = peak_hook_address_count;
+    unsigned int first_interval = heartbeat_time;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* A waiting parent pays for every child's initial unobserved burst.
+     * Use the shortest allowed first observation, then adapt normally. */
+    if (fork_start_time > 0 && enable_global_heartbeat)
+        first_interval = MIN(first_interval, MAX(hb_min_us, PEAK_HEARTBEAT_MIN_OBSERVATION_US));
+#endif
     double min_detach_observation_time =
-        (double)MAX(MAX(heartbeat_time, hb_min_us),
+        (double)MAX(MAX(first_interval, hb_min_us),
                     PEAK_HEARTBEAT_MIN_OBSERVATION_US) / 1e6;
 
     if (heartbeat_time > 0) {
         unsigned int initial_sleep_us =
-            (unsigned int)clipd((double)heartbeat_time,
+            (unsigned int)clipd((double)first_interval,
                                 (double)hb_min_us,
                                 (double)hb_max_us);
         if (!peak_heartbeat_wait_us(initial_sleep_us, active_sampler)) {
@@ -5903,6 +5915,13 @@ void* peak_heartbeat_monitor(void* arg) {
                 }
             }
         }
+#endif
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+        /* Debit only the lifetime allowance. The recent rate, per-target
+         * counters and the report remain measurements of this process. */
+        if (fork_budget_debit > 0)
+            lifetime_target = fmax(0.0, lifetime_target - fork_budget_debit / total_execution_time);
 #endif
 
         /* 1) Per-target detach. */
@@ -8790,6 +8809,13 @@ bool peak_general_listener_prepare_fork(void)
     if (thread_data.fast_ignore_level != 0)
         return false;
     pthread_mutex_lock(&lock);
+    if (enable_global_heartbeat && heartbeat_time != 0) {
+        PeakDetachAccountingSnapshot accounting;
+        fork_parent_slot_limit = pthread_listener_reserved_slot_limit();
+        fork_parent_control = peak_general_listener_runtime_accounting_snapshot(&accounting)
+            ? (double)peak_general_listener_control_wall_ns_since_heartbeat(&accounting) / 1e9
+            : 0.0;
+    }
     return true;
 }
 
@@ -8798,7 +8824,7 @@ void peak_general_listener_parent_after_fork(void)
     pthread_mutex_unlock(&lock);
 }
 
-bool peak_general_listener_after_fork(void)
+bool peak_general_listener_after_fork(double parent_elapsed)
 {
     lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     general_controller_wake_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
@@ -8814,11 +8840,23 @@ bool peak_general_listener_after_fork(void)
     peak_general_controller_batch_cursor = 0;
     peak_general_controller_next_batch_id = 1;
     fork_start_time = peak_main_time;
+    const double cap = enable_global_heartbeat ? global_target_ratio * (heartbeat_time / 1e6) : 0.0;
+    double excess = fork_budget_debit + fork_parent_control - global_target_ratio * parent_elapsed;
     bool detached = false;
     for (size_t i = 0; i < peak_hook_address_count; i++) {
         PeakGeneralListener* listener = (PeakGeneralListener*)array_listener[i];
+        if (heartbeat_overhead != NULL) {
+            excess += heartbeat_overhead[i];
+            heartbeat_overhead[i] = 0;
+        }
         if (listener == NULL)
             continue;
+        if (cap > 0 && excess < cap &&
+            atomic_load_explicit(&listener->calls_seen, memory_order_relaxed)) {
+            gulong calls = peak_general_listener_total_calls_prefix_unlocked(
+                listener, fork_parent_slot_limit);
+            excess += (double)calls * peak_general_overhead;
+        }
         if (listener->fast_active != NULL &&
             madvise(listener->fast_active, listener->fast_stats_mapping_size, MADV_DONTNEED) != 0)
             memset(listener->fast_active, 0, listener->fast_stats_mapping_size);
@@ -8843,6 +8881,10 @@ bool peak_general_listener_after_fork(void)
             detached |= peak_general_listener_request_reattach_unlocked(i);
         }
     }
+    /* Carry only overspend, never unused parent credit. Limit it to one
+     * regular heartbeat's allowance even across nested or concurrent forks. */
+    fork_budget_debit = clipd(excess, 0.0, cap);
+
     /* Only this stack survives fork. Preserve its return trampoline leases
      * but exclude intervals that started in a different process. */
     if (thread_data.initialized) {

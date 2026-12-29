@@ -11,7 +11,7 @@
 
 bool peak_general_listener_prepare_fork(void);
 void peak_general_listener_parent_after_fork(void);
-bool peak_general_listener_after_fork(void);
+bool peak_general_listener_after_fork(double parent_elapsed);
 void peak_general_listener_child_trace(void);
 __attribute__((visibility("hidden"))) bool peak_fork_report_immediate_exit(void);
 

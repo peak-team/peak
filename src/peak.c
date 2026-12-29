@@ -2706,15 +2706,14 @@ peak_fork_profile_early_child(void)
     atomic_store(&peak_child_exit_report, PEAK_CHILD_EXIT_IDLE);
     atomic_store(&peak_heartbeat_started, 0);
     atomic_store(&peak_fini_state, PEAK_FINI_NOT_STARTED);
+    double parent_start = peak_main_time;
     peak_main_time = peak_second();
     peak_output_identity_after_fork(parent, profile_pid, (uint64_t)(peak_main_time * 1e9));
 #ifdef HAVE_MPI
     found_MPI = 0;
 #endif
-    if (heartbeat_overhead != NULL)
-        memset(heartbeat_overhead, 0, peak_hook_address_count * sizeof(*heartbeat_overhead));
     if (pthread_listener_after_fork()) {
-        fork_has_detached_targets = peak_general_listener_after_fork();
+        fork_has_detached_targets = peak_general_listener_after_fork(peak_main_time - parent_start);
         peak_general_listener_note_runtime_start(peak_main_time);
     } else {
         profile_pid = 0;

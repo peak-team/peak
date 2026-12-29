@@ -91,8 +91,22 @@ PEAK_TARGET_FILE=targets.txt LD_PRELOAD=/path/to/libpeak.so ./application
 
 Each process uses the configured selectors, heartbeat interval, overhead
 ratios and cooldown to make independent detach and reattach decisions.
-The CPU restart does not initialize MPI, CUDA, memory profiling, JIT
-discovery or dynamic module discovery in the child.
+With global control enabled the first child observation uses the shorter
+of the configured interval and the earliest allowed observation window
+(normally 10 ms). Later intervals use the usual adaptive heartbeat.
+
+If the parent has already spent more than its global allowance, the child
+deducts the excess from its lifetime budget, capped at one configured
+heartbeat interval's allowance. A nested fork includes any outstanding
+debit in this calculation. A child never receives unused parent credit.
+Counters, recent rates and reported costs are local to each process.
+
+A parent that waits can still take longer because its child runs more
+slowly. The parent report cannot estimate that delay from its own calls.
+The startup adjustment has no shared counters or feedback from completed
+siblings. It cannot bound end-to-end overhead for very short workers or
+CPU contention. The CPU restart does not initialize MPI, CUDA, memory
+profiling, JIT discovery or dynamic module discovery in the child.
 
 The root report identifies the family directory in the text output and in the
 CSV metadata row `PEAK_FORK_REPORT_DIRECTORY=<absolute path>`. Each child
