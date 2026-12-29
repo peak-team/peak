@@ -66,14 +66,16 @@ static bool timing_enabled;
 static unsigned heartbeat_interval_us;
 static double overhead_ratio;
 static double call_cost_seconds;
-static _Thread_local pid_t fork_caller_pid;
-static _Thread_local _Atomic(PeakForkCounter*) local_counters
+/* Each address space has one PID, including after nested forks. Keep
+ * just a one-based row index in TLS to fit the preload DSO's TLS budget. */
+static pid_t process_pid;
+static _Thread_local _Atomic unsigned local_row
     __attribute__((tls_model("initial-exec")));
 static PeakForkChild* child;
 
 bool peak_fork_child_active;
 
-_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2 &&
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 &&
                ATOMIC_LONG_LOCK_FREE == 2 &&
                ATOMIC_LLONG_LOCK_FREE == 2, "fork profiling requires lock-free counters");
 
@@ -87,12 +89,6 @@ peak_fork_monotonic_ns(void)
     if (RAW(SYS_clock_gettime, CLOCK_MONOTONIC, &now, 0, 0) != 0)
         return 0;
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
-}
-
-static void
-peak_fork_prepare(void)
-{
-    fork_caller_pid = (pid_t)RAW(SYS_getpid, 0, 0, 0, 0);
 }
 
 static void
@@ -117,8 +113,8 @@ peak_fork_used_rows(void)
 static PeakForkCounter*
 peak_fork_counter(size_t hook)
 {
-    PeakForkCounter* local = atomic_load_explicit(&local_counters, memory_order_relaxed);
-    if (__builtin_expect(local == NULL, 0)) {
+    unsigned local = atomic_load_explicit(&local_row, memory_order_relaxed);
+    if (__builtin_expect(local == 0, 0)) {
         size_t row = peak_fork_used_rows();
         while (row < private_rows &&
                !atomic_compare_exchange_weak_explicit(
@@ -126,25 +122,27 @@ peak_fork_counter(size_t hook)
                    memory_order_relaxed, memory_order_relaxed))
             ;
         /* Row zero is shared by threads beyond the private-row limit. */
-        PeakForkCounter* candidate = peak_fork_counter_row(row < private_rows ? row + 1 : 0);
+        unsigned candidate = row < private_rows ? (unsigned)row + 2 : 1;
         /* A signal handler can publish this thread's row while it is
          * claiming one. Keep the published row for both entries and returns. */
-        if (atomic_compare_exchange_strong_explicit(&local_counters, &local, candidate,
+        if (atomic_compare_exchange_strong_explicit(&local_row, &local, candidate,
                                                     memory_order_relaxed, memory_order_relaxed))
             local = candidate;
     }
-    return &local[hook];
+    return &peak_fork_counter_row(local - 1)[hook];
 }
 
 static void
 peak_fork_child(void)
 {
     int saved_errno = errno;
+    pid_t parent_pid = process_pid;
+    process_pid = (pid_t)RAW(SYS_getpid, 0, 0, 0, 0);
     PeakForkChild* inherited = child;
     child = NULL;
     if (inherited != NULL)
         (void)RAW(SYS_munmap, inherited, child_size, 0, 0);
-    atomic_store_explicit(&local_counters, NULL, memory_order_relaxed);
+    atomic_store_explicit(&local_row, 0, memory_order_relaxed);
     if (child_size != 0) {
         long mapping = peak_exec_raw_syscall6(SYS_mmap, 0, (long)child_size,
                                               PROT_READ | PROT_WRITE,
@@ -153,8 +151,8 @@ peak_fork_child(void)
             /* Linux supplies zero-filled storage. On these targets, zero is
              * the initial representation of all lock-free integer atomics. */
             PeakForkChild* fresh = (PeakForkChild*)mapping;
-            fresh->parent_pid = fork_caller_pid;
-            fresh->pid = (pid_t)RAW(SYS_getpid, 0, 0, 0, 0);
+            fresh->parent_pid = parent_pid;
+            fresh->pid = process_pid;
             fresh->started_ns = peak_fork_monotonic_ns();
             child = fresh;
         } else {
@@ -217,7 +215,8 @@ peak_fork_profile_init(size_t count, char** names, unsigned interval_us,
     call_cost_seconds = cost_seconds;
 
 register_handlers:
-    if (pthread_atfork(peak_fork_prepare, peak_fork_parent, peak_fork_child) != 0) {
+    process_pid = getpid();
+    if (pthread_atfork(NULL, peak_fork_parent, peak_fork_child) != 0) {
         free(targets);
         targets = NULL;
         target_count = 0;
