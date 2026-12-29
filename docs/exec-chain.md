@@ -77,31 +77,22 @@ Checkpoint CSV rows count completed calls only and omit calls that are still in 
 
 ### CPU workers that continue after fork
 
-Linux glibc x86-64 and Arm64 preload children with patched Gum continue normal CPU profiling for
-inherited installed targets. PEAK resets process-local counters and
-accounting in the child, then starts the same general listener controller
-and heartbeat used by an independently launched profiled process before
-returning from fork. The child's controller can physically detach and
-reattach its targets under the configured overhead policies. If targets
-were already physically detached at fork, the child starts its controller
-to service the inherited reattach state. These changes are private to the
-child after `fork()` and do not alter the parent's state. Nested children
-follow the same startup path. A return from a call entered before the fork
-does not count as a new child call.
-
-Ordinary profiling settings apply to both parent and children.
+On Linux x86-64 and Arm64 with glibc and patched Gum, a preloaded
+process keeps its CPU hooks across `fork()`. PEAK clears the child's
+counters, timing and thread registry. Before returning from `fork()`, it
+starts the same controller and heartbeat used at normal startup. A
+target detached in the parent is queued for physical reattachment in
+the child. Calls made before that operation succeeds cannot be observed.
+A return from a call entered in the parent does not count as a child call.
 
 ```sh
 PEAK_TARGET_FILE=targets.txt LD_PRELOAD=/path/to/libpeak.so ./application
 ```
 
-The child uses the configured heartbeat interval, selectors, overhead
-ratios, cooldown, and reattach settings. As with normal startup, physical transitions
-require eligible CPU targets and enabled heartbeat policies. Calls made
-while an inherited hook is physically detached cannot be observed until
-the child reattaches it. The fork child retains the CPU profiling
-controller path; it does not recreate the parent's MPI, CUDA, memory, JIT,
-loader, or patch controller state.
+Each process uses the configured selectors, heartbeat interval, overhead
+ratios and cooldown to make independent detach and reattach decisions.
+The CPU restart does not initialize MPI, CUDA, memory profiling, JIT
+discovery or dynamic module discovery in the child.
 
 The root report identifies the family directory in the text output and in the
 CSV metadata row `PEAK_FORK_REPORT_DIRECTORY=<absolute path>`. Each child
@@ -116,9 +107,11 @@ kernel termination, or exec. Quiesce worker threads before exit for a complete
 snapshot. Nested children list their own children, so reports identify the
 process tree through parent PID in the filename and metadata links.
 
-Child reports use the regular per-function fields and include normal
-detach/reattach measurements where those transitions occur. Parent and child
-reports remain separate.
+Normal exit writes the report after application exit handlers have run.
+For `_exit` and `_Exit`, the existing controller attempts to publish the
+report while the calling thread waits up to 100 ms. Another signal or a
+blocked writer can interrupt this best-effort report. The process still
+exits with the requested status.
 
 ### Exec and helper boundaries
 

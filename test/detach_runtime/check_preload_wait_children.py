@@ -19,7 +19,7 @@ CHILD_REPORT_KEY = "PEAK_FORK_CHILD_REPORT="
 def check_case(library, executable, mode):
     direct_children = {"churn": ("churn_child_pid", 8, 2),
                        "earlier-prepare": ("earlier_child_pid", 1, 2)}
-    normal_exit = mode != "raw-exit"
+    normal_exit = mode not in ("raw-exit", "signal-exit", "signal-exit-stalled-report")
     heartbeat = mode in ("warm", "parallel-warm")
     full_timing = mode == "timing" or mode in direct_children
     env = {name: value for name, value in os.environ.items()
@@ -37,6 +37,8 @@ def check_case(library, executable, mode):
         PEAK_COST="100",
         PEAK_HEARTBEAT_INTERVAL="0" if full_timing else "0.01",
     )
+    if mode == "signal-exit-stalled-report":
+        env["PEAK_OUTPUT_ALLOW_OVERWRITE"] = "1"
     if heartbeat:
         env["PEAK_STATSLOG_TEMPLATE"] = "nested/fixed.csv"
 
@@ -100,6 +102,10 @@ def check_case(library, executable, mode):
                     child: (process.pid, {WAIT_TARGET: 2}),
                     fields["second_child_pid"]: (process.pid, {WAIT_TARGET: 2}),
                 }
+        if mode == "signal-exit-stalled-report":
+            if "report_writer_reached_stdio_lock" not in output.splitlines():
+                raise SystemExit("controller never attempted to publish the report")
+            del expected_processes[child]
         reports = list(paths[0].glob("*.csv"))
         linked_reports = [Path(row["function"][len(CHILD_REPORT_KEY):]) for row in rows
                           if row["function"].startswith(CHILD_REPORT_KEY)]
@@ -132,7 +138,8 @@ def check_case(library, executable, mode):
 def main():
     library, executable = (str(Path(path).resolve()) for path in sys.argv[1:])
     failures = []
-    for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit", "churn",
+    for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit", "signal-exit",
+                 "signal-exit-stalled-report", "churn",
                  "earlier-prepare"):
         print(f"Checking fork probe mode: {mode}", flush=True)
         try:

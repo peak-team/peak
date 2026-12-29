@@ -39,7 +39,7 @@ GUM_API gboolean gum_interceptor_peak_unwind_reap_threads(void);
 GUM_API void gum_interceptor_peak_unwind_diagnostics(guint64 *owners,
                                                      guint64 *blocks,
                                                      guint64 *active);
-#define GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION 5
+#define GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION 6
 
 /*
  * Test/diagnostic helper. Production synchronization is owned by Gum's
@@ -61,6 +61,7 @@ GUM_API void gum_interceptor_peak_quiesce_deferred_module_sync(void);
  * end call must run after they have been resumed.
  */
 GUM_API void gum_interceptor_peak_begin_module_mutation(void);
+GUM_API gboolean gum_interceptor_peak_try_begin_module_mutation(void);
 GUM_API void gum_interceptor_peak_end_module_mutation(void);
 
 /*

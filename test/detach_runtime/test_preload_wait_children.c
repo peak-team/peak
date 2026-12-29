@@ -1,10 +1,14 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -262,6 +266,27 @@ static int earlier_prepare_case(void)
     return peak_preload_wait_target(42) == 43 ? 0 : 1;
 }
 
+static atomic_bool stall_child_report;
+
+/* Block the report writer on a stdio lock held by the interrupted caller. */
+__attribute__((visibility("default")))
+int renameat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath)
+{
+    if (atomic_load_explicit(&stall_child_report, memory_order_relaxed)) {
+        static const char marker[] = "report_writer_reached_stdio_lock\n";
+        (void)write(STDOUT_FILENO, marker, sizeof(marker) - 1);
+        flockfile(stdout);
+        funlockfile(stdout);
+    }
+    return (int)syscall(SYS_renameat, olddirfd, oldpath, newdirfd, newpath);
+}
+
+static void immediate_exit_signal_handler(int signal_number)
+{
+    (void)signal_number;
+    _exit(42);
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && strcmp(argv[1], "churn") == 0)
@@ -269,7 +294,9 @@ int main(int argc, char** argv)
     if (argc == 2 && strcmp(argv[1], "earlier-prepare") == 0)
         return earlier_prepare_case();
 
-    int raw_exit = argc == 2 && strcmp(argv[1], "raw-exit") == 0;
+    int stalled_report = argc == 2 && strcmp(argv[1], "signal-exit-stalled-report") == 0;
+    int signal_exit = stalled_report || (argc == 2 && strcmp(argv[1], "signal-exit") == 0);
+    int raw_exit = signal_exit || (argc == 2 && strcmp(argv[1], "raw-exit") == 0);
     int parallel_warm = argc == 2 && strcmp(argv[1], "parallel-warm") == 0;
     int warm = parallel_warm || (argc == 2 && strcmp(argv[1], "warm") == 0);
     int parallel = parallel_warm ||
@@ -287,9 +314,21 @@ int main(int argc, char** argv)
     if (child == 0) {
         if (parallel && peak_preload_wait_target(41) != 42)
             _exit(1);
-        if (raw_exit) {
-            _exit(peak_preload_wait_target(41));
+        if (signal_exit) {
+            struct sigaction action = { .sa_handler = immediate_exit_signal_handler };
+            if (sigemptyset(&action.sa_mask) != 0 ||
+                sigaction(SIGUSR1, &action, NULL) != 0 ||
+                peak_preload_wait_target(41) != 42)
+                _exit(1);
+            if (stalled_report) {
+                atomic_store_explicit(&stall_child_report, true, memory_order_relaxed);
+                flockfile(stdout);
+            }
+            raise(SIGUSR1);
+            _exit(1);
         }
+        if (raw_exit)
+            _exit(peak_preload_wait_target(41));
         return child_work(warm, parallel);
     }
     printf("child_pid %ld\n", (long)child);

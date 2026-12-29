@@ -2672,7 +2672,6 @@ dlopen_interceptor_attach_candidate_scalar(
 {
     PeakDetachStatus detach_status = PEAK_DETACH_STATUS_ERROR;
 
-    peak_gum_module_mutation_begin();
     if (!peak_detach_controller_prepare_hook_mutation(mutation_request,
                                                       &detach_status)) {
         gboolean retryable =
@@ -2685,7 +2684,6 @@ dlopen_interceptor_attach_candidate_scalar(
                                                      detach_status,
                                                      retryable);
         dlopen_interceptor_release_attach_candidate(candidate);
-        peak_gum_module_mutation_end();
         return;
     }
 
@@ -2704,7 +2702,6 @@ dlopen_interceptor_attach_candidate_scalar(
             "dynamic attach finish",
             detach_status);
     }
-    peak_gum_module_mutation_end();
     if (attach_status == GUM_ATTACH_OK) {
         dlopen_interceptor_publish_attach_candidate(candidate,
                                                     mutation_request,
@@ -2732,7 +2729,6 @@ dlopen_interceptor_attach_candidate_batch(
     for (size_t i = 0; i < candidate_count; i++) {
         attach_statuses[i] = GUM_ATTACH_WRONG_SIGNATURE;
     }
-    peak_gum_module_mutation_begin();
     (void)peak_detach_controller_prepare_hook_mutation_batch(
         mutation_requests,
         candidate_count,
@@ -2762,7 +2758,6 @@ dlopen_interceptor_attach_candidate_batch(
                 detach_status);
         }
     }
-    peak_gum_module_mutation_end();
 
     for (size_t i = 0; i < candidate_count; i++) {
         if (batch_results[i].prepared) {
@@ -2815,7 +2810,15 @@ dlopen_interceptor_attach_candidates(
             dlopen_interceptor_release_attach_candidate(&candidates[i]);
         }
         *retry_later = TRUE;
-    } else if (use_batch) {
+        return;
+    }
+    if (!peak_gum_module_mutation_try_begin()) {
+        for (size_t i = 0; i < candidate_count; i++)
+            dlopen_interceptor_release_attach_candidate(&candidates[i]);
+        *retry_later = TRUE;
+        return;
+    }
+    if (use_batch) {
         dlopen_interceptor_attach_candidate_batch(candidates,
                                                   mutation_requests,
                                                   batch_results,
@@ -2829,6 +2832,7 @@ dlopen_interceptor_attach_candidates(
                                                    retained_handle_for_hooks,
                                                    retry_later);
     }
+    peak_gum_module_mutation_end();
 }
 
 static gboolean

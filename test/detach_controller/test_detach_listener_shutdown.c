@@ -1,6 +1,7 @@
 #include "general_listener.h"
 #include "detach_controller.h"
 #include "internal/general_listener_internal.h"
+#include "internal/general_listener/fork_profile.h"
 #include "pthread_listener.h"
 
 #include <errno.h>
@@ -11,6 +12,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+bool peak_fork_report_immediate_exit(void) { abort(); }
+#endif
 
 gboolean* peak_need_detach;
 gboolean* peak_detached;

@@ -26,6 +26,7 @@
 #include "internal/general_listener/fork_profile.h"
 #ifdef PEAK_HAVE_FORK_PROFILE
 #include "internal/exec_raw_syscall.h"
+#include <linux/futex.h>
 #include <sys/syscall.h>
 #endif
 #include "detach_controller.h"
@@ -1936,7 +1937,7 @@ peak_mpi_runtime_allows_collectives(void)
 #endif
 
 static void
-peak_fini_impl(void)
+peak_fini_impl(bool on_controller_thread)
 {
     double peak_runtime_start_time = peak_main_time;
 
@@ -1971,7 +1972,8 @@ peak_fini_impl(void)
     gum_interceptor_peak_quiesce_deferred_module_sync();
 #endif
 
-    peak_general_listener_controller_stop();
+    if (!on_controller_thread)
+        peak_general_listener_controller_stop();
     if (peak_runtime_start_time > 0.0) {
         peak_main_time = peak_second() - peak_runtime_start_time;
     }
@@ -2451,7 +2453,7 @@ void peak_fini()
             peak_fini_cancellation_restore(saved_cancel_state);
             return;
         }
-        peak_fini_impl();
+        peak_fini_impl(false);
         peak_fini_publish_done();
         peak_fini_cancellation_restore(saved_cancel_state);
         return;
@@ -2639,13 +2641,49 @@ exit(int status)
 }
 
 #ifdef PEAK_HAVE_FORK_PROFILE
-/* A worker may use immediate exit to avoid inherited atexit handlers.
- * Do not run parent cleanup or resolve symbols from this path. */
+static bool fork_has_detached_targets;
+static _Atomic bool fork_child_started;
+enum {
+    PEAK_CHILD_EXIT_IDLE,
+    PEAK_CHILD_EXIT_REPORT_REQUESTED,
+    PEAK_CHILD_EXIT_REPORT_DONE,
+};
+static _Atomic int peak_child_exit_report;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && sizeof(_Atomic int) == 4 &&
+               _Alignof(_Atomic int) >= 4,
+               "immediate exit reporting requires an always lock-free futex word");
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2,
+               "immediate exit reporting requires lock-free child startup state");
+
+static void
+peak_fork_request_immediate_exit_report(void)
+{
+    if (!atomic_load_explicit(&fork_child_started, memory_order_acquire) ||
+        profile_pid != (pid_t)peak_exec_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0) ||
+        pthread_listener_current_thread_excluded() ||
+        atomic_load_explicit(&peak_fini_state, memory_order_acquire) != PEAK_FINI_NOT_STARTED)
+        return;
+
+    /* A signal may have interrupted a lock owner. Leave that state alone
+     * and bound the reporting attempt even if the controller is stuck. */
+    const struct timespec timeout = { .tv_nsec = 100000000L };
+    int expected = PEAK_CHILD_EXIT_IDLE;
+    if (atomic_compare_exchange_strong_explicit(
+            &peak_child_exit_report, &expected, PEAK_CHILD_EXIT_REPORT_REQUESTED,
+            memory_order_release, memory_order_relaxed))
+        peak_general_listener_controller_wake();
+
+    (void)peak_exec_raw_syscall6(
+        SYS_futex, (long)&peak_child_exit_report,
+        FUTEX_WAIT_PRIVATE, PEAK_CHILD_EXIT_REPORT_REQUESTED,
+        (long)&timeout, 0, 0);
+}
+
+/* Immediate exit may be called by an application signal handler. */
 PEAK_API void
 _exit(int status)
 {
-    if (peak_output_identity_is_fork_child() && !pthread_listener_current_thread_excluded())
-        peak_fork_profile_finish();
+    peak_fork_request_immediate_exit_report();
     if (original_immediate_exit != NULL)
         original_immediate_exit(status);
     for (;;)
@@ -2657,11 +2695,6 @@ _Exit(int status)
 {
     _exit(status);
 }
-#endif
-
-#ifdef PEAK_HAVE_FORK_PROFILE
-static bool fork_has_detached_targets;
-static _Atomic bool fork_child_started;
 
 static void
 peak_fork_profile_early_child(void)
@@ -2670,6 +2703,7 @@ peak_fork_profile_early_child(void)
     pid_t parent = profile_pid;
     profile_pid = (pid_t)peak_exec_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
     fork_child_started = false;
+    atomic_store(&peak_child_exit_report, PEAK_CHILD_EXIT_IDLE);
     atomic_store(&peak_heartbeat_started, 0);
     atomic_store(&peak_fini_state, PEAK_FINI_NOT_STARTED);
     peak_main_time = peak_second();
@@ -2709,7 +2743,26 @@ peak_fork_profile_child(void)
     errno = saved_errno;
 }
 
-__attribute__((destructor)) void
+bool
+peak_fork_report_immediate_exit(void)
+{
+    if (atomic_load_explicit(&peak_child_exit_report, memory_order_acquire) !=
+        PEAK_CHILD_EXIT_REPORT_REQUESTED)
+        return false;
+    int expected = PEAK_FINI_NOT_STARTED;
+    if (atomic_compare_exchange_strong(&peak_fini_state, &expected, PEAK_FINI_IN_PROGRESS)) {
+        peak_fini_impl(true);
+        atomic_store(&peak_fini_state, PEAK_FINI_DONE);
+    }
+
+    atomic_store_explicit(&peak_child_exit_report, PEAK_CHILD_EXIT_REPORT_DONE,
+                          memory_order_release);
+    (void)peak_exec_raw_syscall6(SYS_futex, (long)&peak_child_exit_report,
+                                 FUTEX_WAKE_PRIVATE, INT_MAX, 0, 0, 0);
+    return true;
+}
+
+__attribute__((destructor)) static void
 peak_fork_profile_finish(void)
 {
     if (!peak_output_identity_is_fork_child() ||
@@ -2719,7 +2772,7 @@ peak_fork_profile_finish(void)
     if (!atomic_compare_exchange_strong(&peak_fini_state, &expected, PEAK_FINI_IN_PROGRESS))
         return;
     if (fork_child_started)
-        peak_fini_impl();
+        peak_fini_impl(false);
     atomic_store(&peak_fini_state, PEAK_FINI_DONE);
 }
 #endif

@@ -492,7 +492,7 @@ function(_peak_validate_frida_gum_peak_api)
 #error Missing PEAK Gum arm64 private-layout ABI fingerprint
 #endif
 #if !defined(GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION) || \
-    GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION != 5
+    GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION != 6
 #error Missing PEAK deferred module-sync lifecycle API
 #endif
 #if !defined(GUM_PEAK_FAST_LISTENER_VERSION) || \
@@ -606,9 +606,9 @@ int main(void)
     GumInterceptor * interceptor = gum_interceptor_obtain();
     gum_interceptor_ignore_current_thread(interceptor);
     gum_interceptor_unignore_current_thread(interceptor);
-    gum_interceptor_peak_begin_module_mutation();
-    gum_interceptor_peak_end_module_mutation();
     gum_interceptor_peak_quiesce_deferred_module_sync();
+    if (!gum_interceptor_peak_try_begin_module_mutation()) return 4;
+    gum_interceptor_peak_end_module_mutation();
     g_object_unref(interceptor);
     gum_deinit_embedded();
     return 0;

@@ -557,6 +557,12 @@ gum_interceptor_peak_begin_module_mutation(void)
     pthread_mutex_lock(&peak_gum_module_sync_mutation_gate);
 }
 
+gboolean
+gum_interceptor_peak_try_begin_module_mutation(void)
+{
+    return pthread_mutex_trylock(&peak_gum_module_sync_mutation_gate) == 0;
+}
+
 void
 gum_interceptor_peak_end_module_mutation(void)
 {

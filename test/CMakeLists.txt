@@ -697,6 +697,24 @@ if(BUILD_TESTING)
                     ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_fork_controller.py
                     $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_fork_controller>)
         set_tests_properties(test_preload_fork_controller PROPERTIES TIMEOUT 50)
+
+        add_library(test_preload_fork_module_gate_dso MODULE
+            detach_runtime/test_preload_fork_module_gate.c)
+        target_compile_definitions(test_preload_fork_module_gate_dso
+            PRIVATE PEAK_FORK_MODULE_GATE_DSO)
+        add_executable(test_preload_fork_module_gate
+            detach_runtime/test_preload_fork_module_gate.c)
+        target_link_libraries(test_preload_fork_module_gate
+            PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+        set_target_properties(test_preload_fork_module_gate PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(test_preload_fork_module_gate
+            test_preload_fork_module_gate_dso peak peak_detach_helper)
+        add_test(NAME test_preload_fork_module_gate
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_fork_module_gate.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_fork_module_gate>
+                    $<TARGET_FILE:test_preload_fork_module_gate_dso>)
+        set_tests_properties(test_preload_fork_module_gate PROPERTIES TIMEOUT 14)
     endif()
 
     if(TARGET peak_detach_helper)

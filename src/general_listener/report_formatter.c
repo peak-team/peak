@@ -450,8 +450,12 @@ peak_report_formatter_csv_destination(bool rank_local,
     if (directory == NULL) {
         return false;
     }
-    destination->dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC |
-                                        (fork_child ? O_NOFOLLOW : 0));
+    int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#if defined(__linux__)
+    if (fork_child)
+        flags |= O_NOFOLLOW;
+#endif
+    destination->dirfd = open(directory, flags);
     free(directory);
     if (destination->dirfd < 0) {
         return false;

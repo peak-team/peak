@@ -1331,9 +1331,9 @@ typedef struct _PeakGeneralInvocationEntry {
     gpointer caller_return_address;
     gpointer stack_address;
     guint gum_stack_depth;
+    gboolean fast_dispatch;
     guint64 start_ns;
     gdouble child_time;
-    gboolean fast_dispatch;
 } PeakGeneralInvocationEntry;
 
 typedef struct _PeakGeneralThreadState {
@@ -3447,7 +3447,12 @@ peak_general_listener_dynamic_attach_symbol(const char* symbol_name,
         };
         PeakDetachStatus detach_status = PEAK_DETACH_STATUS_ERROR;
 
-        peak_gum_module_mutation_begin();
+        if (!peak_gum_module_mutation_try_begin()) {
+            peak_general_listener_free(PEAKGENERAL_LISTENER(new_listener));
+            g_object_unref(new_listener);
+            pthread_mutex_unlock(&lock);
+            return PEAK_DYNAMIC_ATTACH_RETRY;
+        }
         if (!peak_detach_controller_prepare_hook_mutation(&mutation_request,
                                                           &detach_status)) {
             result = peak_general_controller_status_is_retryable(detach_status) ?
@@ -3618,7 +3623,9 @@ peak_general_controller_prepare_hook_mutation(size_t hook_id,
         request.blocked_pc_size = attach_plan->mutation_guard_size;
     }
     PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
-    peak_gum_module_mutation_begin();
+    /* The runtime caller has already acquired the gate without waiting. */
+    if (operation == PEAK_DETACH_OPERATION_SHUTDOWN)
+        peak_gum_module_mutation_begin();
     gboolean prepared = peak_detach_controller_prepare_hook_mutation(&request, &status);
 
     if (status_out != NULL) {
@@ -3734,6 +3741,9 @@ static gboolean peak_general_controller_detach_if_requested_unlocked(
         peak_hook_states[hook_id] != PEAK_HOOK_DETACH_REQUESTED) {
         return FALSE;
     }
+
+    if (!peak_gum_module_mutation_try_begin())
+        return FALSE;
 
     {
         PeakDetachStatus prepare_status = PEAK_DETACH_STATUS_ERROR;
@@ -3898,6 +3908,9 @@ static gboolean peak_general_controller_reattach_if_requested_unlocked(
 
     PeakGumTargetAttachPlan attach_plan;
     peak_gum_target_attach_plan(hook_address[hook_id], &attach_plan);
+    if (!peak_gum_module_mutation_try_begin())
+        return FALSE;
+
     {
         PeakDetachStatus prepare_status = PEAK_DETACH_STATUS_ERROR;
         if (!peak_general_controller_prepare_hook_mutation(hook_id,
@@ -4421,7 +4434,7 @@ peak_general_controller_process_pending_batch_unlocked(void)
             requests,
             PEAK_GENERAL_CONTROLLER_MAX_BATCH_CANDIDATES);
 
-    if (candidate_count == 0) {
+    if (candidate_count == 0 || !peak_gum_module_mutation_try_begin()) {
         return FALSE;
     }
     batch_id = peak_general_controller_allocate_batch_id_unlocked();
@@ -4430,7 +4443,6 @@ peak_general_controller_process_pending_batch_unlocked(void)
         attach_status[i] = GUM_ATTACH_OK;
     }
 
-    peak_gum_module_mutation_begin();
     (void)peak_detach_controller_prepare_hook_mutation_batch(requests,
                                                              candidate_count,
                                                              results,
@@ -4846,6 +4858,11 @@ peak_general_controller_thread_main(void* arg)
         expected_wake_sequence =
             atomic_load_explicit(&general_controller_wake_sequence,
                                  memory_order_acquire);
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+        if (!drain_providers && peak_fork_report_immediate_exit())
+            break;
+#endif
 
         (void)pthread_listener_reclaim_detached_slots();
         pthread_mutex_lock(&lock);
