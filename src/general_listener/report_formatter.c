@@ -416,7 +416,8 @@ peak_report_formatter_csv_destination(bool rank_local,
         return false;
     }
     *destination = (PeakReportCsvDestination){.dirfd = -1};
-    if (rank_local) {
+    bool fork_child = peak_output_identity_is_fork_child();
+    if (rank_local && !fork_child) {
         bool have_pair = peak_general_listener_mpi_env_rank_size(
             &world_rank,
             &world_size);
@@ -424,27 +425,33 @@ peak_report_formatter_csv_destination(bool rank_local,
             world_rank = -1;
         }
     }
-    if (!peak_output_identity_path(path,
-                                   sizeof(path),
-                                   base,
-                                   template_value,
-                                   ".csv",
-                                   world_rank)) {
-        errno = EINVAL;
-        return false;
-    }
-    if (template_value != NULL && template_value[0] != '\0' &&
-        !peak_output_identity_make_parent(path)) {
-        if (errno == 0) errno = EINVAL;
-        return false;
+    if (fork_child) {
+        if (!peak_output_identity_fork_path(path, sizeof(path)))
+            return false;
+        const char* family = peak_output_identity_fork_directory();
+        if (mkdir(family, 0700) != 0 && errno != EEXIST)
+            return false;
+    } else {
+        if (!peak_output_identity_path(path, sizeof(path), base,
+                                       template_value, ".csv", world_rank)) {
+            errno = EINVAL;
+            return false;
+        }
+        if (template_value != NULL && template_value[0] != '\0' &&
+            !peak_output_identity_make_parent(path)) {
+            if (errno == 0) errno = EINVAL;
+            return false;
+        }
     }
     basename = strrchr(path, '/');
-    directory = basename == NULL ? strdup(".") :
-        strndup(path, (size_t)(basename - path) + 1);
+    directory = fork_child ? strdup(peak_output_identity_fork_directory()) :
+        (basename == NULL ? strdup(".") :
+         strndup(path, (size_t)(basename - path) + 1));
     if (directory == NULL) {
         return false;
     }
-    destination->dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    destination->dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC |
+                                        (fork_child ? O_NOFOLLOW : 0));
     free(directory);
     if (destination->dirfd < 0) {
         return false;
@@ -463,7 +470,7 @@ peak_report_formatter_csv_destination(bool rank_local,
         errno = ENAMETOOLONG;
         return false;
     }
-    destination->final_name = require_host_suffix ?
+    destination->final_name = require_host_suffix && !fork_child ?
         peak_report_formatter_strict_rank_local_name(path,
                                                      world_rank,
                                                      destination->name_max) :
@@ -634,6 +641,8 @@ peak_report_formatter_write_fork_metadata(FILE* csv, const char* name)
 static bool
 peak_report_formatter_list_fork_reports(FILE* csv, const char* directory)
 {
+    char owner[32];
+    (void)snprintf(owner, sizeof(owner), "%ld", (long)getpid());
     DIR* reports = opendir(directory);
     if (reports == NULL)
         return true;
@@ -645,7 +654,8 @@ peak_report_formatter_list_fork_reports(FILE* csv, const char* directory)
         char parent[11], pid[11];
         int length = 0;
         if (sscanf(name, "fork-%10[0-9]-%10[0-9]-%*20[0-9].csv%n",
-                   parent, pid, &length) != 2 || length == 0 || name[length] != '\0')
+                   parent, pid, &length) != 2 || length == 0 ||
+            name[length] != '\0' || strcmp(parent, owner) != 0)
             continue;
 
         struct stat info;

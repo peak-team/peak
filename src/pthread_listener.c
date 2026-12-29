@@ -4,6 +4,7 @@
 #include "detach_controller.h"
 #include "logging.h"
 #include "internal/general_listener/fork_profile.h"
+#include "internal/exec_raw_syscall.h"
 #include "internal/pthread_slot_registry.h"
 #include "internal/signal_policy_internal.h"
 #include "internal/gum_module_mutation.h"
@@ -39,11 +40,6 @@ static GumAttachOptions pthread_create_attach_options = {
 static gboolean tid_mapping_initialized = FALSE;
 static PeakPthreadSlotRegistry pthread_slot_registry;
 static gpointer pthread_create_hook_address;
-#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
-typedef int (*PeakPthreadCreate)(pthread_t*, const pthread_attr_t*,
-                                 void* (*)(void*), void*);
-static _Atomic(PeakPthreadCreate) pthread_fork_heartbeat_create;
-#endif
 static gpointer pthread_join_hook_address;
 static gpointer pthread_detach_hook_address;
 extern pthread_t heartbeat_thread;
@@ -111,16 +107,6 @@ pthread_listener_fork_guard_active(void)
 {
 #ifdef PEAK_HAVE_FORK_PROFILE
     return peak_gum_fork_guard_active != NULL && peak_gum_fork_guard_active();
-#else
-    return FALSE;
-#endif
-}
-
-static inline gboolean
-pthread_listener_is_fork_child(void)
-{
-#ifdef PEAK_HAVE_FORK_PROFILE
-    return G_UNLIKELY(peak_fork_child_active);
 #else
     return FALSE;
 #endif
@@ -262,7 +248,7 @@ peak_pthread_slot_destructor(void* data)
 {
     PeakPthreadSlotIdentity* identity = data;
 
-    if (pthread_listener_is_fork_child() || identity == NULL || !identity->valid) {
+    if (identity == NULL || !identity->valid) {
         return;
     }
 
@@ -308,8 +294,7 @@ peak_pthread_start_cleanup(void* data)
 {
     PeakPthreadStartContext* context = data;
 
-    if (!pthread_listener_is_fork_child())
-        peak_pthread_start_context_release(context);
+    peak_pthread_start_context_release(context);
 }
 
 static void*
@@ -442,12 +427,6 @@ static void
 pthread_listener_on_enter(GumInvocationListener* listener,
                           GumInvocationContext* ic)
 {
-    /* The fork child accounts for targets without the parent's thread slots.
-     * Its application threads must not allocate Gum listener records or
-     * enter the inherited registry and mutation gate. */
-    if (pthread_listener_is_fork_child())
-        return;
-
     PthreadState* thread_state = GUM_IC_GET_THREAD_DATA(ic, PthreadState);
     pthread_t* tid = (pthread_t*)(gum_invocation_context_get_nth_argument(ic, 0));
     if (tid == NULL) {
@@ -494,9 +473,6 @@ static void
 pthread_listener_on_leave(GumInvocationListener* listener,
                           GumInvocationContext* ic)
 {
-    if (pthread_listener_is_fork_child())
-        return;
-
     PthreadState* thread_state = GUM_IC_GET_THREAD_DATA(ic, PthreadState);
     int create_ret = GPOINTER_TO_INT(gum_invocation_context_get_return_value(ic));
     PeakPthreadStartContext* context = thread_state->start_context;
@@ -649,9 +625,7 @@ peak_pthread_join(pthread_t thread, void **retval)
 
     size_t slot = 0;
     uint64_t generation = 0;
-    /* A fork child may own new unwind frames but has no parent slot token. */
     gboolean captured =
-        !pthread_listener_is_fork_child() &&
         pthread_listener_capture_thread_token(thread, &slot, &generation);
     guint64 unwind_cookie =
         gum_interceptor_peak_unwind_thread_cookie((guintptr)thread);
@@ -692,8 +666,7 @@ peak_pthread_join(pthread_t thread, void **retval)
 static int
 peak_pthread_detach(pthread_t thread)
 {
-    if (pthread_listener_is_fork_child() ||
-        G_UNLIKELY(pthread_listener_fork_guard_active()))
+    if (G_UNLIKELY(pthread_listener_fork_guard_active()))
         return original_pthread_detach(thread);
 
     PeakPthreadSlotToken token;
@@ -1019,19 +992,6 @@ void pthread_listener_attach()
     }
     gum_interceptor_end_transaction(pthread_create_interceptor);
 
-#if defined(__linux__) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
-    /* Resolve in the owning runtime. A fork child must skip the inherited
-     * creation listener, whose registry belongs to the parent threads. */
-    GumPeakPcDiagnostics create_diagnostics;
-    if (pthread_create_hook_address != NULL &&
-        gum_interceptor_peak_get_pc_diagnostics(
-            pthread_create_interceptor, pthread_create_hook_address,
-            pthread_create_listener, &create_diagnostics)) {
-        atomic_store_explicit(&pthread_fork_heartbeat_create,
-            (PeakPthreadCreate)create_diagnostics.on_invoke_trampoline,
-            memory_order_release);
-    }
-#endif
 
 #endif
 
@@ -1100,9 +1060,6 @@ gboolean pthread_listener_dettach()
         return TRUE;
     }
 
-#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
-    atomic_store_explicit(&pthread_fork_heartbeat_create, NULL, memory_order_release);
-#endif
     pthread_listener_log_reclamation_diagnostics();
 
     gum_interceptor_begin_transaction(pthread_create_interceptor);
@@ -1195,7 +1152,7 @@ void
 pthread_listener_exclude_current_thread(void)
 {
     pthread_thread_excluded = TRUE;
-    if (pthread_listener_is_fork_child() || !pthread_slot_identity.valid) {
+    if (!pthread_slot_identity.valid) {
         return;
     }
     peak_general_listener_release_current_thread_state();
@@ -1219,15 +1176,39 @@ pthread_listener_mark_next_created_thread_helper(void)
 }
 
 #if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
-int
-pthread_listener_create_fork_heartbeat(pthread_t* thread,
-                                      const pthread_attr_t* attr,
-                                      void* (*start)(void*), void* arg)
+gboolean
+pthread_listener_after_fork(void)
 {
-    PeakPthreadCreate create = atomic_load_explicit(&pthread_fork_heartbeat_create,
-                                                     memory_order_acquire);
-    return create != NULL ? create(thread, attr, start, arg) : ENOTSUP;
+    PeakPthreadSlotToken inherited_token = {
+        .slot = pthread_slot_identity.slot,
+        .generation = pthread_slot_identity.generation,
+    };
+    gboolean had_slot = pthread_slot_identity.valid;
+    pthread_t caller = pthread_self();
+
+    pthread_reclaim_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    pthread_reclaim_last_scan_valid = FALSE;
+    memset(&pthread_reclaim_diagnostics, 0, sizeof(pthread_reclaim_diagnostics));
+    if (pthread_task_directory_fd >= 0)
+        (void)peak_exec_raw_syscall6(SYS_close, pthread_task_directory_fd, 0, 0, 0, 0, 0);
+    pthread_task_directory_fd = (int)peak_exec_raw_syscall6(
+        SYS_openat, AT_FDCWD, (long)(uintptr_t)"/proc/self/task",
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+    pthread_next_create_is_helper = FALSE;
+    pthread_thread_excluded = FALSE;
+
+    tid_mapping_initialized = peak_pthread_slot_registry_after_fork(
+        &pthread_slot_registry, peak_max_num_threads, caller,
+        had_slot ? &inherited_token : NULL,
+        pthread_listener_current_kernel_tid());
+    if (!tid_mapping_initialized)
+        return FALSE;
+    if (had_slot)
+        return pthread_listener_publish_current_slot(inherited_token.slot,
+                                                     inherited_token.generation);
+    return pthread_listener_insert_thread_unlocked(caller);
 }
+
 #endif
 
 void

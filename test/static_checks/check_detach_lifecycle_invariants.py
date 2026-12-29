@@ -1133,7 +1133,9 @@ def check_peak_init_heartbeat_order(repo_root):
 
     main_time_position = body.find("peak_main_time = peak_second();")
     runtime_start_position = body.find("peak_general_listener_note_runtime_start")
-    heartbeat_position = body.find("pthread_create(&heartbeat_thread")
+    heartbeat_position = body.find("peak_start_heartbeat()")
+    require("pthread_create(&heartbeat_thread" in extract_function(source, "peak_start_heartbeat"),
+            "process startup must use the shared heartbeat worker")
     require(main_time_position != -1,
             "peak_init must initialize peak_main_time")
     require(runtime_start_position != -1 and

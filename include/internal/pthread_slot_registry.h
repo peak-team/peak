@@ -58,6 +58,12 @@ typedef struct {
 bool peak_pthread_slot_registry_init(PeakPthreadSlotRegistry* registry,
                                      size_t capacity);
 void peak_pthread_slot_registry_destroy(PeakPthreadSlotRegistry* registry);
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+/* Reinitialize the child copy before it creates any threads. */
+bool peak_pthread_slot_registry_after_fork(
+    PeakPthreadSlotRegistry* registry, size_t capacity, pthread_t caller,
+    const PeakPthreadSlotToken* inherited_token, pid_t kernel_tid);
+#endif
 bool peak_pthread_slot_registry_reserve_insert(
     PeakPthreadSlotRegistry* registry, pthread_t tid, PeakPthreadSlotToken* token);
 bool peak_pthread_slot_registry_capture(PeakPthreadSlotRegistry* registry,

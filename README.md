@@ -534,7 +534,7 @@ For runtime behavior, accounting, and tuning, see
 
 | Variable | Purpose |
 | --- | --- |
-| `PEAK_FORK_HEARTBEAT` | Linux x86-64/Arm64 CPU preload counts inherited targets in [separate child reports](docs/exec-chain.md#cpu-workers-that-continue-after-fork). Set to `1` for adaptive child timing when workers can safely start pthreads after fork. Default is counts only. |
+| Forked CPU workers | Linux glibc x86-64/Arm64 preload children with patched Gum continue with configured CPU profiling and overhead-control policies, including independent heartbeat-driven physical detach and reattach. Each child writes a standard-format report linked from the parent report. See [CPU workers that continue after fork](docs/exec-chain.md#cpu-workers-that-continue-after-fork). |
 | `PEAK_EXEC_CHAIN` | Explicit startup opt-in to keep PEAK available across eligible exec and spawn children. Default: disabled. |
 | `PEAK_EXEC_CHECKPOINT` | Explicit startup opt-in to write a best-effort checkpoint before direct exec calls. Default: disabled. |
 | `PEAK_EXEC_PROPAGATE_PEAK_ENV` | Copy missing parent `PEAK_*` settings into a child environment. Default: enabled. |

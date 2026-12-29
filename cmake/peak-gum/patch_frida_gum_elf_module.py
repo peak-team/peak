@@ -187,28 +187,33 @@ def expose_fork_allocator_state(library, members, ar, nm, objcopy, work_dir):
         62: "628cddec21443edbc9fb396114536407be962372e8cd385a35da106eb772b0ba",
         183: "18f7529efcda313b2dc003a437e9d1f116ce1883b70fea2f87702064b36b1c85",
     }
-    name = "gummemory.c.o"
+    expose_fork_state(library, members, ar, nm, objcopy, work_dir,
+                      "gummemory.c.o", ("gum_mspace_main", "gum_mspace_internal"), fingerprints)
+    expose_fork_state(library, members, ar, nm, objcopy, work_dir,
+                      "gthread.c.o", ("g__g_thread_gc_lock", "g_thread_gc_pending"))
+
+
+def expose_fork_state(library, members, ar, nm, objcopy, work_dir, name, symbols, fingerprints=None):
     obj = work_dir / name
     if members.count(name) != 1 or run(
             [ar, "x", str(library), name], cwd=work_dir).returncode != 0:
         fail(f"could not extract unique {name} from {library}")
 
-    symbols = ("gum_mspace_main", "gum_mspace_internal")
     kinds = symbol_kinds(nm, obj)
     if all(("B", "peak_" + name) in kinds for name in symbols):
         # This invocation already processed the pinned member.
         return
-    if fingerprints.get(elf_machine(obj)) != hashlib.sha256(obj.read_bytes()).hexdigest():
+    if fingerprints and fingerprints.get(elf_machine(obj)) != hashlib.sha256(obj.read_bytes()).hexdigest():
         fail(f"unsupported Gum allocator layout in {obj}")
     if not all(("b", name) in kinds for name in symbols):
-        fail(f"missing Gum allocator state in {obj}")
+        fail(f"missing Gum fork state in {obj}")
     for name in symbols:
         result = run([objcopy, "--redefine-sym", f"{name}=peak_{name}", str(obj)])
         if result.returncode != 0:
             fail(f"could not rename {name} in {obj}: {result.stderr}")
     result = run([objcopy, *(f"--globalize-symbol=peak_{name}" for name in symbols), str(obj)])
     if result.returncode != 0:
-        fail(f"could not expose Gum allocator state in {obj}: {result.stderr}")
+        fail(f"could not expose Gum fork state in {obj}: {result.stderr}")
     replace_archive_member(ar, library, obj)
 
 

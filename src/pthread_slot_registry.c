@@ -229,6 +229,48 @@ peak_pthread_slot_registry_destroy(PeakPthreadSlotRegistry* registry)
     (void)pthread_mutex_destroy(&registry->mutex);
 }
 
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+bool
+peak_pthread_slot_registry_after_fork(
+    PeakPthreadSlotRegistry* registry, size_t capacity, pthread_t caller,
+    const PeakPthreadSlotToken* inherited_token, pid_t kernel_tid)
+{
+    if (capacity == 0 ||
+        (inherited_token != NULL && inherited_token->slot >= capacity) ||
+        !peak_pthread_slot_registry_init(registry, capacity)) {
+        return false;
+    }
+
+    /* No other thread survived. The child cannot destroy, unlock, or wait
+     * on either synchronization object inherited from other threads. */
+    peak_pthread_start_gate_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    memset(&peak_pthread_start_gate_cond, 0, sizeof(peak_pthread_start_gate_cond));
+    peak_pthread_start_gate_once = (pthread_once_t)PTHREAD_ONCE_INIT;
+    atomic_store_explicit(&peak_pthread_start_gate_ready, 0, memory_order_relaxed);
+#ifdef PEAK_ENABLE_TEST_HOOKS
+    peak_pthread_start_test_waiters = 0;
+#endif
+
+    if (inherited_token != NULL) {
+        size_t slot = inherited_token->slot;
+        registry->entries[slot] = (PeakPthreadSlotRegistryEntry) {
+            .tid = caller,
+            .token = *inherited_token,
+            .kernel_tid = kernel_tid,
+            .occupied = true,
+        };
+        registry->next_generation = inherited_token->generation;
+        registry->next_slot = slot + 1;
+        /* Leave the caller's slot and token stable for active Gum frames.
+         * Every smaller slot belonged to a thread absent from the child. */
+        for (size_t i = 0; i < slot; ++i)
+            registry->reusable[i] = i;
+        registry->reusable_count = slot;
+    }
+    return true;
+}
+#endif
+
 bool
 peak_pthread_slot_registry_reserve_insert(PeakPthreadSlotRegistry* registry,
                                           pthread_t tid,

@@ -119,10 +119,10 @@ void pthread_listener_exclude_current_thread(void);
 PEAK_PTHREAD_LISTENER_API void pthread_listener_mark_next_created_thread_helper(void);
 
 #if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
-/* Create a child heartbeat via the saved pthread_create invoke trampoline. */
-int pthread_listener_create_fork_heartbeat(pthread_t* thread,
-                                           const pthread_attr_t* attr,
-                                           void* (*start)(void*), void* arg);
+/* Rebuild process-local tracking in the single surviving fork thread.
+ * The caller's existing slot identity remains valid for active frames. */
+gboolean pthread_listener_after_fork(void);
+
 #endif
 
 /** Returns TRUE for a PEAK helper thread that must silently bypass accounting. */

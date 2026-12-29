@@ -82,6 +82,7 @@ static void peak_uw_fork_child(void) {
   if (!peak_gum_fork_guard_active())
     return;
   int saved_errno = errno;
+  peak_gum_fork_reset_gc();
   peak_gum_fork_unlock();
   if (peak_uw_thread != NULL) {
     peak_uw_thread->tid = getpid();
@@ -695,9 +696,14 @@ static void peak_gum_fork_finish(void) {
   peak_uw_internal &= ~PEAK_GUM_FORK_GUARD;
 }
 
+static void peak_gum_fork_child(void) {
+  peak_gum_fork_reset_gc();
+  peak_gum_fork_finish();
+}
+
 static void peak_gum_register_fork_handlers(void) {
   peak_gum_fork_ready = peak_gum_register_fork_callbacks(peak_gum_fork_prepare, peak_gum_fork_finish,
-                                      peak_gum_fork_finish) == 0;
+                                      peak_gum_fork_child) == 0;
 }
 #endif
 

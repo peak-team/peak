@@ -42,6 +42,9 @@ static _Atomic int peak_output_checkpoint_state;
 static pthread_once_t peak_output_checkpoint_once = PTHREAD_ONCE_INIT;
 #if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
 static char peak_output_fork_directory[PATH_MAX];
+static pid_t peak_output_fork_parent_pid;
+static pid_t peak_output_fork_child_pid;
+static uint64_t peak_output_fork_started_ns;
 #endif
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "exec checkpoint state requires lock-free atomics");
@@ -168,6 +171,10 @@ peak_output_identity_checkpoint_path(char* out,
     char digits[32];
     size_t count = 0;
 
+    /* The inherited raw path still names the parent's report. */
+    if (peak_output_identity_is_fork_child())
+        return PEAK_OUTPUT_CHECKPOINT_UNAVAILABLE;
+
     int state = atomic_load_explicit(&peak_output_checkpoint_state,
                                      memory_order_acquire);
     if (state != PEAK_OUTPUT_CHECKPOINT_READY_STATE) {
@@ -251,6 +258,59 @@ peak_output_identity_fork_directory(void)
     }
 #endif
     return NULL;
+}
+
+void
+peak_output_identity_after_fork(pid_t parent_pid, pid_t child_pid,
+                               uint64_t started_ns)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    peak_output_fork_parent_pid = parent_pid;
+    peak_output_fork_child_pid = child_pid;
+    peak_output_fork_started_ns = started_ns;
+    atomic_store_explicit(&peak_output_fork_parent, 0, memory_order_relaxed);
+#else
+    (void)parent_pid;
+    (void)child_pid;
+    (void)started_ns;
+#endif
+}
+
+bool
+peak_output_identity_is_fork_child(void)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    return peak_output_fork_child_pid > 0;
+#else
+    return false;
+#endif
+}
+
+bool
+peak_output_identity_fork_path(char* out, size_t out_size)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    const char* directory = peak_output_identity_fork_directory();
+
+    if (directory == NULL || !peak_output_identity_is_fork_child()) {
+        errno = EINVAL;
+        return false;
+    }
+    int length = snprintf(out, out_size, "%s/fork-%ld-%ld-%llu.csv",
+                          directory, (long)peak_output_fork_parent_pid,
+                          (long)peak_output_fork_child_pid,
+                          (unsigned long long)peak_output_fork_started_ns);
+    if (length < 0 || (size_t)length >= out_size) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    return true;
+#else
+    (void)out;
+    (void)out_size;
+    errno = ENOTSUP;
+    return false;
+#endif
 }
 
 static void

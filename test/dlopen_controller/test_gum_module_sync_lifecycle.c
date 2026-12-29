@@ -102,12 +102,19 @@ main(void)
         gum_init_embedded();
         (void)gum_module_registry_obtain();
 
+        /* Force a locked mutation gate in the snapshot. The child must
+         * neither wait for its former owner nor unlock the parent gate. */
+        gum_interceptor_peak_begin_module_mutation();
         pid_t child = fork();
+        if (child != 0)
+            gum_interceptor_peak_end_module_mutation();
         if (child == -1) {
             perror("fork");
             return EXIT_FAILURE;
         }
         if (child == 0) {
+            gum_interceptor_peak_begin_module_mutation();
+            gum_interceptor_peak_end_module_mutation();
             void* module =
                 dlopen(PEAK_TEST_DEFERRED_MODULE_A, RTLD_NOW | RTLD_LOCAL);
             if (module == NULL || dlclose(module) != 0) {

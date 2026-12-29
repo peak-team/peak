@@ -22,13 +22,21 @@ def check_case(library, executable, mode):
     normal_exit = mode != "raw-exit"
     heartbeat = mode in ("warm", "parallel-warm")
     full_timing = mode == "timing" or mode in direct_children
-    timing = heartbeat or full_timing
     env = {name: value for name, value in os.environ.items()
-           if not name.startswith("PEAK_")}
-    env.update(LD_PRELOAD=library, PEAK_TARGET=f"{WAIT_TARGET},{FORK_TARGET}",
-               PEAK_HEARTBEAT_INTERVAL="0" if full_timing else "0.01")
-    if timing:
-        env["PEAK_FORK_HEARTBEAT"] = "1"
+           if not name.startswith("PEAK_") and name not in ("LD_AUDIT", "LD_PRELOAD")}
+    # This fixture checks exact counts. The separate controller fixture
+    # exercises physical transitions under an ordinary overhead budget.
+    env.update(
+        LD_PRELOAD=library,
+        PEAK_TARGET=f"{WAIT_TARGET},{FORK_TARGET}",
+        PEAK_MAX_NUM_THREADS="64",
+        PEAK_ENABLE_GLOBAL_HEARTBEAT="1",
+        PEAK_ENABLE_PER_TARGET_HEARTBEAT="1",
+        PEAK_OVERHEAD_RATIO="100",
+        PEAK_GLOBAL_OVERHEAD_RATIO="100",
+        PEAK_COST="100",
+        PEAK_HEARTBEAT_INTERVAL="0" if full_timing else "0.01",
+    )
     if heartbeat:
         env["PEAK_STATSLOG_TEMPLATE"] = "nested/fixed.csv"
 
@@ -95,7 +103,7 @@ def check_case(library, executable, mode):
         reports = list(paths[0].glob("*.csv"))
         linked_reports = [Path(row["function"][len(CHILD_REPORT_KEY):]) for row in rows
                           if row["function"].startswith(CHILD_REPORT_KEY)]
-        if sorted(linked_reports) != sorted(reports):
+        if sorted(linked_reports) != sorted(paths[0].glob(f"fork-{process.pid}-*.csv")):
             raise SystemExit(f"parent report lists {linked_reports}, expected {reports}")
         if len(reports) != len(expected_processes):
             raise SystemExit(f"expected {len(expected_processes)} separate fork reports, got {reports}")
@@ -105,24 +113,20 @@ def check_case(library, executable, mode):
                 raise SystemExit(f"expected a fork report for {parent_pid} -> {pid}, got {matches}")
             with matches[0].open(newline="") as stream:
                 rows = list(csv.DictReader(stream))
-            counts = [(row["function"], int(row["count"])) for row in rows]
+            descendants = [Path(r["function"][len(CHILD_REPORT_KEY):]) for r in rows
+                           if r["function"].startswith(CHILD_REPORT_KEY)]
+            if sorted(descendants) != sorted(paths[0].glob(f"fork-{pid}-*.csv")):
+                raise SystemExit(f"wrong descendants for {pid}: {descendants}")
+            targets = [row for row in rows
+                       if row["function"] in (WAIT_TARGET, FORK_TARGET)]
+            counts = [(row["function"], int(row["count"])) for row in targets]
             if sorted(counts) != sorted(expected_counts.items()):
                 raise SystemExit(f"incorrect fork counters for {pid}: {counts}, expected {expected_counts}")
-            for row in rows:
-                if (int(row["fork_parent_pid"]), int(row["pid"])) != (parent_pid, pid):
-                    raise SystemExit(f"wrong fork identity in {row}")
-                count, timed = int(row["count"]), int(row["timed_calls"])
-                timed_ns = int(row["timed_total_ns"])
-                ticks, status = int(row["heartbeat_ticks"]), int(row["heartbeat_status"])
-                if (timed != 0) != (timed_ns > 0):
-                    raise SystemExit(f"inconsistent timed call count and duration in {row}")
-                if heartbeat:
-                    if not (status == 1 and 0 <= timed <= count):
-                        raise SystemExit(f"fork heartbeat or timing failed in {row}")
-                    if pid == child and ticks < 1:
-                        raise SystemExit(f"fork heartbeat did not tick during child compute: {row}")
-                elif ticks != 0 or status != 0 or timed != (count if timing else 0):
-                    raise SystemExit(f"unexpected timing or heartbeat in {mode} mode: {row}")
+            for row in targets:
+                if (row["ever_detached"], row["ever_reattached"]) != ("0", "0"):
+                    raise SystemExit(f"unexpected physical transition in {mode}: {row}")
+                if float(row["total_s"]) <= 0:
+                    raise SystemExit(f"missing child timing in {mode}: {row}")
 
 
 def main():

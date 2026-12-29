@@ -571,11 +571,11 @@ peak_gum_module_sync_atfork_child(void)
     /*
      * Never wait in an atfork prepare handler: fork may run from a DSO
      * constructor while its thread owns the loader lock, and the sync worker
-     * may be waiting for that same lock.  The child cannot safely use or tear
-     * down Gum because any of its private locks may have been owned by a
-     * vanished thread at the snapshot.  Fail closed and let process exit
-     * reclaim the inherited mappings.
+     * may be waiting for that same lock.
+     * The parent worker is gone. Leave module discovery inactive and give
+     * the child's CPU controller an independent mutation gate.
      */
+    peak_gum_module_sync_mutation_gate = (pthread_mutex_t) PTHREAD_MUTEX_INITIALIZER;
     __atomic_store_n(&peak_gum_module_sync_forked_child,
                      1,
                      __ATOMIC_RELEASE);
@@ -1783,6 +1783,18 @@ peak_gum_unlock_mspace(gpointer heap)
         __atomic_store_n(peak_gum_mspace_lock(heap), 0, __ATOMIC_RELEASE);
 }
 
+G_GNUC_INTERNAL extern GMutex peak_g__g_thread_gc_lock;
+G_GNUC_INTERNAL extern GQueue peak_g_thread_gc_pending;
+
+static void
+peak_gum_fork_reset_gc(void)
+{
+    /* Neither pending cleanup of other threads nor a GC lock owned by
+     * one of them can be used by the child's first g_thread_self(). */
+    peak_g__g_thread_gc_lock = (GMutex) { 0 };
+    peak_g_thread_gc_pending = (GQueue) G_QUEUE_INIT;
+}
+
 static void
 peak_gum_fork_lock(void)
 {
@@ -1805,14 +1817,6 @@ peak_gum_fork_unlock(void)
 #include "peak_gum_unwind_frames.inc"
 #include "peak_gum_invoke_cfi.inc"
 
-#if defined(__linux__) && !defined(PEAK_GUM_DYNAMIC_TLS)
-/* Only the preload library supplies child accounting. A count-only call
- * needs neither a return trampoline nor an unwind record. */
-__attribute__((weak, visibility("hidden"))) _Bool peak_fork_child_active;
-extern gboolean peak_general_listener_fork_count(GumPeakFastListener *)
-    __attribute__((weak, visibility("hidden")));
-#endif
-
 gboolean PEAK_GUM_FAST_DISPATCH_SECTION
 _gum_function_context_begin_invocation(
     PeakGumFunctionContext17 * function_ctx,
@@ -1832,14 +1836,6 @@ _gum_function_context_begin_invocation(
         }
         return _gum_function_context_begin_invocation_peak_original(
             function_ctx, cpu_context, caller_ret_addr, next_hop);
-    }
-    if (G_UNLIKELY(peak_fork_child_active) && peak_general_listener_fork_count) {
-        GumPeakFastListener * listener =
-            peak_gum_context_fast_listener_for_enter(function_ctx);
-        if (listener != NULL && peak_general_listener_fork_count(listener)) {
-            *next_hop = function_ctx->on_invoke_trampoline;
-            return FALSE;
-        }
     }
 #endif
 #ifdef PEAK_GUM_DYNAMIC_TLS

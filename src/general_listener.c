@@ -421,6 +421,9 @@ extern unsigned int heartbeat_time;
 static gulong peak_detach_count = G_MAXULONG;
 static gboolean peak_detach_count_overridden = FALSE;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef PEAK_HAVE_FORK_PROFILE
+static double fork_start_time;
+#endif
 _Atomic gboolean heartbeat_running = true;
 static pthread_t general_controller_thread;
 static pthread_mutex_t general_controller_wake_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -4808,6 +4811,11 @@ peak_general_controller_thread_main(void* arg)
     int* pause_session_ids = g_new0(int, peak_max_num_threads);
     int* pause_status = g_new0(int, peak_max_num_threads);
 
+    /* Queued loader/JIT work belongs to the process that discovered it. */
+    gboolean drain_providers = TRUE;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    drain_providers = fork_start_time == 0;
+#endif
     general_controller_owner_thread = pthread_self();
     atomic_store(&general_controller_owner_known, TRUE);
 
@@ -4825,7 +4833,7 @@ peak_general_controller_thread_main(void* arg)
             double deadline =
                 peak_second() +
                 ((double)peak_general_controller_shutdown_drain_ms() / 1000.0);
-            while (peak_jit_provider_drain_pending()) {
+            while (drain_providers && peak_jit_provider_drain_pending()) {
                 if (peak_second() >= deadline) {
                     (void)peak_jit_provider_drain_pending_force_not_exec_timeout();
                     break;
@@ -4848,8 +4856,10 @@ peak_general_controller_thread_main(void* arg)
                                                                pause_status);
         pthread_mutex_unlock(&lock);
 
-        dlopen_interceptor_drain_dynamic_attach_queue();
-        peak_jit_provider_drain_pending();
+        if (drain_providers) {
+            dlopen_interceptor_drain_dynamic_attach_queue();
+            peak_jit_provider_drain_pending();
+        }
 
         pthread_mutex_lock(&general_controller_wake_mutex);
         should_run = general_controller_running;
@@ -6850,18 +6860,6 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
     }
 
     PeakGeneralListener* self = PEAKGENERAL_LISTENER(listener);
-#ifdef PEAK_HAVE_FORK_PROFILE
-    /* Gum already supplies per-invocation storage. A child does not need a
-     * parent accounting slot or an entry on the parent's statistics stack. */
-    if (G_UNLIKELY(peak_fork_child_active)) {
-        if (peak_fork_profile_enter(self->hook_id)) {
-            priv->start_time = peak_second();
-            priv->initialized = TRUE;
-        }
-        thread_data.in_callback = FALSE;
-        return;
-    }
-#endif
     peak_general_listener_thread_state_initialize();
     if (G_UNLIKELY(!thread_data.self_mapped_valid)) {
         peak_general_listener_note_dropped_current_thread();
@@ -6907,14 +6905,8 @@ peak_general_listener_on_leave(GumInvocationListener* listener,
     }
     thread_data.in_callback = TRUE;
 #ifdef PEAK_HAVE_FORK_PROFILE
-    if (G_UNLIKELY(peak_fork_child_active)) {
-        if (priv->stack_level != 0)
-            peak_general_listener_abandon_current_invocation(priv, FALSE);
-        else if (listener != NULL)
-            peak_fork_profile_leave(((PeakGeneralListener*)listener)->hook_id,
-                                    (uint64_t)(priv->start_time * 1e9),
-                                    peak_general_listener_monotonic_ns());
-        priv->initialized = FALSE;
+    if (G_UNLIKELY(priv->start_time < fork_start_time)) {
+        peak_general_listener_abandon_current_invocation(priv, FALSE);
         thread_data.in_callback = FALSE;
         return;
     }
@@ -7059,12 +7051,6 @@ peak_general_listener_fast_on_enter(gpointer user_data,
         return GUM_PEAK_FAST_ENTER_SKIP;
     }
 
-#ifdef PEAK_HAVE_FORK_PROFILE
-    /* A timed child entry uses Gum's invocation record, including on the
-     * surviving fork thread. Never acquire a slot from the parent. */
-    if (G_UNLIKELY(peak_fork_child_active))
-        return GUM_PEAK_FAST_ENTER_FALLBACK;
-#endif
     if (G_UNLIKELY(!thread_data.initialized)) {
         return GUM_PEAK_FAST_ENTER_FALLBACK;
     }
@@ -7108,20 +7094,6 @@ peak_general_listener_fast_on_enter(gpointer user_data,
     thread_data.in_callback = FALSE;
     return GUM_PEAK_FAST_ENTER_INVOKE;
 }
-
-#ifdef PEAK_HAVE_FORK_PROFILE
-__attribute__((visibility("hidden"))) gboolean
-peak_general_listener_fork_count(GumPeakFastListener* listener)
-{
-    if (listener->on_enter != peak_general_listener_fast_on_enter)
-        return FALSE;
-    if (thread_data.in_callback || thread_data.fast_ignore_level != 0 ||
-        pthread_listener_current_thread_excluded())
-        return TRUE;
-    PeakGeneralListener* self = listener->user_data;
-    return peak_fork_profile_try_count(self->hook_id);
-}
-#endif
 
 #if GUM_PEAK_FAST_LISTENER_VERSION >= 9
 static gpointer
@@ -7198,8 +7170,8 @@ peak_general_listener_fast_on_leave(gpointer user_data,
                               memory_order_acquire)) {
         guint64 end_ns = peak_general_listener_monotonic_ns();
 #ifdef PEAK_HAVE_FORK_PROFILE
-        if (G_UNLIKELY(peak_fork_child_active)) {
-            /* Only a call entered before fork can have a direct frame. */
+        if (G_UNLIKELY(entry.start_ns == 0)) {
+            /* A frame entered before fork retains its return address only. */
             goto release_frame;
         }
 #endif
@@ -8789,12 +8761,93 @@ peak_general_listener_attach()
     }
     g_free(startup_resolutions);
     g_free(startup_direct);
-#ifdef PEAK_HAVE_FORK_PROFILE
-    peak_fork_profile_init(peak_hook_address_count, peak_hook_strings,
-                           enable_global_heartbeat || enable_per_target_heartbeat ? heartbeat_time : 0,
-                           global_target_ratio, peak_general_overhead);
-#endif
 }
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+/* Freeze publication and patch transactions together. Callback counters
+ * remain live in the parent and are never imported into the child's report. */
+bool peak_general_listener_prepare_fork(void)
+{
+    /* An internal helper can be forked by the caller draining requests
+     * while it already owns the listener lock. */
+    if (thread_data.fast_ignore_level != 0)
+        return false;
+    pthread_mutex_lock(&lock);
+    return true;
+}
+
+void peak_general_listener_parent_after_fork(void)
+{
+    pthread_mutex_unlock(&lock);
+}
+
+bool peak_general_listener_after_fork(void)
+{
+    lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    general_controller_wake_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    detach_trace_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    heartbeat_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    heartbeat_cond = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
+    general_controller_thread_started = general_controller_running = FALSE;
+    atomic_store(&general_controller_owner_known, FALSE);
+    atomic_store(&general_controller_wake_sequence, 0);
+    atomic_store(&peak_general_listener_dropped_calls, 0);
+    atomic_store(&peak_general_listener_dropped_threads, 0);
+    general_controller_thread = (pthread_t)0;
+    peak_general_controller_batch_cursor = 0;
+    peak_general_controller_next_batch_id = 1;
+    fork_start_time = peak_main_time;
+    bool detached = false;
+    for (size_t i = 0; i < peak_hook_address_count; i++) {
+        PeakGeneralListener* listener = (PeakGeneralListener*)array_listener[i];
+        if (listener == NULL)
+            continue;
+        if (listener->fast_active != NULL &&
+            madvise(listener->fast_active, listener->fast_stats_mapping_size, MADV_DONTNEED) != 0)
+            memset(listener->fast_active, 0, listener->fast_stats_mapping_size);
+        if (listener->checkpoint_shadow != NULL &&
+            madvise(listener->checkpoint_shadow, listener->checkpoint_shadow_mapping_size, MADV_DONTNEED) != 0)
+            memset(listener->checkpoint_shadow, 0, listener->checkpoint_shadow_mapping_size);
+        atomic_store_explicit(&listener->calls_seen, 0, memory_order_relaxed);
+        atomic_store_explicit(&listener->fast_lifetime_abandoners, 0, memory_order_relaxed);
+        listener->retired_num_calls = listener->retired_thread_count = 0;
+        listener->retired_total_time = listener->retired_exclusive_time = 0;
+        listener->retired_max_total_time = listener->retired_min_total_time = 0;
+        listener->retired_max_time = listener->retired_min_time = 0;
+        array_listener_detached[i] = array_listener_reattached[i] = array_listener_revisited[i] = FALSE;
+        peak_hook_last_detach_time[i] = peak_hook_detach_profile_seconds[i] = 0;
+        peak_hook_cached_sample_valid[i] = peak_hook_reattach_request_calls_valid[i] = FALSE;
+        peak_general_controller_reset_retry_unlocked(i);
+        PeakHookState state = peak_hook_states[i];
+        if (state == PEAK_HOOK_DETACH_REQUESTED) state = PEAK_HOOK_ATTACHED;
+        if (state == PEAK_HOOK_REATTACH_REQUESTED) state = PEAK_HOOK_DETACHED;
+        peak_general_controller_set_state_unlocked(i, state);
+        if (state == PEAK_HOOK_DETACHED) {
+            detached |= peak_general_listener_request_reattach_unlocked(i);
+        }
+    }
+    /* Only this stack survives fork. Preserve its return trampoline leases
+     * but exclude intervals that started in a different process. */
+    if (thread_data.initialized) {
+        thread_data.self_mapped_valid = pthread_listener_current_thread_slot(&thread_data.self_mapped_id);
+        thread_data.dropped_thread_noted = FALSE;
+        for (gulong i = 0; i < thread_data.level; i++) {
+            PeakGeneralInvocationEntry* entry = &thread_data.entries[i];
+            if (entry->fast_dispatch && thread_data.self_mapped_valid) {
+                peak_general_listener_fast_active_add(entry->listener, thread_data.self_mapped_id);
+                entry->start_ns = 0;
+            }
+        }
+    }
+    return detached;
+}
+
+void peak_general_listener_child_trace(void)
+{
+    if (peak_controller_trace_enabled)
+        peak_controller_trace_path = g_strdup_printf("%s.%ld", g_getenv("PEAK_DETACH_TRACE_PATH"), (long)getpid());
+}
+#endif
 
 /* Checkpoint and report snapshot capture. */
 #ifdef PEAK_ENABLE_TEST_HOOKS

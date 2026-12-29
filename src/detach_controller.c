@@ -676,7 +676,14 @@ peak_detach_controller_atfork_child(void)
     /* The child abandons the parent's mutation transaction. Receipt and tagged
      * frame cleanup below still preserve the surviving caller's reader debt. */
     signal_forward_effect_started = FALSE;
-    memset(physical_patch_records, 0, sizeof(physical_patch_records));
+    /* The child inherits the actual entry bytes and their restoration
+     * recipes together. Only process-specific stop costs start anew. */
+    last_stop_window_us = 0.0;
+    atomic_store_explicit(&peak_detach_accounting_sequence, 0, memory_order_relaxed);
+    atomic_store_explicit(&peak_detach_accounting_completed_stop_window_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&peak_detach_accounting_failed_stop_window_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&peak_detach_accounting_stop_window_wall_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&peak_detach_mpi_process, 0, memory_order_relaxed);
     peak_detach_controller_signal_receipts_after_fork_child();
     peak_detach_controller_signal_slots_after_fork_child();
     peak_detach_controller_init_mutation_guard();
@@ -686,6 +693,17 @@ peak_detach_controller_atfork_child(void)
 static void
 peak_detach_controller_register_atfork(void)
 {
+#if defined(__GLIBC__) && !defined(PEAK_ATTACH_RUNTIME)
+    /* Preload orders the listener lock before this mutation guard. */
+    extern void peak_register_controller_fork(void (*)(void), void (*)(void), void (*)(void))
+        __attribute__((weak, visibility("hidden")));
+    if (peak_register_controller_fork != NULL) {
+        peak_register_controller_fork(peak_detach_controller_atfork_prepare,
+                                      peak_detach_controller_atfork_parent,
+                                      peak_detach_controller_atfork_child);
+        return;
+    }
+#endif
     (void)pthread_atfork(peak_detach_controller_atfork_prepare,
                          peak_detach_controller_atfork_parent,
                          peak_detach_controller_atfork_child);

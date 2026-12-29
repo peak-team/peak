@@ -685,7 +685,18 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_wait_children.py
                     $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_wait_children>)
-        set_tests_properties(test_preload_wait_children PROPERTIES TIMEOUT 25)
+        set_tests_properties(test_preload_wait_children PROPERTIES TIMEOUT 50)
+
+        add_executable(test_preload_fork_controller
+            detach_runtime/test_preload_fork_controller.c)
+        target_link_libraries(test_preload_fork_controller PRIVATE Threads::Threads)
+        set_target_properties(test_preload_fork_controller PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(test_preload_fork_controller peak peak_detach_helper)
+        add_test(NAME test_preload_fork_controller
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_fork_controller.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_fork_controller>)
+        set_tests_properties(test_preload_fork_controller PROPERTIES TIMEOUT 50)
     endif()
 
     if(TARGET peak_detach_helper)

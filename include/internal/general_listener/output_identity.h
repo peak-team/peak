@@ -5,6 +5,8 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
 
 /* Capture the process session before any MPI initialization can occur. */
 void peak_output_identity_initialize(void);
@@ -14,6 +16,11 @@ void peak_output_identity_initialize(void);
 const char* peak_output_identity_fork_directory(void);
 void peak_output_identity_note_fork_parent(void);
 bool peak_output_identity_has_fork_children(void);
+/* Called on the surviving thread during fork, before child profiling starts. */
+void peak_output_identity_after_fork(pid_t parent_pid, pid_t child_pid,
+                                      uint64_t started_ns);
+bool peak_output_identity_is_fork_child(void);
+bool peak_output_identity_fork_path(char* out, size_t out_size);
 
 /* Create missing parent directories for an explicitly selected template. */
 bool peak_output_identity_make_parent(const char* path);
