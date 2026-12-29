@@ -306,6 +306,9 @@ peak_pthread_start(void* data)
     void* ret = NULL;
     PeakPthreadStartHandshakeState handshake_state;
     struct timespec wait_started;
+    /* The handshake can call instrumented libc functions before the slot
+     * exists. Keep profiler bootstrap calls from caching an invalid slot. */
+    pthread_thread_excluded = TRUE;
     gboolean wait_clock_available =
         clock_gettime(CLOCK_MONOTONIC, &wait_started) == 0;
 
@@ -320,13 +323,9 @@ peak_pthread_start(void* data)
     if (!context->skip_tracking &&
         handshake_state == PEAK_PTHREAD_START_READY) {
         if (context->tracked) {
-            if (!pthread_listener_publish_current_slot(context->slot,
-                                                        context->generation)) {
-                /* This is a user thread, not a PEAK helper.  Leave its slot
-                 * identity invalid so callbacks are explicitly counted as
-                 * dropped rather than silently excluded. */
-                pthread_thread_excluded = FALSE;
-            } else if (tid_mapping_initialized) {
+            if (pthread_listener_publish_current_slot(context->slot,
+                                                       context->generation) &&
+                tid_mapping_initialized) {
                 PeakPthreadSlotToken token = {
                     .slot = context->slot,
                     .generation = context->generation,
@@ -337,12 +336,13 @@ peak_pthread_start(void* data)
                     pthread_listener_current_kernel_tid());
             }
         }
-    } else {
-        pthread_thread_excluded = TRUE;
     }
     (void)peak_signal_policy_unblock_reserved_for_current_thread();
 
     peak_detach_controller_wait_for_mutation_window();
+    /* Missing slots on user threads still produce dropped-call diagnostics. */
+    pthread_thread_excluded =
+        context->skip_tracking || handshake_state != PEAK_PTHREAD_START_READY;
     ret = start_routine(start_arg);
     pthread_cleanup_pop(1);
 
