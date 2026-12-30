@@ -21,11 +21,10 @@ use the strict in-process signal backend when supported. An external helper
 would be a child of the application until teardown. A program that calls
 `wait()` until `ECHILD` could then block before teardown can start.
 
-If initial signal reservation or handler installation fails, auto mode can
-use the helper outside MPI when system policy permits. This choice precedes
-any stop. Subsequent handler loss or a failed signal stop cannot trigger a
-switch to the helper. Force `PEAK_DETACH_BACKEND=signal` if the application
-must never have a helper child.
+When the default signal backend cannot initialize, PEAK refuses guarded
+physical mutation. It does not create an implicit helper child, which would
+change the application's `wait()` behavior. Subsequent handler loss or a
+failed signal stop also fails closed.
 
 Setting `PEAK_DETACH_HELPER` to a nonempty executable path keeps helper-first
 auto selection, except when MPI is present or Linux `ptrace_scope` blocks

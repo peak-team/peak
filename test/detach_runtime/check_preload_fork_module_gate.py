@@ -1,4 +1,4 @@
-"""Check that constructor fork allows pending physical detach to resume."""
+"""Check detach recovery and expiry while constructor fork holds the module gate."""
 
 import csv
 import os
@@ -15,20 +15,24 @@ def get_target(path):
                     if row["function"] == "peak_fork_module_gate_target")
 
 
-def main():
-    library, probe, constructor = map(lambda p: str(Path(p).resolve()), sys.argv[1:])
+def check(library, probe, constructor, pending_age_ms, expect_detach):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("PEAK_") and key not in ("LD_AUDIT", "LD_PRELOAD")}
     env.update(
         LD_PRELOAD=library,
         PEAK_TARGET="peak_fork_module_gate_target",
-        PEAK_DETACH_COUNT="128",
+        PEAK_DETACH_COUNT="128" if expect_detach else "0",
         PEAK_HEARTBEAT_INTERVAL="0",
         PEAK_DETACH_BACKEND="signal",
+        PEAK_CONTROLLER_MAX_PENDING_AGE_MS=str(pending_age_ms),
+        PEAK_DETACH_TRACE_PATH="control.trace",
         PEAK_STATSLOG_TEMPLATE="parent.csv",
     )
     with tempfile.TemporaryDirectory() as directory:
-        with subprocess.Popen([probe, constructor], env=env, cwd=directory, text=True,
+        command = [probe, constructor]
+        if not expect_detach:
+            command.append("expire")
+        with subprocess.Popen(command, env=env, cwd=directory, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               start_new_session=True) as process:
             try:
@@ -47,8 +51,21 @@ def main():
         parent = get_target(root / "parent.csv")
         child, = root.rglob("fork-*.csv")
         assert parent["count"] == "1024", parent
-        assert parent["ever_detached"] == "1", parent
+        assert parent["ever_detached"] == str(int(expect_detach)), parent
         assert get_target(child)["count"] == "1", child
+        with (root / "control.trace").open(newline="", encoding="utf-8") as stream:
+            abandoned = [row for row in csv.reader(stream) if row[4] == "retry-abandoned"]
+        if expect_detach:
+            assert not abandoned, abandoned
+        else:
+            row, = abandoned
+            assert row[13:17] == ["pending-expired-before-prepare", "0", "0x0", "0x0"], row
+
+
+def main():
+    library, probe, constructor = map(lambda p: str(Path(p).resolve()), sys.argv[1:])
+    check(library, probe, constructor, 30000, True)
+    check(library, probe, constructor, 100, False)
 
 
 if __name__ == "__main__":

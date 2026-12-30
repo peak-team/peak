@@ -211,11 +211,11 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND TARGET peak_detach_helper)
       SKIP_RETURN_CODE 77
   )
 
-  add_test(NAME test_detach_controller_auto_unavailable_signal
+  add_test(NAME test_detach_controller_auto_unavailable_signal_explicit_helper
     COMMAND test_detach_controller strict-helper-empty)
-  set_tests_properties(test_detach_controller_auto_unavailable_signal
+  set_tests_properties(test_detach_controller_auto_unavailable_signal_explicit_helper
     PROPERTIES
-      ENVIRONMENT "PEAK_DETACH_BACKEND=auto;PEAK_DETACH_HELPER=;PEAK_DETACH_SIGNAL=invalid;PEAK_TEST_PTRACE_SCOPE=0"
+      ENVIRONMENT "PEAK_DETACH_BACKEND=auto;PEAK_DETACH_HELPER=$<TARGET_FILE:peak_detach_helper>;PEAK_DETACH_SIGNAL=invalid;PEAK_TEST_PTRACE_SCOPE=0"
       SKIP_RETURN_CODE 77)
 
   add_test(NAME test_detach_controller_strict_helper_stale_caller

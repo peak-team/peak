@@ -1125,15 +1125,16 @@ peak_general_controller_trace_mutation_detail(size_t hook_id,
                                               unsigned int batch_size,
                                               double stop_window_us,
                                               unsigned int batch_id,
-                                              PeakDetachStatus last_retry_status)
+                                              PeakDetachStatus last_retry_status,
+                                              const char* failure_reason_override)
 {
     const char* path = peak_controller_trace_path;
-    const PeakDetachFailureDetail* failure_detail =
-        peak_detach_controller_last_failure_detail();
-    const char* failure_reason =
-        failure_detail != NULL && failure_detail->reason != NULL
-            ? failure_detail->reason
-            : "none";
+    const PeakDetachFailureDetail* failure_detail = failure_reason_override == NULL
+        ? peak_detach_controller_last_failure_detail() : NULL;
+    const char* failure_reason = failure_reason_override != NULL
+        ? failure_reason_override
+        : (failure_detail != NULL && failure_detail->reason != NULL
+            ? failure_detail->reason : "none");
     PeakHookRequestSource request_source = PEAK_HOOK_REQUEST_SOURCE_NONE;
     gulong request_calls = 0;
     double request_ratio = 0.0;
@@ -1262,7 +1263,8 @@ peak_general_controller_trace_mutation(size_t hook_id,
                                                   hook_id < peak_hook_address_count &&
                                                           peak_hook_last_retry_status != NULL
                                                       ? peak_hook_last_retry_status[hook_id]
-                                                      : PEAK_DETACH_STATUS_SAFE);
+                                                      : PEAK_DETACH_STATUS_SAFE,
+                                                  NULL);
 }
 
 static unsigned int
@@ -3672,7 +3674,8 @@ peak_general_controller_finish_hook_mutation(size_t hook_id,
 static gboolean
 peak_general_controller_handle_prepare_failure_unlocked(size_t hook_id,
                                                         PeakHookState stable_state,
-                                                        PeakDetachStatus status)
+                                                        PeakDetachStatus status,
+                                                        gboolean retry_attempted)
 {
     if (peak_general_controller_status_is_retryable(status)) {
         PeakDetachStatus last_retry_status =
@@ -3680,7 +3683,8 @@ peak_general_controller_handle_prepare_failure_unlocked(size_t hook_id,
                 ? peak_hook_last_retry_status[hook_id]
                 : PEAK_DETACH_STATUS_SAFE;
 
-        peak_general_controller_note_retry_unlocked(hook_id, status);
+        if (retry_attempted)
+            peak_general_controller_note_retry_unlocked(hook_id, status);
         if (!peak_general_controller_retry_budget_exceeded_unlocked(
                 hook_id,
                 peak_second())) {
@@ -3718,7 +3722,8 @@ peak_general_controller_handle_prepare_failure_unlocked(size_t hook_id,
             1,
             0.0,
             0,
-            last_retry_status);
+            last_retry_status,
+            retry_attempted ? NULL : "pending-expired-before-prepare");
         peak_general_controller_reset_retry_unlocked(hook_id);
         peak_general_controller_set_state_unlocked(hook_id, stable_state);
         return FALSE;
@@ -3727,6 +3732,19 @@ peak_general_controller_handle_prepare_failure_unlocked(size_t hook_id,
     peak_general_controller_reset_retry_unlocked(hook_id);
     peak_general_controller_set_state_unlocked(hook_id, stable_state);
     return FALSE;
+}
+
+static gboolean
+peak_general_controller_pending_ready_unlocked(size_t hook_id, double now)
+{
+    /* Gate contention can defer pending work without a prepare failure. */
+    if (peak_general_controller_retry_budget_exceeded_unlocked(hook_id, now)) {
+        PeakHookState stable_state = peak_hook_states[hook_id] == PEAK_HOOK_DETACH_REQUESTED
+            ? PEAK_HOOK_ATTACHED : PEAK_HOOK_DETACHED;
+        return peak_general_controller_handle_prepare_failure_unlocked(
+            hook_id, stable_state, PEAK_DETACH_STATUS_TIMEOUT, FALSE);
+    }
+    return peak_general_controller_retry_ready_unlocked(hook_id, now);
 }
 
 static gboolean peak_general_controller_detach_if_requested_unlocked(
@@ -3758,7 +3776,7 @@ static gboolean peak_general_controller_detach_if_requested_unlocked(
                                                            &prepare_status)) {
             peak_general_controller_handle_prepare_failure_unlocked(hook_id,
                                                                     PEAK_HOOK_ATTACHED,
-                                                                    prepare_status);
+                                                                    prepare_status, TRUE);
             return FALSE;
         }
     }
@@ -3889,7 +3907,8 @@ static gboolean peak_general_controller_detach_if_requested_unlocked(
             1,
             peak_detach_controller_last_stop_window_us(),
             0,
-            last_retry_status);
+            last_retry_status,
+            NULL);
     }
     peak_general_controller_reset_retry_unlocked(hook_id);
     return TRUE;
@@ -3924,7 +3943,7 @@ static gboolean peak_general_controller_reattach_if_requested_unlocked(
                                                            &prepare_status)) {
             peak_general_controller_handle_prepare_failure_unlocked(hook_id,
                                                                     PEAK_HOOK_DETACHED,
-                                                                    prepare_status);
+                                                                    prepare_status, TRUE);
             return FALSE;
         }
     }
@@ -4058,7 +4077,8 @@ static gboolean peak_general_controller_reattach_if_requested_unlocked(
             1,
             peak_detach_controller_last_stop_window_us(),
             0,
-            last_retry_status);
+            last_retry_status,
+            NULL);
     }
     peak_general_controller_reset_retry_unlocked(hook_id);
     return TRUE;
@@ -4352,7 +4372,7 @@ peak_general_controller_collect_batch_unlocked(
              peak_hook_states[i] != PEAK_HOOK_REATTACH_REQUESTED)) {
             continue;
         }
-        if (!peak_general_controller_retry_ready_unlocked(i, now)) {
+        if (!peak_general_controller_pending_ready_unlocked(i, now)) {
             continue;
         }
         if (!peak_general_hook_is_published_unlocked(i)) {
@@ -4536,7 +4556,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
                     (unsigned int)candidate_count,
                     stop_window_us,
                     batch_id,
-                    candidates[i].last_retry_status);
+                    candidates[i].last_retry_status,
+                    NULL);
                 peak_general_controller_reset_retry_unlocked(candidates[i].hook_id);
                 continue;
             }
@@ -4558,7 +4579,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
                     (unsigned int)candidate_count,
                     stop_window_us,
                     batch_id,
-                    candidates[i].last_retry_status);
+                    candidates[i].last_retry_status,
+                    NULL);
                 peak_general_controller_reset_retry_unlocked(candidates[i].hook_id);
                 peak_general_controller_set_state_unlocked(candidates[i].hook_id,
                                                            PEAK_HOOK_DETACHED);
@@ -4583,7 +4605,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
                 (unsigned int)candidate_count,
                 stop_window_us,
                 batch_id,
-                candidates[i].last_retry_status);
+                candidates[i].last_retry_status,
+                NULL);
             peak_general_controller_reset_retry_unlocked(candidates[i].hook_id);
         }
     } else {
@@ -4600,7 +4623,7 @@ peak_general_controller_process_pending_batch_unlocked(void)
         peak_general_controller_handle_prepare_failure_unlocked(
             hook_id,
             candidates[i].stable_state,
-            results[i].status);
+            results[i].status, TRUE);
         peak_general_controller_trace_mutation_detail(
             hook_id,
             candidates[i].operation,
@@ -4614,7 +4637,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
             batch_id,
             peak_hook_last_retry_status != NULL
                 ? peak_hook_last_retry_status[hook_id]
-                : PEAK_DETACH_STATUS_SAFE);
+                : PEAK_DETACH_STATUS_SAFE,
+            NULL);
     }
 
     return prepared_count > 0;
@@ -4717,7 +4741,7 @@ peak_general_controller_process_pending_unlocked(pthread_t controller_tid,
              peak_hook_states[i] != PEAK_HOOK_REATTACH_REQUESTED)) {
             continue;
         }
-        if (!peak_general_controller_retry_ready_unlocked(i, now)) {
+        if (!peak_general_controller_pending_ready_unlocked(i, now)) {
             continue;
         }
 

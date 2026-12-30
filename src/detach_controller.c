@@ -93,7 +93,7 @@ static gboolean peak_detach_controller_signal_backend_supported(void);
 static pthread_once_t backend_configuration_initialized = PTHREAD_ONCE_INIT;
 static PeakDetachRequestedBackend configured_requested_backend =
     PEAK_DETACH_REQUESTED_BACKEND_AUTO;
-static gboolean configured_auto_prefer_signal = FALSE;
+static gboolean configured_auto_signal_only = FALSE;
 static gboolean configured_auto_ptrace_requires_signal = FALSE;
 static long configured_auto_ptrace_scope = -1;
 
@@ -823,13 +823,13 @@ peak_detach_controller_init_backend_configuration_once(void)
         }
     }
 
-#ifndef PEAK_ATTACH_RUNTIME
-    if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
-        peak_detach_controller_signal_backend_supported()) {
+#if !defined(PEAK_ATTACH_RUNTIME) && defined(__linux__) && \
+    (defined(__x86_64__) || defined(__amd64__) || defined(__aarch64__))
+    if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO) {
         const char* helper_path = g_getenv("PEAK_DETACH_HELPER");
 
         /* A persistent helper would keep the application's wait-all loop open. */
-        configured_auto_prefer_signal =
+        configured_auto_signal_only =
             helper_path == NULL || helper_path[0] == '\0';
     }
 #endif
@@ -913,14 +913,10 @@ peak_detach_controller_auto_should_use_signal_backend(void)
         return TRUE;
     }
 
-    if (!configured_auto_prefer_signal)
-        return FALSE;
-
-    /* Only an initial setup failure may select the helper. A later loss of
-     * the handler, contamination or a failed stop must still fail closed. */
-    (void)pthread_once(&signal_backend_initialized,
-                       peak_detach_controller_init_signal_backend_once);
-    return peak_detach_controller_signal_backend_signum_load() != 0;
+    /* An implicit helper would change the application's waitpid(-1) behavior,
+     * even if the signal backend could not initialize. The caller checks
+     * signal availability before opening a stop window. */
+    return configured_auto_signal_only;
 }
 
 static gboolean
@@ -5695,8 +5691,7 @@ peak_detach_controller_warmup_backend(void)
     }
     if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO) {
         peak_detach_controller_lock_mutation_guard();
-        gboolean use_signal = configured_auto_prefer_signal ||
-            peak_detach_controller_auto_should_use_signal_backend();
+        gboolean use_signal = peak_detach_controller_auto_should_use_signal_backend();
         peak_detach_controller_unlock_mutation_guard();
         if (use_signal)
             return;

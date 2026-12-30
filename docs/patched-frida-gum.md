@@ -102,9 +102,10 @@ cmake -S . -B build-patched-gum \
 Selecting `patched-devkit` fails configuration unless the selected headers and
 `libfrida-gum.a` expose the current revision query, native entry-range classifier, and a linkable
 PEAK PC-classification API. Linux x86-64 and Arm64 also require unwind
-frame revision 7 and deferred module-sync revision 6 for fork-safe thread
+frame revision 8 and deferred module-sync revision 6 for fork-safe thread
 cleanup and module mutation. Unwind frame revision 7 clears Gum context
-when glibc reuses a vanished thread's stack in a fork child.
+when glibc reuses a vanished thread's stack in a fork child. Revision 8
+protects embedded GLib slice initialization and slab locks across fork.
 Rebuild the header and archive together when
 upgrading from an older revision.
 On Linux x86_64,
@@ -225,8 +226,9 @@ forces the external ptrace helper,
 `PEAK_DETACH_BACKEND=signal` forces the in-process strict signal backend, and
 plain unset/`strict`/`auto` selects the in-process signal backend by default
 for Linux x86_64 and Arm64 preload. This avoids adding a persistent child to
-applications that wait for all children when signal setup succeeds. Initial
-signal setup failure can select the helper outside MPI if permitted.
+applications that wait for all children when signal setup succeeds. If default
+signal setup fails, PEAK refuses guarded physical mutation without
+creating an implicit helper child.
 A custom `PEAK_DETACH_HELPER` path
 opts into helper-first auto selection outside MPI when `ptrace_scope` permits.
 Live attach requires the external helper.

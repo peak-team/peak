@@ -21,6 +21,7 @@ run_constructor(void)
 
 static void (*begin_mutation)(void);
 static void (*end_mutation)(void);
+static int (*request_detach)(size_t);
 static atomic_bool gate_held;
 static pthread_t lookup_worker;
 
@@ -58,6 +59,10 @@ fork_in_constructor(void)
      * request pending while we hold the loader lock and call fork. */
     for (unsigned i = 0; i < 1024; ++i)
         peak_fork_module_gate_target();
+    /* For the expiry case, publish synchronously so the pending age starts
+     * before this delay, regardless of when the controller is scheduled. */
+    if (request_detach != NULL && !request_detach(0))
+        abort();
     usleep(300000);
 
     pid_t child = fork();
@@ -77,8 +82,13 @@ main(int argc, char** argv)
 {
     begin_mutation = dlsym(RTLD_DEFAULT, "gum_interceptor_peak_begin_module_mutation");
     end_mutation = dlsym(RTLD_DEFAULT, "gum_interceptor_peak_end_module_mutation");
-    if (argc != 2 || begin_mutation == NULL || end_mutation == NULL)
+    if ((argc != 2 && argc != 3) || begin_mutation == NULL || end_mutation == NULL)
         return 1;
+    if (argc == 3) {
+        request_detach = dlsym(RTLD_DEFAULT, "peak_general_listener_request_detach");
+        if (request_detach == NULL)
+            return 1;
+    }
     void* module = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (module == NULL || pthread_join(lookup_worker, NULL) != 0)
         return 1;

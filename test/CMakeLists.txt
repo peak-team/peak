@@ -699,6 +699,12 @@ if(BUILD_TESTING)
                     ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_wait_children.py
                     $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_wait_children>)
         set_tests_properties(test_preload_wait_children PROPERTIES TIMEOUT 50)
+        add_test(NAME test_preload_wait_children_signal_init_failure
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_wait_children.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_wait_children>
+                    --fail-signal-init)
+        set_tests_properties(test_preload_wait_children_signal_init_failure PROPERTIES TIMEOUT 15)
 
         add_executable(test_preload_fork_controller
             detach_runtime/test_preload_fork_controller.c)
@@ -746,7 +752,7 @@ if(BUILD_TESTING)
                     ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_fork_module_gate.py
                     $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_fork_module_gate>
                     $<TARGET_FILE:test_preload_fork_module_gate_dso>)
-        set_tests_properties(test_preload_fork_module_gate PROPERTIES TIMEOUT 14)
+        set_tests_properties(test_preload_fork_module_gate PROPERTIES TIMEOUT 20)
     endif()
 
     if(TARGET peak_detach_helper)

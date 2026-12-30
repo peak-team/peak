@@ -21,6 +21,10 @@
 #include <sys/syscall.h>
 #endif
 #include <time.h>
+#ifdef PEAK_HAVE_FORK_PROFILE
+#include "internal/exec_raw_syscall.h"
+#include <linux/futex.h>
+#endif
 
 #define PEAK_PTHREAD_START_HANDSHAKE_TIMEOUT_MS_ENV \
     "PEAK_PTHREAD_START_HANDSHAKE_TIMEOUT_MS"
@@ -181,8 +185,41 @@ typedef struct {
     size_t slot;
     uint64_t generation;
     _Atomic int handshake_state;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    _Atomic int helper_started;
+#endif
     _Atomic unsigned int references;
 } PeakPthreadStartContext;
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && sizeof(_Atomic int) == 4 &&
+               _Alignof(_Atomic int) >= 4,
+               "helper startup futex requires a lock-free aligned 32-bit word");
+
+static void
+peak_pthread_wait_for_helper_start(PeakPthreadStartContext* context)
+{
+    /* glibc temporarily blocks signals in a newborn task. Wait for the
+     * helper to restore its mask before returning to application startup. */
+    int saved_errno = errno;
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) == 0) {
+        deadline.tv_nsec += 100000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_nsec -= 1000000000L;
+            deadline.tv_sec++;
+        }
+        while (atomic_load_explicit(&context->helper_started, memory_order_acquire) == 0) {
+            if (peak_exec_raw_syscall6(SYS_futex, (long)&context->helper_started,
+                                      FUTEX_WAIT_BITSET_PRIVATE, 0, (long)&deadline,
+                                      0, FUTEX_BITSET_MATCH_ANY) < 0 &&
+                errno != EINTR && errno != EAGAIN)
+                break;
+        }
+    }
+    errno = saved_errno;
+}
+#endif
 
 static pid_t
 pthread_listener_current_kernel_tid(void)
@@ -364,6 +401,13 @@ peak_pthread_start(void* data)
         }
     }
     (void)peak_signal_policy_unblock_reserved_for_current_thread();
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (context->skip_tracking) {
+        atomic_store_explicit(&context->helper_started, 1, memory_order_release);
+        (void)peak_exec_raw_syscall6(SYS_futex, (long)&context->helper_started,
+                                     FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
+    }
+#endif
 
     peak_detach_controller_wait_for_mutation_window();
     /* Missing slots on user threads still produce dropped-call diagnostics. */
@@ -489,6 +533,10 @@ pthread_listener_on_enter(GumInvocationListener* listener,
     atomic_init(&start_context->handshake_state,
                 PEAK_PTHREAD_START_PENDING);
     atomic_init(&start_context->references, 2);
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (start_context->skip_tracking)
+        atomic_init(&start_context->helper_started, 0);
+#endif
     pthread_next_create_is_helper = FALSE;
     thread_state->start_context = start_context;
     gum_invocation_context_replace_nth_argument(ic, 2, (gpointer)peak_pthread_start);
@@ -562,6 +610,10 @@ pthread_listener_on_leave(GumInvocationListener* listener,
                     true);
                 context->tracked = FALSE;
             }
+#ifdef PEAK_HAVE_FORK_PROFILE
+            if (context->skip_tracking)
+                peak_pthread_wait_for_helper_start(context);
+#endif
             peak_pthread_start_context_release(context);
             thread_state->start_context = NULL;
         }

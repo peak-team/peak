@@ -17,7 +17,7 @@ DIRECTORY_KEY = "PEAK_FORK_REPORT_DIRECTORY="
 CHILD_REPORT_KEY = "PEAK_FORK_CHILD_REPORT="
 
 
-def check_case(library, executable, mode, *, max_threads=64):
+def check_case(library, executable, mode, *, max_threads=64, fail_signal_init=False):
     direct_children = {"churn": ("churn_child_pid", 8, 2),
                        "earlier-prepare": ("earlier_child_pid", 1, 2)}
     thread_exit_cases = {"thread-return": {WAIT_TARGET: 2},
@@ -52,6 +52,13 @@ def check_case(library, executable, mode, *, max_threads=64):
         env["PEAK_OUTPUT_ALLOW_OVERWRITE"] = "1"
     if heartbeat:
         env["PEAK_STATSLOG_TEMPLATE"] = "nested/fixed.csv"
+    if fail_signal_init:
+        # Leave helper selection implicit. A valid executable is installed
+        # beside the library in the build tree.
+        helper = Path(library).with_name("peak_detach_helper")
+        if not os.access(helper, os.X_OK):
+            raise SystemExit(f"expected executable default helper at {helper}")
+        env.update(PEAK_DETACH_SIGNAL="invalid", PEAK_TEST_PTRACE_SCOPE="0")
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -67,6 +74,10 @@ def check_case(library, executable, mode, *, max_threads=64):
             raise SystemExit(
                 f"{mode}: preloaded wait probe exited with status {process.returncode}\n{output}"
             )
+        if fail_signal_init:
+            # This case exercises ECHILD. Startup can refuse to install
+            # the hooks if another thread needs to be stopped safely.
+            return
 
         parent_reports = (list(root.glob("nested/fixed.csv")) if heartbeat else
                           list(root.glob("peak_statslog*.csv")))
@@ -168,7 +179,10 @@ def check_case(library, executable, mode, *, max_threads=64):
 
 
 def main():
-    library, executable = (str(Path(path).resolve()) for path in sys.argv[1:])
+    library, executable = (str(Path(path).resolve()) for path in sys.argv[1:3])
+    if sys.argv[3:] == ["--fail-signal-init"]:
+        check_case(library, executable, "warm", fail_signal_init=True)
+        return
     failures = []
     for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit", "signal-exit",
                  "signal-exit-stalled-report", "live-worker-exit", "churn",
