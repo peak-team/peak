@@ -332,6 +332,10 @@ payload stay intact; ordinary clear and cancellation never reset live pins.
 The fork prepare callback also waits for any in-flight signal reservation to
 finish. The child retains the committed signal and handler, then starts with a
 fresh migration mutex; a vanished parent thread cannot leave that mutex locked.
+Once a signal STOP parks peer threads, task enumeration and mask checks use
+fixed buffers and raw procfs syscalls. Batch workspace disposal waits until
+those threads resume, so a parked peer cannot hold a libc allocator lock that
+the controller needs to release it.
 This changes no application signal API, policy lease, helper backend or fatal
 path. Fixed before-pin and after-pin tests pause a genuine owned handler,
 observe timeout and a later allocation's payload, then qualify real physical

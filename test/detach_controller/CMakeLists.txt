@@ -649,8 +649,9 @@ set_tests_properties(test_detach_controller_invalid_request
 if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
    PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
   target_link_options(test_detach_controller PRIVATE
-    -Wl,--wrap=peak_signal_policy_send_thread_signal)
-  foreach(preflight_case scalar batch clean_scalar clean_batch clean_migration clean_recycled_signal)
+    -Wl,--wrap=peak_signal_policy_send_thread_signal
+    -Wl,--wrap=fopen,--wrap=snprintf,--wrap=malloc,--wrap=calloc,--wrap=free)
+  foreach(preflight_case scalar batch clean_scalar clean_batch clean_migration clean_recycled_signal clean_parked_scalar clean_parked_batch)
     set(preflight_env
       "PEAK_TARGET=strict_helper_target;PEAK_SAFE_DETACH_MODE=signal;PEAK_DETACH_BACKEND=signal;PEAK_DETACH_HELPER=/no/such/peak_detach_helper")
     if(preflight_case MATCHES "batch")
@@ -658,6 +659,9 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
     endif()
     if(preflight_case MATCHES "clean")
       list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_CLEAN=1")
+    endif()
+    if(preflight_case MATCHES "parked")
+      list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_PARKED_ALLOC=1")
     endif()
     if(preflight_case STREQUAL "clean_migration")
       list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_MIGRATION=1")

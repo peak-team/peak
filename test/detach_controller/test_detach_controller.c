@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -3371,6 +3372,111 @@ static void finish_stop_migration_test(pthread_t migrator);
 static void test_recycle_signal_before_stop(int signum);
 static void test_native_trap_after_stop(void);
 
+/* The test uses a real STOP with a peer created after mask preflight.
+ * Invoke no stdio in the audit failure path while peers may be parked. */
+static _Thread_local bool audit_parked_allocations;
+static _Thread_local bool audit_stop_sent;
+static pthread_t audit_late_thread;
+static bool audit_alloc_churn;
+static atomic_int audit_late_tid;
+static atomic_bool audit_late_sent;
+static atomic_bool audit_late_finished;
+
+extern gboolean peak_detach_controller_test_signal_peers_can_be_parked(void);
+
+static void
+audit_parked_call(const char* message, size_t length)
+{
+    if (audit_parked_allocations && audit_stop_sent &&
+        peak_detach_controller_test_signal_peers_can_be_parked()) {
+        (void)write(STDERR_FILENO, message, length);
+        _exit(EXIT_FAILURE);
+    }
+}
+
+#define AUDIT_PARKED_CALL(name) do { \
+    static const char message[] = "call while peers may be parked: " #name "\n"; \
+    audit_parked_call(message, sizeof(message) - 1); \
+} while (0)
+
+FILE* __real_fopen(const char* path, const char* mode);
+FILE*
+__wrap_fopen(const char* path, const char* mode)
+{
+    AUDIT_PARKED_CALL(fopen);
+    return __real_fopen(path, mode);
+}
+
+int
+__wrap_snprintf(char* output, size_t size, const char* format, ...)
+{
+    AUDIT_PARKED_CALL(snprintf);
+    va_list args;
+    va_start(args, format);
+    int result = vsnprintf(output, size, format, args);
+    va_end(args);
+    return result;
+}
+
+void* __real_malloc(size_t size);
+void*
+__wrap_malloc(size_t size)
+{
+    AUDIT_PARKED_CALL(malloc);
+    return __real_malloc(size);
+}
+
+void* __real_calloc(size_t count, size_t size);
+void*
+__wrap_calloc(size_t count, size_t size)
+{
+    AUDIT_PARKED_CALL(calloc);
+    return __real_calloc(count, size);
+}
+
+void __real_free(void* ptr);
+void
+__wrap_free(void* ptr)
+{
+    if (ptr != NULL)
+        AUDIT_PARKED_CALL(free);
+    __real_free(ptr);
+}
+
+static void*
+audit_late_peer(void* unused)
+{
+    (void)unused;
+    atomic_store(&audit_late_tid, (int)syscall(SYS_gettid));
+    while (!atomic_load(&audit_late_finished)) {
+        if (audit_alloc_churn) {
+            /* Above the malloc tcache limit. Let the local stress run force
+             * a shared glibc arena without adding noise to the regression. */
+            char* buffer = malloc(8192);
+            if (buffer == NULL)
+                _exit(EXIT_FAILURE);
+            *(volatile char*)buffer = 1;
+            free(buffer);
+        } else {
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
+static void
+audit_start_late_peer(void)
+{
+    if (!audit_parked_allocations || atomic_load(&audit_late_tid) != 0)
+        return;
+    if (pthread_create(&audit_late_thread, NULL, audit_late_peer, NULL) != 0)
+        _exit(EXIT_FAILURE);
+    for (unsigned int i = 0; i < 2000 && atomic_load(&audit_late_tid) == 0; i++)
+        usleep(1000);
+    if (atomic_load(&audit_late_tid) == 0)
+        _exit(EXIT_FAILURE);
+}
+
 extern int __real_peak_signal_policy_send_thread_signal(pid_t, int, unsigned long);
 int
 __wrap_peak_signal_policy_send_thread_signal(pid_t tid, int signo,
@@ -3393,6 +3499,11 @@ __wrap_peak_signal_policy_send_thread_signal(pid_t tid, int signo,
     }
     int rc = __real_peak_signal_policy_send_thread_signal(tid, signo, cookie);
     int saved_errno = errno;
+    if (audit_parked_allocations && rc == 0) {
+        audit_stop_sent = true;
+        if (tid == atomic_load(&audit_late_tid))
+            atomic_store(&audit_late_sent, true);
+    }
     supported_observe_send(tid, signo, cookie, rc, saved_errno);
     slot_reuse_observe_send(tid, signo, cookie, rc);
     errno = saved_errno;
@@ -3413,6 +3524,7 @@ peak_test_after_signal_mask_preflight(int epoch)
     supported_after_preflight(epoch);
     receipt_control_after_preflight(epoch);
     test_migration_at_stop_preflight();
+    audit_start_late_peer();
     if (!preflight_inject)
         return;
     preflight_seen_epoch = epoch;
@@ -3612,12 +3724,16 @@ run_signal_preflight_contamination(int batch, int inject)
     if (recycled_signal)
         test_recycle_signal_before_stop(signo);
     preflight_inject = inject;
+    audit_parked_allocations = getenv("PEAK_TEST_PREFLIGHT_PARKED_ALLOC") != NULL;
+    audit_alloc_churn = getenv("PEAK_TEST_PREFLIGHT_ALLOC_CHURN") != NULL;
     for (int operation = 0; operation < (inject ? 1 : 2); operation++) {
         PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
         PeakDetachBatchResult result = {0};
         size_t count = SIZE_MAX;
         atomic_store(&preflight_normal_sends, 0);
         atomic_store(&preflight_tracking, 1);
+        audit_stop_sent = false;
+        atomic_store(&audit_late_sent, false);
         gboolean prepared = batch
             ? peak_detach_controller_prepare_hook_mutation_batch(
                 &request, 1, &result, &count, &status)
@@ -3626,10 +3742,32 @@ run_signal_preflight_contamination(int batch, int inject)
         preflight_inject = 0;
         gboolean held = peak_detach_controller_threads_are_held();
         gboolean physical = peak_detach_controller_current_mutation_uses_physical_patch();
-        const PeakDetachFailureDetail* detail = peak_detach_controller_last_failure_detail();
-        const char* reason = detail != NULL && detail->reason != NULL
-            ? detail->reason : "<none>";
+        const PeakDetachFailureDetail* last_detail = peak_detach_controller_last_failure_detail();
+        PeakDetachFailureDetail detail = last_detail != NULL
+            ? *last_detail : (PeakDetachFailureDetail){0};
+        const char* reason = detail.reason != NULL ? detail.reason : "<none>";
         memcpy(after, (void*)strict_helper_target, length);
+        bool nested_rejected = true;
+        if (prepared && audit_parked_allocations) {
+            PeakDetachBatchResult nested_result = {0};
+            PeakDetachStatus nested_status;
+            size_t nested_count = SIZE_MAX;
+            nested_rejected = !peak_detach_controller_prepare_hook_mutation_batch(
+                &request, 1, &nested_result, &nested_count, &nested_status) &&
+                nested_count == 0 && nested_status == PEAK_DETACH_STATUS_ERROR &&
+                !nested_result.prepared && peak_detach_controller_threads_are_held();
+        }
+        if (prepared) {
+            PeakDetachStatus finish_status;
+            check_true("preflight successful prepare finish",
+                       batch ? peak_detach_controller_finish_hook_mutation_batch(&finish_status)
+                             : peak_detach_controller_finish_hook_mutation(&request, &finish_status));
+        }
+        if (audit_parked_allocations) {
+            check_true("nested batch refused while the first STOP is still held", nested_rejected);
+            check_true("late peer received a real owned STOP in this operation",
+                       atomic_load(&audit_late_sent));
+        }
         preflight_dump_bytes("original", original, length);
         preflight_dump_bytes("active-before", active, length);
         preflight_dump_bytes(operation == 0 ? "after-detach-prepare" :
@@ -3646,13 +3784,12 @@ run_signal_preflight_contamination(int batch, int inject)
                 memcmp(after, active, length) == 0);
         if (inject) {
             fprintf(stderr, "preflight-detail tid=%ld pc=%" PRIuPTR " aux=%" PRIuPTR "\n",
-                    detail != NULL ? detail->tid : -1,
-                    detail != NULL ? detail->pc : 0,
-                    detail != NULL ? detail->aux : 0);
+                    last_detail != NULL ? detail.tid : -1,
+                    detail.pc, detail.aux);
             check_true("contaminated preflight precise failure detail",
-                       detail != NULL && detail->tid == 0 &&
-                       detail->pc == (uintptr_t)signo &&
-                       detail->aux == (uintptr_t)(preflight_unexpected_before + 1));
+                       last_detail != NULL && detail.tid == 0 &&
+                       detail.pc == (uintptr_t)signo &&
+                       detail.aux == (uintptr_t)(preflight_unexpected_before + 1));
             check_true("preflight injection delivered and handler returned",
                        preflight_seen_epoch > 0 && preflight_injection_rc == 0 &&
                        atomic_load(&preflight_handler_returned) &&
@@ -3681,12 +3818,6 @@ run_signal_preflight_contamination(int batch, int inject)
             check_true("clean physical entry bytes",
                        memcmp(after, operation == 0 ? original : active, length) == 0);
         }
-        /* Baseline may already have changed entry bytes and stopped workers.
-         * Always finish before callbacks, diagnostics or ordinary cleanup. */
-        if (prepared)
-            check_true("preflight successful prepare finish",
-                       batch ? peak_detach_controller_finish_hook_mutation_batch(&status)
-                             : peak_detach_controller_finish_hook_mutation(&request, &status));
         memset(&after_diag, 0, sizeof(after_diag));
         check_true("preflight post-prepare Gum diagnostics",
                    gum_interceptor_peak_get_pc_diagnostics(interceptor,
@@ -3705,6 +3836,13 @@ run_signal_preflight_contamination(int batch, int inject)
         check_int("preflight cleanup creation gate open",
                   peak_detach_controller_test_thread_creation_gate_epoch(), 0);
         request.operation = PEAK_DETACH_OPERATION_REATTACH;
+    }
+    if (audit_parked_allocations) {
+        audit_parked_allocations = false;
+        if (atomic_load(&audit_late_tid) > 0) {
+            atomic_store(&audit_late_finished, true);
+            check_int("join the late peer", pthread_join(audit_late_thread, NULL), 0);
+        }
     }
     if (recycled_signal)
         test_native_trap_after_stop();
@@ -5482,6 +5620,7 @@ DIR* __real_opendir(const char* path);
 DIR*
 __wrap_opendir(const char* path)
 {
+    AUDIT_PARKED_CALL(opendir);
     if (fork_migrator && strcmp(path, "/proc/self/task") == 0) {
         atomic_store(&fork_candidate_ready, true);
         (void)wait_for_fork_test_flag(&fork_migration_requested);
