@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
@@ -646,6 +647,7 @@ static bool
 peak_report_formatter_list_fork_reports(FILE* csv, const char* directory)
 {
     char owner[32];
+    const uint64_t owner_started_ns = peak_output_identity_process_started_ns();
     (void)snprintf(owner, sizeof(owner), "%ld", (long)getpid());
     DIR* reports = opendir(directory);
     if (reports == NULL)
@@ -655,11 +657,19 @@ peak_report_formatter_list_fork_reports(FILE* csv, const char* directory)
     struct dirent* entry;
     while (success && (entry = readdir(reports)) != NULL) {
         const char* name = entry->d_name;
-        char parent[11], pid[11];
+        char parent[11], pid[11], started[21];
         int length = 0;
-        if (sscanf(name, "fork-%10[0-9]-%10[0-9]-%*20[0-9].csv%n",
-                   parent, pid, &length) != 2 || length == 0 ||
+        if (sscanf(name, "fork-%10[0-9]-%10[0-9]-%20[0-9].csv%n",
+                   parent, pid, started, &length) != 3 || length == 0 ||
             name[length] != '\0' || strcmp(parent, owner) != 0)
+            continue;
+
+        const int parse_saved_errno = errno;
+        errno = 0;
+        const uintmax_t child_started_ns = strtoumax(started, NULL, 10);
+        const bool valid_start = errno == 0 && child_started_ns <= UINT64_MAX;
+        errno = parse_saved_errno;
+        if (!valid_start || child_started_ns < owner_started_ns)
             continue;
 
         struct stat info;

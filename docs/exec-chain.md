@@ -118,27 +118,28 @@ published at its own report time with one `PEAK_FORK_CHILD_REPORT=<path>`
 metadata row per file. It does not wait for a child to exit. Use the family
 directory to find child reports published later. A child may have no report
 if it has not entered a target or exits directly through a fatal signal,
-kernel termination, or exec. Quiesce worker threads before exit for a complete
-snapshot. Nested children list their own children, so reports identify the
-process tree through parent PID in the filename and metadata links.
+kernel termination, or exec. Nested children list their own children.
+To handle PID reuse, a parent skips files whose monotonic start timestamp
+predates its own start, even if the parent PID matches.
 
 Returning from `main` or calling `exit` writes the report after application
 exit handlers have run. When the last application thread returns from its
 start routine or calls `pthread_exit`, the controller uses procfs to confirm
 thread exit so it can include timing from all application threads in the final
-report. If procfs is unavailable, the controller shuts down with atomic call
-counts and timing from retired threads only. Calls in process exit handlers
-that run after this report may be omitted.
+report. If procfs is unavailable, the controller takes a final snapshot and
+shuts down so PEAK threads cannot keep the process alive. Calls in process
+exit handlers that run after this report may be omitted.
 
 For `_exit` and `_Exit`, the existing controller attempts to publish the
 report while the calling thread waits up to 100 ms. Another signal or a
 blocked writer can interrupt this best-effort report. The process still
 exits with the requested status.
 
-When a fork child exits with other application threads still running,
-its report includes their atomic call counts. Timing comes from the exiting
-thread and retired threads. A target used only by those live peers has zero
-timing fields in the final report.
+The child report includes timing for completed calls on live and retired
+threads. Workers do not need to be joined. PEAK counts calls on entry and
+records timing on return. If the snapshot contains more entries than timed
+returns, the CPU target capability is marked partial. An unfinished call
+does not contribute a zero-duration sample to the timing extrema.
 
 ### Exec and helper boundaries
 

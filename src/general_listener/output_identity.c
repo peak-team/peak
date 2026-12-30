@@ -44,7 +44,7 @@ static pthread_once_t peak_output_checkpoint_once = PTHREAD_ONCE_INIT;
 static char peak_output_fork_directory[PATH_MAX];
 static pid_t peak_output_fork_parent_pid;
 static pid_t peak_output_fork_child_pid;
-static uint64_t peak_output_fork_started_ns;
+static uint64_t peak_output_process_started_ns;
 #endif
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "exec checkpoint state requires lock-free atomics");
@@ -74,6 +74,14 @@ peak_output_identity_session_once(void)
 {
     unsigned char* cursor = (unsigned char*)&peak_output_session;
     size_t remaining = sizeof(peak_output_session);
+
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        peak_output_process_started_ns =
+            (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+    }
+#endif
 
 #ifdef PEAK_ENABLE_TEST_HOOKS
     if (getenv("PEAK_TEST_OUTPUT_IDENTITY_ENTROPY_FAIL") != NULL) {
@@ -260,6 +268,16 @@ peak_output_identity_fork_directory(void)
     return NULL;
 }
 
+uint64_t
+peak_output_identity_process_started_ns(void)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    return peak_output_process_started_ns;
+#else
+    return 0;
+#endif
+}
+
 void
 peak_output_identity_after_fork(pid_t parent_pid, pid_t child_pid,
                                uint64_t started_ns)
@@ -267,7 +285,7 @@ peak_output_identity_after_fork(pid_t parent_pid, pid_t child_pid,
 #if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
     peak_output_fork_parent_pid = parent_pid;
     peak_output_fork_child_pid = child_pid;
-    peak_output_fork_started_ns = started_ns;
+    peak_output_process_started_ns = started_ns;
     atomic_store_explicit(&peak_output_fork_parent, 0, memory_order_relaxed);
 #else
     (void)parent_pid;
@@ -299,7 +317,7 @@ peak_output_identity_fork_path(char* out, size_t out_size)
     int length = snprintf(out, out_size, "%s/fork-%ld-%ld-%llu.csv",
                           directory, (long)peak_output_fork_parent_pid,
                           (long)peak_output_fork_child_pid,
-                          (unsigned long long)peak_output_fork_started_ns);
+                          (unsigned long long)peak_output_process_started_ns);
     if (length < 0 || (size_t)length >= out_size) {
         errno = ENAMETOOLONG;
         return false;
