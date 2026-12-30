@@ -22,7 +22,7 @@ typedef struct {
     GHashTable* names;
     GHashTable* paths;
     gsize remaining;
-    gint64 first_scan;
+    gint64 last_scan;
 } PeakStartupSymbols;
 
 static _Thread_local PeakStartupSymbols* startup_symbols;
@@ -109,11 +109,10 @@ peak_target_startup_symbol_lookup(const char* name, gpointer* address)
     if (value == &startup_symbol_unresolved) {
         /* Refresh unresolved names after Gum's half-second cache window. */
         gint64 now = g_get_monotonic_time();
-        if (scope->first_scan == 0 || now - scope->first_scan >= 500000) {
-            if (scope->first_scan == 0)
-                scope->first_scan = now;
+        if (scope->last_scan == 0 || now - scope->last_scan >= 500000) {
             gum_process_enumerate_modules(peak_target_startup_collect_module,
                                           scope);
+            scope->last_scan = now;
             value = g_hash_table_lookup(scope->names, name);
         }
     }
