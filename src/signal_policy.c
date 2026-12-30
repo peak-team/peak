@@ -29,6 +29,7 @@ static _Atomic int reserved_signal;
 static _Atomic int conflict_count;
 static _Atomic int migration_count;
 static _Atomic int migration_disabled_depth;
+static _Atomic int reservation_fork_in_progress;
 static _Atomic int migration_candidate_signal;
 static _Atomic int migration_releasing_signal;
 static _Atomic int unexpected_delivery_count;
@@ -646,6 +647,22 @@ peak_signal_policy_migrate_reserved_signal_locked(int old_signum,
     return 1;
 }
 
+/* Release the mutex before restoring cancellation. Candidate selection scans
+ * procfs and may wait for an outstanding controller hold. */
+static int
+peak_signal_policy_migrate_and_unlock(int signum, const sigset_t* excluded_set,
+                                      const char* api)
+{
+    int previous_cancel_state;
+    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous_cancel_state);
+    int migrated = peak_signal_policy_migrate_reserved_signal_locked(signum, excluded_set, api);
+    pthread_mutex_unlock(&migration_mutex);
+    (void)pthread_setcancelstate(previous_cancel_state, NULL);
+    if (!migrated)
+        errno = EINVAL;
+    return migrated;
+}
+
 static int
 peak_signal_policy_prepare_reserved_set_for_user(const sigset_t* set,
                                                  const char* api)
@@ -667,14 +684,7 @@ peak_signal_policy_prepare_reserved_set_for_user(const sigset_t* set,
         return 1;
     }
 
-    if (peak_signal_policy_migrate_reserved_signal_locked(signum, set, api)) {
-        pthread_mutex_unlock(&migration_mutex);
-        return 1;
-    }
-
-    pthread_mutex_unlock(&migration_mutex);
-    errno = EINVAL;
-    return 0;
+    return peak_signal_policy_migrate_and_unlock(signum, set, api);
 }
 
 static int
@@ -698,14 +708,7 @@ peak_signal_policy_prepare_reserved_signal_for_user(int signum,
         return 1;
     }
 
-    if (peak_signal_policy_migrate_reserved_signal_locked(signum, NULL, api)) {
-        pthread_mutex_unlock(&migration_mutex);
-        return 1;
-    }
-
-    pthread_mutex_unlock(&migration_mutex);
-    errno = EINVAL;
-    return 0;
+    return peak_signal_policy_migrate_and_unlock(signum, NULL, api);
 }
 
 static int
@@ -788,16 +791,7 @@ peak_signal_policy_prepare_event_for_user_excluding(
         return 1;
     }
 
-    if (peak_signal_policy_migrate_reserved_signal_locked(signum,
-                                                          excluded_set,
-                                                          api)) {
-        pthread_mutex_unlock(&migration_mutex);
-        return 1;
-    }
-
-    pthread_mutex_unlock(&migration_mutex);
-    errno = EINVAL;
-    return 0;
+    return peak_signal_policy_migrate_and_unlock(signum, excluded_set, api);
 }
 
 static int
@@ -894,16 +888,7 @@ peak_signal_policy_prepare_reserved_raw_set_for_user(const void* set,
 
     sigset_t excluded_set;
     peak_signal_policy_build_raw_excluded_set(set, set_size, &excluded_set);
-    if (peak_signal_policy_migrate_reserved_signal_locked(signum,
-                                                          &excluded_set,
-                                                          api)) {
-        pthread_mutex_unlock(&migration_mutex);
-        return 1;
-    }
-
-    pthread_mutex_unlock(&migration_mutex);
-    errno = EINVAL;
-    return 0;
+    return peak_signal_policy_migrate_and_unlock(signum, &excluded_set, api);
 }
 
 static void
@@ -1288,6 +1273,11 @@ peak_signal_policy_commit_reserved_signal(int signum)
         return current;
     }
 
+    if (atomic_load_explicit(&reservation_fork_in_progress, memory_order_acquire)) {
+        pthread_mutex_unlock(&migration_mutex);
+        return 0;
+    }
+
     peak_signal_policy_init_cookie();
     atomic_store_explicit(&migration_candidate_signal,
                           signum,
@@ -1427,9 +1417,30 @@ peak_signal_policy_pop_migration_disabled(void)
 }
 
 void
+peak_signal_policy_controller_prepare_fork(void)
+{
+    /* The mutation guard already prevents migration from starting. Prevent
+     * initial reservation too, and drain any transaction already in flight.
+     * Release the mutex here so other atfork callbacks can use signal APIs. */
+    atomic_store_explicit(&reservation_fork_in_progress, 1, memory_order_release);
+    (void)pthread_mutex_lock(&migration_mutex);
+    (void)pthread_mutex_unlock(&migration_mutex);
+}
+
+void
+peak_signal_policy_controller_after_fork_parent(void)
+{
+    atomic_store_explicit(&reservation_fork_in_progress, 0, memory_order_release);
+}
+
+void
 peak_signal_policy_controller_after_fork_child(void)
 {
+    /* A peer may have taken the mutex again to check a signal or mask, but
+     * it cannot have changed the reservation after the prepare barrier. */
+    migration_mutex = (pthread_mutex_t) PTHREAD_MUTEX_INITIALIZER;
     atomic_store_explicit(&migration_disabled_depth, 0, memory_order_release);
+    peak_signal_policy_controller_after_fork_parent();
 }
 
 #ifdef PEAK_ENABLE_TEST_HOOKS

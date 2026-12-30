@@ -5413,6 +5413,165 @@ check_fork_signal_delivery(int reserved)
     }
 }
 
+/* Pause a migration after it publishes a candidate, then release it when
+ * fork prepare requests the same mutex. Only the fixture thread participates. */
+static _Thread_local volatile bool fork_migrator;
+static _Thread_local volatile bool fork_mask_peer;
+static pthread_mutex_t* fork_migration_mutex;
+static atomic_bool fork_candidate_ready;
+static atomic_bool fork_migration_requested;
+static bool fork_test_mask;
+static atomic_bool fork_start_mask;
+static atomic_bool fork_mask_locked;
+static atomic_bool fork_release_mask;
+
+static bool
+wait_for_fork_test_flag(const atomic_bool* flag)
+{
+    for (unsigned i = 0; i < 2000 && !atomic_load(flag); ++i)
+        usleep(1000);
+    return atomic_load(flag);
+}
+
+int __real_pthread_mutex_lock(pthread_mutex_t* mutex);
+int
+__wrap_pthread_mutex_lock(pthread_mutex_t* mutex)
+{
+    if (atomic_load(&fork_candidate_ready) && mutex == fork_migration_mutex)
+        atomic_store(&fork_migration_requested, true);
+    int rc = __real_pthread_mutex_lock(mutex);
+    if (fork_migrator && fork_migration_mutex == NULL)
+        fork_migration_mutex = mutex;
+    if (fork_mask_peer && rc == 0 && mutex == fork_migration_mutex) {
+        atomic_store(&fork_mask_locked, true);
+        (void)wait_for_fork_test_flag(&fork_release_mask);
+    }
+    return rc;
+}
+
+DIR* __real_opendir(const char* path);
+DIR*
+__wrap_opendir(const char* path)
+{
+    if (fork_migrator && strcmp(path, "/proc/self/task") == 0) {
+        atomic_store(&fork_candidate_ready, true);
+        (void)wait_for_fork_test_flag(&fork_migration_requested);
+    }
+    return __real_opendir(path);
+}
+
+static void*
+fork_signal_migrator(void* argument)
+{
+    struct sigaction action = { .sa_handler = fork_signal_handler };
+    sigemptyset(&action.sa_mask);
+    fork_migrator = true;
+    int rc = sigaction(*(const int*)argument, &action, NULL);
+    fork_migrator = false;
+    pthread_testcancel();
+    return (void*)(intptr_t)rc;
+}
+
+static void
+check_fork_during_signal_migration(bool cancel_worker)
+{
+    atomic_store(&fork_candidate_ready, false);
+    atomic_store(&fork_migration_requested, false);
+    fork_migration_mutex = NULL;
+    int reserved = peak_signal_policy_reserved_signal();
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, fork_signal_migrator, &reserved) != 0) {
+        check_true("start signal migration worker", false);
+        return;
+    }
+    if (!wait_for_fork_test_flag(&fork_candidate_ready)) {
+        atomic_store(&fork_migration_requested, true);
+        pthread_join(worker, NULL);
+        check_true("worker reached candidate selection", false);
+        return;
+    }
+
+    if (cancel_worker)
+        check_int("cancel migrating worker", pthread_cancel(worker), 0);
+    pid_t child = fork();
+    if (child == 0) {
+        alarm(2);
+        int replacement = peak_signal_policy_reserved_signal();
+        check_true("child received a committed replacement",
+                   replacement > 0 && replacement != reserved);
+        check_fork_signal_delivery(replacement);
+        _exit(failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+
+    /* Let the worker exit on failure too. In the fixed build, prepare has
+     * already released it and acquired the migration mutex in turn. */
+    atomic_store(&fork_migration_requested, true);
+    void* result = NULL;
+    check_int("join migration worker", pthread_join(worker, &result), 0);
+    check_true("parent migration worker returned the expected status",
+               result == (cancel_worker ? PTHREAD_CANCELED : NULL));
+    check_true("parent committed its replacement",
+               peak_signal_policy_reserved_signal() != reserved);
+    int status;
+    check_true("child migrated the inherited replacement",
+               child > 0 && waitpid(child, &status, 0) == child &&
+               WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
+}
+
+/* Registered before the controller so prepare runs after its barrier. */
+static void
+start_mask_call_in_fork_prepare(void)
+{
+    if (!fork_test_mask)
+        return;
+    atomic_store(&fork_start_mask, true);
+    check_true("peer acquired its mask lock before clone",
+               wait_for_fork_test_flag(&fork_mask_locked));
+}
+
+static void*
+fork_mask_worker(void* unused)
+{
+    (void)unused;
+    if (!wait_for_fork_test_flag(&fork_start_mask))
+        return (void*)1;
+    sigset_t mask;
+    sigemptyset(&mask);
+    fork_mask_peer = true;
+    int rc = pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    fork_mask_peer = false;
+    return (void*)(intptr_t)rc;
+}
+
+static void
+check_fork_during_mask_call(void)
+{
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, fork_mask_worker, NULL) != 0) {
+        check_true("start signal mask worker", false);
+        return;
+    }
+    fork_test_mask = true;
+    pid_t child = fork();
+    fork_test_mask = false;
+    if (child == 0) {
+        alarm(2);
+        sigset_t mask;
+        sigemptyset(&mask);
+        check_int("child sets a mask with a fresh reservation mutex",
+                  pthread_sigmask(SIG_SETMASK, &mask, NULL), 0);
+        _exit(failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    atomic_store(&fork_release_mask, true);
+    void* result = NULL;
+    check_int("join signal mask worker", pthread_join(worker, &result), 0);
+    check_true("parent completed mask call", result == NULL);
+    int status;
+    check_true("child completed mask call",
+               child > 0 && waitpid(child, &status, 0) == child &&
+               WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
+}
+
 static int
 run_signal_reserve_fork_child(void)
 {
@@ -5422,8 +5581,8 @@ run_signal_reserve_fork_child(void)
         return EXIT_FAILURE;
     }
 
-    peak_detach_controller_test_register_atfork();
-    /* Model a parent transaction's hold in addition to the atfork guard. */
+    /* Configuration registers fork callbacks before warmup or mutation.
+     * Model a parent transaction's hold in addition to the atfork guard. */
     peak_signal_policy_push_migration_disabled();
     pid_t child = fork();
     if (child == 0) {
@@ -5447,6 +5606,9 @@ run_signal_reserve_fork_child(void)
     check_int("parent still owns its original reservation",
               peak_signal_policy_reserved_signal(), reserved);
     check_fork_signal_delivery(reserved);
+    check_fork_during_signal_migration(false);
+    check_fork_during_signal_migration(true);
+    check_fork_during_mask_call();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 #endif
@@ -5655,6 +5817,13 @@ main(int argc, char** argv)
         return EXIT_FAILURE;
     }
 
+#if defined(PEAK_ENABLE_TEST_HOOKS) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
+    if (strcmp(argv[1], "signal-reserve-fork-child") == 0 &&
+        pthread_atfork(start_mask_call_in_fork_prepare, NULL, NULL) != 0) {
+        perror("pthread_atfork");
+        return EXIT_FAILURE;
+    }
+#endif
     peak_detach_controller_configure_mpi_process(FALSE);
 
     if (strcmp(argv[1], "strict") != 0) {

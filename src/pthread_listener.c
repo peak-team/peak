@@ -772,6 +772,15 @@ pthread_listener_reclaim_detached_slots(void)
     pthread_reclaim_diagnostics.entries_examined += entries_examined;
     pthread_reclaim_diagnostics.candidates_checked += candidate_count;
 
+    char current_tid_name[48];
+    pid_t current_tid = pthread_listener_current_kernel_tid();
+    int current_written = snprintf(current_tid_name, sizeof(current_tid_name),
+                                   "/proc/self/task/%ld",
+                                   (long)current_tid);
+    gboolean current_tid_path_valid =
+        current_tid > 0 && current_written > 0 &&
+        (size_t)current_written < sizeof(current_tid_name);
+
     for (size_t index = 0; index < candidate_count; index++) {
         char tid_name[48];
         struct stat task_stat;
@@ -789,6 +798,17 @@ pthread_listener_reclaim_detached_slots(void)
             continue;
         }
         if (errno != ENOENT) {
+            pthread_reclaim_diagnostics.ambiguous_checks++;
+            continue;
+        }
+
+        /* Procfs may disappear or be replaced after the scan-level check.
+         * Confirm that this process can still see its own live task before
+         * treating a missing peer TID as proof of exit. Keep the slot pending
+         * when procfs became unavailable during this scan. */
+        if (!current_tid_path_valid ||
+            fstatat(AT_FDCWD, current_tid_name, &task_stat,
+                    AT_SYMLINK_NOFOLLOW) != 0) {
             pthread_reclaim_diagnostics.ambiguous_checks++;
             continue;
         }

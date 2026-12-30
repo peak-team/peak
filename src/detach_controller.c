@@ -653,12 +653,14 @@ static void
 peak_detach_controller_atfork_prepare(void)
 {
     peak_detach_controller_lock_mutation_guard();
+    peak_signal_policy_controller_prepare_fork();
     atfork_calling_tid = (pid_t)peak_exec_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
 }
 
 static void
 peak_detach_controller_atfork_parent(void)
 {
+    peak_signal_policy_controller_after_fork_parent();
     peak_detach_controller_unlock_mutation_guard();
 }
 
@@ -924,6 +926,11 @@ peak_detach_controller_configure_mpi_process(gboolean is_mpi_process)
                           is_mpi_process ? 1 : 0,
                           memory_order_release);
 #ifdef PEAK_HAVE_GUM_PEAK_PC_API
+#if defined(__GLIBC__) && !defined(PEAK_ATTACH_RUNTIME)
+    /* Preload children need a clean reservation even if no mutation has
+     * happened yet or MPI activation is deferred. */
+    peak_detach_controller_init_atfork_once();
+#endif
     peak_detach_controller_init_strict_gate_wait_timeout();
     peak_detach_controller_cache_backend_configuration();
     peak_detach_controller_cache_helper_configuration();
@@ -5547,10 +5554,13 @@ peak_detach_controller_warmup_backend(void)
     if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_SIGNAL) {
         return;
     }
-    if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
-        (configured_auto_prefer_signal ||
-         peak_detach_controller_auto_should_use_signal_backend())) {
-        return;
+    if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO) {
+        peak_detach_controller_lock_mutation_guard();
+        gboolean use_signal = configured_auto_prefer_signal ||
+            peak_detach_controller_auto_should_use_signal_backend();
+        peak_detach_controller_unlock_mutation_guard();
+        if (use_signal)
+            return;
     }
 
     peak_detach_controller_init_atfork_once();

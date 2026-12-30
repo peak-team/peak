@@ -2878,6 +2878,7 @@ extern void *__dso_handle;
 static pthread_once_t peak_preload_atfork_once = PTHREAD_ONCE_INIT;
 static PeakRegisterAtfork peak_real_register_atfork;
 static int peak_preload_atfork_result = ENOSYS;
+static void peak_preload_register_atfork_once(void);
 static _Atomic(PeakAtforkCallback) peak_gum_atfork_prepare;
 static PeakAtforkCallback peak_gum_atfork_parent;
 static PeakAtforkCallback peak_gum_atfork_child;
@@ -2891,6 +2892,7 @@ __attribute__((visibility("hidden"))) void
 peak_register_controller_fork(PeakAtforkCallback prepare, PeakAtforkCallback parent,
                               PeakAtforkCallback child)
 {
+    pthread_once(&peak_preload_atfork_once, peak_preload_register_atfork_once);
     controller_parent = parent;
     controller_child = child;
     atomic_store_explicit(&controller_prepare, prepare, memory_order_release);

@@ -164,11 +164,13 @@ set_tests_properties(test_detach_controller_signal_reserve_helper_auto
 )
 
 if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
+  target_link_options(test_detach_controller PRIVATE
+    "LINKER:--wrap=pthread_mutex_lock" "LINKER:--wrap=opendir")
   add_test(NAME test_detach_controller_signal_reserve_fork_child
     COMMAND test_detach_controller signal-reserve-fork-child)
   set_tests_properties(test_detach_controller_signal_reserve_fork_child
     PROPERTIES
-      TIMEOUT 5
+      TIMEOUT 15
       ENVIRONMENT "PEAK_TARGET=peak_probe;PEAK_DETACH_SIGNAL=auto;PEAK_SIGNAL_RESERVE_EARLY=always")
 endif()
 

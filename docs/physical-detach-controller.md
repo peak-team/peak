@@ -329,6 +329,9 @@ threads, and preserve pins belonging to the calling thread's inherited frames.
 Only those closed copied slots have their owner TID rebound to the child TID,
 so repeated nested forks preserve the same frames. Tags, reader counts and
 payload stay intact; ordinary clear and cancellation never reset live pins.
+The fork prepare callback also waits for any in-flight signal reservation to
+finish. The child retains the committed signal and handler, then starts with a
+fresh migration mutex; a vanished parent thread cannot leave that mutex locked.
 This changes no application signal API, policy lease, helper backend or fatal
 path. Fixed before-pin and after-pin tests pause a genuine owned handler,
 observe timeout and a later allocation's payload, then qualify real physical
