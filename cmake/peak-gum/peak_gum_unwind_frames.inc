@@ -57,6 +57,7 @@ static gboolean peak_uw_key_ready;
 static GMutex peak_uw_owners_lock;
 static PeakUwThread *peak_uw_owners;
 static guint64 peak_uw_next_cookie;
+static gboolean peak_uw_forked_child;
 #ifndef PEAK_GUM_DYNAMIC_TLS
 /* Only the forking thread survives in the child. Its inherited TLS and live
  * return trampolines remain valid, but its old kernel TID does not exist in
@@ -82,6 +83,7 @@ static void peak_uw_fork_child(void) {
   if (!peak_gum_fork_guard_active())
     return;
   int saved_errno = errno;
+  peak_uw_forked_child = TRUE;
   peak_gum_fork_reset_gc();
   peak_gum_fork_unlock();
   if (peak_uw_thread != NULL) {
@@ -360,8 +362,11 @@ static gboolean peak_uw_reap_dead_threads(void) {
 }
 gboolean gum_interceptor_peak_unwind_reap_threads(void) {
   /* Only external reclaimers may run deferred GLib cleanup: interception can
-   * begin while the caller already holds allocator or GLib cleanup locks. */
-  (void)_frida_g_thread_garbage_collect();
+   * begin while the caller already holds allocator or GLib cleanup locks.
+   * In a fork child, GLib's own thread creation drains its deferred records.
+   * Controller polling during child thread teardown can race that cleanup. */
+  if (!peak_uw_forked_child)
+    (void)_frida_g_thread_garbage_collect();
   return peak_uw_reap_dead_threads();
 }
 void gum_interceptor_peak_unwind_diagnostics(guint64 *owners, guint64 *blocks,
