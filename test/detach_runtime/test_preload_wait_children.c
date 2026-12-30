@@ -192,7 +192,7 @@ static int churn_case(void)
             if (pthread_create(&thread, NULL, churn_create, &profile) != 0 ||
                 pthread_join(thread, NULL) != 0)
                 abort();
-            _exit(peak_preload_wait_target(41));
+            exit(peak_preload_wait_target(41));
         }
         printf("churn_child_pid %ld\n", (long)child);
         fflush(stdout);
