@@ -363,6 +363,8 @@ static pthread_key_t destructor_fork_key;
 static unsigned int destructor_fork_round;
 static unsigned int destructor_round;
 static pid_t destructor_child = -1;
+static pthread_t early_destructor_worker;
+static pthread_mutex_t early_destructor_gate = PTHREAD_MUTEX_INITIALIZER;
 
 static void fork_from_key_destructor(void* data)
 {
@@ -377,23 +379,51 @@ static void fork_from_key_destructor(void* data)
         abort();
 }
 
-static void* set_destructor_fork_key(void* data)
+static void* set_destructor_fork_key(void* unused)
 {
-    if (pthread_setspecific(destructor_fork_key, data) != 0)
+    (void)unused;
+    if (pthread_setspecific(destructor_fork_key, &destructor_fork_key) != 0)
         abort();
     return NULL;
 }
 
-static int fork_key_destructor_case(unsigned int round)
+static void* set_early_destructor_fork_key(void* data)
+{
+    if (pthread_mutex_lock(&early_destructor_gate) != 0 ||
+        pthread_mutex_unlock(&early_destructor_gate) != 0)
+        abort();
+    return set_destructor_fork_key(data);
+}
+
+/* Create the worker before the preloaded library installs pthread hooks.
+ * The main thread lets it proceed once the profiler is ready. */
+static void start_early_destructor_worker(int argc, char** argv)
+{
+    if (argc != 2 || (strcmp(argv[1], "early-destructor-second") != 0 &&
+                      strcmp(argv[1], "early-destructor-final") != 0))
+        return;
+    if (pthread_mutex_lock(&early_destructor_gate) != 0 ||
+        pthread_create(&early_destructor_worker, NULL, set_early_destructor_fork_key,
+                       NULL) != 0)
+        abort();
+}
+
+__attribute__((used, section(".preinit_array")))
+static void (*const early_destructor_registration)(int, char**) = start_early_destructor_worker;
+
+static int fork_key_destructor_case(unsigned int round, bool early)
 {
     if (peak_preload_wait_target(39) != 40)
         return 1;
     destructor_fork_round = round;
-    pthread_t worker;
-    int key_value;
-    if (pthread_key_create(&destructor_fork_key, fork_from_key_destructor) != 0 ||
-        pthread_create(&worker, NULL, set_destructor_fork_key, &key_value) != 0 ||
-        pthread_join(worker, NULL) != 0 || destructor_child < 0)
+    pthread_t worker = early_destructor_worker;
+    if (pthread_key_create(&destructor_fork_key, fork_from_key_destructor) != 0)
+        abort();
+    int error = early ? pthread_mutex_unlock(&early_destructor_gate) :
+                        pthread_create(&worker, NULL, set_destructor_fork_key, NULL);
+    if (error != 0)
+        abort();
+    if (pthread_join(worker, NULL) != 0 || destructor_child < 0)
         abort();
     printf("thread_child_pid %ld\n", (long)destructor_child);
     fflush(stdout);
@@ -440,9 +470,13 @@ int main(int argc, char** argv)
     if (argc == 2 && strcmp(argv[1], "thread-pthread-exit") == 0)
         return fork_worker_exit_case(true);
     if (argc == 2 && strcmp(argv[1], "thread-destructor-second") == 0)
-        return fork_key_destructor_case(2);
+        return fork_key_destructor_case(2, false);
     if (argc == 2 && strcmp(argv[1], "thread-destructor-final") == 0)
-        return fork_key_destructor_case(4);
+        return fork_key_destructor_case(4, false);
+    if (argc == 2 && strcmp(argv[1], "early-destructor-second") == 0)
+        return fork_key_destructor_case(2, true);
+    if (argc == 2 && strcmp(argv[1], "early-destructor-final") == 0)
+        return fork_key_destructor_case(4, true);
     if (argc == 2 && strcmp(argv[1], "churn") == 0)
         return churn_case();
     if (argc == 2 && strcmp(argv[1], "earlier-prepare") == 0)

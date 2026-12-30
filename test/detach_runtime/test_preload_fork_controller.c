@@ -82,6 +82,14 @@ static int child_work(void)
     return 0;
 }
 
+static void check_pthread(int error, const char* operation)
+{
+    if (error != 0) {
+        fprintf(stderr, "%s: %s\n", operation, strerror(error));
+        exit(1);
+    }
+}
+
 typedef struct {
     pid_t child;
     double fork_start;
@@ -101,8 +109,9 @@ static void* run_fork(void* data)
     }
     if (result->child == 0) {
         /* Restore application defaults after PEAK has started its helpers. */
-        if (result->saved_defaults && pthread_setattr_default_np(result->saved_defaults))
-            abort();
+        if (result->saved_defaults)
+            check_pthread(pthread_setattr_default_np(result->saved_defaults),
+                          "restore child defaults");
         exit(child_work());
     }
     result->fork_end = monotonic_seconds();
@@ -139,18 +148,19 @@ int main(int argc, char** argv)
         /* Exercise both the caller stack and process-wide helper defaults. */
         pthread_attr_t attr, saved;
         pthread_t worker;
-        if (pthread_getattr_default_np(&saved) || pthread_attr_init(&attr) ||
-            pthread_attr_setstacksize(&attr, 64 * 1024) ||
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) ||
-            pthread_setattr_default_np(&attr) ||
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE))
-            abort();
+        check_pthread(pthread_getattr_default_np(&saved), "save defaults");
+        check_pthread(pthread_attr_init(&attr), "pthread_attr_init");
+        check_pthread(pthread_attr_setstacksize(&attr, 64 * 1024), "set 64 KiB stack");
+        check_pthread(pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED),
+                      "set detached");
+        check_pthread(pthread_setattr_default_np(&attr), "set process defaults");
+        check_pthread(pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE),
+                      "set joinable");
         result.saved_defaults = &saved;
         int error = pthread_create(&worker, &attr, run_fork, &result);
         if (!error)
             error = pthread_join(worker, NULL);
-        if (pthread_setattr_default_np(&saved))
-            abort();
+        check_pthread(pthread_setattr_default_np(&saved), "restore parent defaults");
         pthread_attr_destroy(&attr);
         pthread_attr_destroy(&saved);
         if (error) {

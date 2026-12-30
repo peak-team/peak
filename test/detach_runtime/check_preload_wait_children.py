@@ -23,11 +23,14 @@ def check_case(library, executable, mode, *, max_threads=64):
     thread_exit_cases = {"thread-return": {WAIT_TARGET: 2},
                          "thread-pthread-exit": {WAIT_TARGET: 3, LIVE_TARGET: 1},
                          "thread-destructor-second": {WAIT_TARGET: 3},
-                         "thread-destructor-final": {WAIT_TARGET: 1}}
+                         "thread-destructor-final": {WAIT_TARGET: 1},
+                         "early-destructor-second": {WAIT_TARGET: 3},
+                         "early-destructor-final": {WAIT_TARGET: 1}}
     normal_exit = mode not in ("raw-exit", "signal-exit", "signal-exit-stalled-report",
                                "live-worker-exit")
     heartbeat = mode in ("warm", "parallel-warm")
-    full_timing = mode in ("timing", "thread-destructor-second") or mode in direct_children
+    full_timing = (mode in ("timing", "thread-destructor-second", "early-destructor-second") or
+                   mode in direct_children)
     env = {name: value for name, value in os.environ.items()
            if not name.startswith("PEAK_") and name not in ("LD_AUDIT", "LD_PRELOAD")}
     # This fixture checks exact counts. The separate controller fixture
@@ -170,7 +173,8 @@ def main():
     for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit", "signal-exit",
                  "signal-exit-stalled-report", "live-worker-exit", "churn",
                  "earlier-prepare", "thread-return", "thread-pthread-exit",
-                 "thread-destructor-second", "thread-destructor-final"):
+                 "thread-destructor-second", "thread-destructor-final",
+                 "early-destructor-second", "early-destructor-final"):
         # The parent's main thread owns the only slot in the second run.
         # The fork caller acquires its first tracking slot in the child.
         limits = (64, 1) if mode in ("thread-destructor-second", "thread-destructor-final") else (64,)

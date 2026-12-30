@@ -307,11 +307,6 @@ peak_pthread_start_cleanup(void* data)
     PeakPthreadStartContext* context = data;
 
     if (!context->skip_tracking && !pthread_slot_identity.valid) {
-#ifdef PEAK_HAVE_FORK_PROFILE
-        /* This worker has no PEAK key destructor. A fork during application
-         * TLS cleanup must still watch for the child's last thread to exit. */
-        pthread_slot_identity.destructor_passes = PEAK_PTHREAD_DESTRUCTOR_ITERATIONS;
-#endif
         /* If cancellation sees PENDING, the wait cleanup abandons the
          * handshake and the creator removes the reserve. READY transfers
          * that responsibility to the worker. No callback used this slot. */
@@ -1262,10 +1257,10 @@ pthread_listener_after_fork(void)
 
     pthread_slot_identity.destructor_passes = passes;
 #ifdef PEAK_HAVE_FORK_PROFILE
-    /* libc continues the inherited destructor sweep. If our key already
-     * ran on its last pass or there was no key before cleanup, the child
-     * cannot rely on another destructor callback. */
-    if (passes >= PEAK_PTHREAD_DESTRUCTOR_ITERATIONS)
+    /* libc continues any inherited destructor sweep. If our key already ran
+     * on its last pass or the caller had no slot, the child cannot rely on
+     * reaching our final destructor callback. */
+    if (!had_slot || passes >= PEAK_PTHREAD_DESTRUCTOR_ITERATIONS)
         peak_fork_watch_thread_exit();
 #endif
     return TRUE;
