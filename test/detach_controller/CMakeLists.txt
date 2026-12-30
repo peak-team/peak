@@ -409,6 +409,19 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
       PASS_REGULAR_EXPRESSION "auto safe detach using signal backend because MPI runtime is present"
       SKIP_RETURN_CODE 77)
 
+  function(add_fork_backend_test test_case backend scenario)
+    add_test(NAME test_detach_controller_fork_backend_${test_case}
+      COMMAND test_detach_controller fork-backend-${scenario})
+    set_tests_properties(test_detach_controller_fork_backend_${test_case}
+      PROPERTIES
+        ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict;PEAK_DETACH_BACKEND=${backend};PEAK_TEST_PTRACE_SCOPE=0;PEAK_DETACH_HELPER=$<TARGET_FILE:test_detach_fake_helper>;FAKE_DETACH_HELPER_SCENARIO=success-zero"
+        TIMEOUT 15)
+  endfunction()
+  add_fork_backend_test(auto_mpi auto mpi-signal)
+  add_fork_backend_test(signal_mpi signal mpi-signal)
+  add_fork_backend_test(helper_mpi helper mpi-helper)
+  add_fork_backend_test(auto_non_mpi auto non-mpi-helper)
+
   foreach(_fake_scenario IN ITEMS stop-permission stop-timeout stop-timeout-delayed bad-snapshot duplicate-snapshot blocked-pc)
     add_test(NAME test_detach_controller_fake_helper_${_fake_scenario}
       COMMAND test_detach_controller fake-helper-fail-closed)

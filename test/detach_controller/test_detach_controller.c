@@ -5518,6 +5518,92 @@ run_fake_helper_auto_mpi(void)
     return run_fake_helper_auto_fallback_with_mpi(TRUE, FALSE);
 }
 
+#ifdef PEAK_HAVE_GUM_PEAK_PC_API
+static void
+check_fork_backend_level(PeakDetachRequest request,
+                         gboolean expect_helper,
+                         unsigned int depth)
+{
+    request.operation = PEAK_DETACH_OPERATION_DETACH;
+    check_prepare("fork backend detach", &request, TRUE, PEAK_DETACH_STATUS_SAFE);
+    check_true("fork backend physical detach",
+               peak_detach_controller_current_mutation_uses_physical_patch());
+    check_finish("fork backend detach finish", &request, PEAK_DETACH_STATUS_SAFE);
+
+    request.operation = PEAK_DETACH_OPERATION_REATTACH;
+    check_prepare("fork backend reattach", &request, TRUE, PEAK_DETACH_STATUS_SAFE);
+    check_true("fork backend physical reattach",
+               peak_detach_controller_current_mutation_uses_physical_patch());
+    check_finish("fork backend reattach finish", &request, PEAK_DETACH_STATUS_SAFE);
+
+    pid_t child = fork();
+    if (child == 0) {
+        if (depth > 0) {
+            peak_detach_controller_configure_mpi_process(FALSE);
+            check_fork_backend_level(request, expect_helper, depth - 1);
+        }
+        _exit(failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    check_true("fork backend application fork", child > 0);
+    if (child > 0) {
+        int status;
+        pid_t reaped;
+        do {
+            reaped = waitpid(child, &status, 0);
+        } while (reaped < 0 && errno == EINTR);
+        check_true("fork backend application child exited successfully",
+                   reaped == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+
+    errno = 0;
+    pid_t remaining = waitpid(-1, NULL, WNOHANG);
+    int wait_error = errno;
+    if (expect_helper) {
+        check_int("helper-first backend retains a live helper", (int)remaining, 0);
+    } else {
+        check_true("signal backend waitpid(-1) returns ECHILD after application child",
+                   remaining == -1 && wait_error == ECHILD);
+    }
+
+    PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
+    check_true("fork backend helper cleanup",
+               peak_detach_controller_shutdown_helper(&status));
+    check_status("fork backend helper cleanup status", status, PEAK_DETACH_STATUS_SAFE);
+}
+
+static int
+run_fork_backend(gboolean mpi_parent, gboolean expect_helper)
+{
+    peak_detach_controller_configure_mpi_process(mpi_parent);
+    gum_init_embedded();
+    GumInterceptor* interceptor = gum_interceptor_obtain();
+    GumInvocationListener* listener =
+        gum_make_call_listener(strict_helper_on_enter, NULL, NULL, NULL);
+    check_true("fork backend fixture attach",
+               gum_interceptor_attach(interceptor, (gpointer)strict_helper_target,
+                                      listener, NULL) == GUM_ATTACH_OK);
+    gum_interceptor_flush(interceptor);
+
+    PeakDetachRequest request = {
+        .hook_id = 130,
+        .symbol_name = "strict_helper_target",
+        .function_address = (gpointer)strict_helper_target,
+        .interceptor = interceptor,
+        .listener = listener,
+        .operation = PEAK_DETACH_OPERATION_DETACH,
+    };
+    /* Exercise the parent, child and grandchild before reaping each child. */
+    check_fork_backend_level(request, expect_helper, 2);
+
+    gum_interceptor_detach(interceptor, listener);
+    gum_interceptor_flush(interceptor);
+    g_object_unref(listener);
+    g_object_unref(interceptor);
+    gum_deinit_embedded();
+    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+#endif
+
 static int
 run_cached_auto_backend_configuration(void)
 {
@@ -6061,7 +6147,7 @@ main(int argc, char** argv)
 {
     if (argc != 2) {
         fprintf(stderr,
-                "usage: %s strict|strict-helper-empty|cached-helper-configuration|strict-helper-stale-caller|fake-helper-trace-disabled-stop-window|fake-helper-shutdown-sequence|fake-helper-batch-attach|fake-helper-arm64-attach-plan|fake-helper-batch-detach|fake-helper-batch-abort-rollback|fake-helper-batch-mixed|fake-helper-batch-missing-gum-snapshot|fake-helper-listener-canonical-address|fake-helper-listener-ambiguous-address|fake-helper-batch-canonical-duplicate|fake-helper-batch-reattach|batch-guards|invalid|fake-helper-gum-pc-corridor|fake-helper-reattach-patch-entry|fake-helper-fail-closed|fake-helper-auto-fallback|fake-helper-auto-mpi|cached-auto-backend-configuration|signal-event-futex|signal-backend-blocked-thread|signal-backend-missing-thread-gate|helper-backend-missing-thread-gate|signal-reserve-early-never|signal-reserve-helper-auto|signal-reserve-fork-child|accounting-snapshot-contention|accounting-snapshot-concurrent\n",
+                "usage: %s strict|strict-helper-empty|cached-helper-configuration|strict-helper-stale-caller|fake-helper-trace-disabled-stop-window|fake-helper-shutdown-sequence|fake-helper-batch-attach|fake-helper-arm64-attach-plan|fake-helper-batch-detach|fake-helper-batch-abort-rollback|fake-helper-batch-mixed|fake-helper-batch-missing-gum-snapshot|fake-helper-listener-canonical-address|fake-helper-listener-ambiguous-address|fake-helper-batch-canonical-duplicate|fake-helper-batch-reattach|batch-guards|invalid|fake-helper-gum-pc-corridor|fake-helper-reattach-patch-entry|fake-helper-fail-closed|fake-helper-auto-fallback|fake-helper-auto-mpi|fork-backend-mpi-signal|fork-backend-mpi-helper|fork-backend-non-mpi-helper|cached-auto-backend-configuration|signal-event-futex|signal-backend-blocked-thread|signal-backend-missing-thread-gate|helper-backend-missing-thread-gate|signal-reserve-early-never|signal-reserve-helper-auto|signal-reserve-fork-child|accounting-snapshot-contention|accounting-snapshot-concurrent\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -6148,6 +6234,17 @@ main(int argc, char** argv)
     if (strcmp(argv[1], "fake-helper-auto-mpi") == 0) {
         return run_fake_helper_auto_mpi();
     }
+#ifdef PEAK_HAVE_GUM_PEAK_PC_API
+    if (strcmp(argv[1], "fork-backend-mpi-signal") == 0) {
+        return run_fork_backend(TRUE, FALSE);
+    }
+    if (strcmp(argv[1], "fork-backend-mpi-helper") == 0) {
+        return run_fork_backend(TRUE, TRUE);
+    }
+    if (strcmp(argv[1], "fork-backend-non-mpi-helper") == 0) {
+        return run_fork_backend(FALSE, TRUE);
+    }
+#endif
     if (strcmp(argv[1], "cached-auto-backend-configuration") == 0) {
         return run_cached_auto_backend_configuration();
     }

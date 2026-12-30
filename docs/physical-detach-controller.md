@@ -28,7 +28,9 @@ failed signal stop also fails closed.
 
 Setting `PEAK_DETACH_HELPER` to a nonempty executable path keeps helper-first
 auto selection, except when MPI is present or Linux `ptrace_scope` blocks
-helper attachment. Auto also falls back to the signal backend
+helper attachment. When MPI selects the signal backend in auto mode, fork
+descendants keep that choice even after clearing their MPI identity.
+Auto also falls back to the signal backend
 when helper startup is unavailable or a structured helper STOP response reports
 permission denied, timeout, or unsupported. Helper protocol loss or no-response
 after a STOP request is still fail-stop because the controller cannot prove

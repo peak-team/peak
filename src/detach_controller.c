@@ -700,6 +700,11 @@ peak_detach_controller_atfork_child(void)
     atomic_store_explicit(&peak_detach_accounting_completed_stop_window_count, 0, memory_order_relaxed);
     atomic_store_explicit(&peak_detach_accounting_failed_stop_window_count, 0, memory_order_relaxed);
     atomic_store_explicit(&peak_detach_accounting_stop_window_wall_ns, 0, memory_order_relaxed);
+    /* Keep AUTO's MPI signal policy for descendants that clear MPI identity. */
+    if (configured_requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
+        atomic_load_explicit(&peak_detach_mpi_process, memory_order_acquire) != 0) {
+        configured_auto_signal_only = TRUE;
+    }
     atomic_store_explicit(&peak_detach_mpi_process, 0, memory_order_relaxed);
     peak_detach_controller_signal_receipts_after_fork_child();
     peak_detach_controller_signal_slots_after_fork_child();
@@ -829,8 +834,9 @@ peak_detach_controller_init_backend_configuration_once(void)
         const char* helper_path = g_getenv("PEAK_DETACH_HELPER");
 
         /* A persistent helper would keep the application's wait-all loop open. */
-        configured_auto_signal_only =
-            helper_path == NULL || helper_path[0] == '\0';
+        if (helper_path == NULL || helper_path[0] == '\0') {
+            configured_auto_signal_only = TRUE;
+        }
     }
 #endif
 
