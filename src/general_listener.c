@@ -4768,6 +4768,30 @@ peak_general_listener_controller_drain(unsigned int timeout_ms)
         return TRUE;
     }
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (fork_start_time > 0) {
+        /* The fork caller may have a small application stack. Let the new
+         * controller perform mutations on its own stack, including at
+         * child shutdown. The caller only observes completion. */
+        double deadline = peak_second() + ((double)timeout_ms / 1000.0);
+        for (;;) {
+            int locked = pthread_mutex_trylock(&lock);
+            if (locked == 0) {
+                gboolean pending = peak_general_controller_has_pending_unlocked();
+                pthread_mutex_unlock(&lock);
+                if (!pending)
+                    return TRUE;
+            } else if (locked != EBUSY) {
+                return FALSE;
+            }
+            if (peak_second() >= deadline)
+                return FALSE;
+            peak_general_listener_controller_wake();
+            usleep(1000);
+        }
+    }
+#endif
+
     pthread_t controller_tid = pthread_self();
     pthread_t* tid_keys = g_new0(pthread_t, peak_max_num_threads);
     size_t* mapped_ids = g_new0(size_t, peak_max_num_threads);

@@ -2756,7 +2756,8 @@ peak_fork_profile_child(void)
     int saved_errno = errno;
     peak_general_listener_child_trace();
     gboolean controller_started = peak_general_listener_controller_start();
-    if (fork_has_detached_targets && !peak_general_listener_controller_drain(1000))
+    if (fork_has_detached_targets &&
+        (!controller_started || !peak_general_listener_controller_drain(1000)))
         peak_log_warn("[peak] child started with pending target reattach requests\n");
     if (controller_started && args != NULL && heartbeat_time != 0)
         peak_start_heartbeat();

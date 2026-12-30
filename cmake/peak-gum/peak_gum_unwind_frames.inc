@@ -151,7 +151,13 @@ static gboolean peak_uw_tid_is_dead(pid_t tid) {
   if (n <= 0 || (gsize)n >= sizeof(path))
     return FALSE;
   errno = 0;
-  return stat(path, &st) != 0 && errno == ENOENT;
+  if (stat(path, &st) == 0 || errno != ENOENT)
+    return FALSE;
+  /* ENOENT proves thread exit only while this process's task view works.
+   * A fork child may chroot or lose procfs before its next reap. */
+  n = g_snprintf(path, sizeof(path), "/proc/self/task/%ld",
+                 (long)syscall(SYS_gettid));
+  return n > 0 && (gsize)n < sizeof(path) && stat(path, &st) == 0;
 }
 static void peak_uw_b(guint8 **p, guint8 v) { *(*p)++ = v; }
 static void peak_uw_u32(guint8 **p, guint32 v) {

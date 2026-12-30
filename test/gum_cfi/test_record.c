@@ -2,9 +2,11 @@
 #define _GNU_SOURCE
 #include <frida-gum.h>
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 enum { PAGE_COUNT = 3 };
@@ -40,12 +42,36 @@ static gboolean count_query_protection(gconstpointer address,
   return gum_memory_query_protection(address, protection);
 }
 
+static gboolean procfs_unavailable;
+static unsigned procfs_stat_attempts;
+
+static int mock_stat(const char *path, struct stat *out) {
+  static const char task_prefix[] = "/proc/self/task/";
+  if (procfs_unavailable &&
+      strncmp(path, task_prefix, sizeof(task_prefix) - 1) == 0) {
+    ++procfs_stat_attempts;
+    errno = ENOENT;
+    return -1;
+  }
+  return stat(path, out);
+}
+
 /* Count real protection queries and control the result of the Gum copy. */
 #define gum_memory_read mock_header_read
 #define gum_memory_query_protection count_query_protection
+#define stat(path, out) mock_stat(path, out)
 #include "gum_peak_pc_api.c"
+#undef stat
 #undef gum_memory_query_protection
 #undef gum_memory_read
+
+static void check_procfs_unavailable(void) {
+  procfs_stat_attempts = 0;
+  procfs_unavailable = TRUE;
+  assert(!peak_uw_tid_is_dead((pid_t)syscall(SYS_gettid)));
+  assert(procfs_stat_attempts == 2);
+  procfs_unavailable = FALSE;
+}
 
 static void protect(unsigned page, int protection) {
   assert(mprotect(mapping + page * page_size, page_size, protection) == 0);
@@ -304,6 +330,7 @@ int main(void) {
   check(mapping, 0, 0, 1); /* Recheck at the same address. */
 
   assert(munmap(mapping, PAGE_COUNT * page_size) == 0);
+  check_procfs_unavailable();
   check_fork_owner();
   gum_deinit_embedded();
   return 0;
