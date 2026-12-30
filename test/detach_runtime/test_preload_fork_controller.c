@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <errno.h>
 #include <pthread.h>
@@ -87,6 +87,7 @@ typedef struct {
     double fork_start;
     double fork_end;
     int success;
+    const pthread_attr_t* saved_defaults;
 } ForkResult;
 
 static void* run_fork(void* data)
@@ -98,8 +99,12 @@ static void* run_fork(void* data)
         perror("fork");
         return NULL;
     }
-    if (result->child == 0)
+    if (result->child == 0) {
+        /* Restore application defaults after PEAK has started its helpers. */
+        if (result->saved_defaults && pthread_setattr_default_np(result->saved_defaults))
+            abort();
         exit(child_work());
+    }
     result->fork_end = monotonic_seconds();
 
     int status;
@@ -131,28 +136,25 @@ int main(int argc, char** argv)
 
     ForkResult result = {0};
     if (detached) {
-        pthread_attr_t attr;
+        /* Exercise both the caller stack and process-wide helper defaults. */
+        pthread_attr_t attr, saved;
         pthread_t worker;
-        int error = pthread_attr_init(&attr);
-        if (error != 0) {
-            fprintf(stderr, "pthread_attr_init: %s\n", strerror(error));
-            return 1;
-        }
-        error = pthread_attr_setstacksize(&attr, 64 * 1024);
-        if (error != 0) {
-            fprintf(stderr, "pthread_attr_setstacksize: %s\n", strerror(error));
-            pthread_attr_destroy(&attr);
-            return 1;
-        }
-        int created = pthread_create(&worker, &attr, run_fork, &result);
+        if (pthread_getattr_default_np(&saved) || pthread_attr_init(&attr) ||
+            pthread_attr_setstacksize(&attr, 64 * 1024) ||
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) ||
+            pthread_setattr_default_np(&attr) ||
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE))
+            abort();
+        result.saved_defaults = &saved;
+        int error = pthread_create(&worker, &attr, run_fork, &result);
+        if (!error)
+            error = pthread_join(worker, NULL);
+        if (pthread_setattr_default_np(&saved))
+            abort();
         pthread_attr_destroy(&attr);
-        if (created != 0) {
-            fprintf(stderr, "pthread_create: %s\n", strerror(created));
-            return 1;
-        }
-        error = pthread_join(worker, NULL);
-        if (error != 0) {
-            fprintf(stderr, "pthread_join: %s\n", strerror(error));
+        pthread_attr_destroy(&saved);
+        if (error) {
+            fprintf(stderr, "small-stack fork worker: %s\n", strerror(error));
             return 1;
         }
     } else {

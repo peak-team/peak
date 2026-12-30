@@ -1202,6 +1202,33 @@ pthread_listener_mark_next_created_thread_helper(void)
     pthread_next_create_is_helper = TRUE;
 }
 
+int
+pthread_listener_create_helper(pthread_t* thread, void* (*start)(void*), void* arg)
+{
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (peak_output_identity_is_fork_child()) {
+        /* A fresh attr is joinable. The application's current default stack
+         * may be too small for the controller's thread snapshots. */
+        pthread_attr_t attr;
+        int error = pthread_attr_init(&attr);
+        if (error != 0)
+            return error;
+        size_t stack_size;
+        error = pthread_attr_getstacksize(&attr, &stack_size);
+        if (!error)
+            error = pthread_attr_setstacksize(&attr, MAX(stack_size, 1024 * 1024));
+        if (!error) {
+            pthread_listener_mark_next_created_thread_helper();
+            error = pthread_create(thread, &attr, start, arg);
+        }
+        pthread_attr_destroy(&attr);
+        return error;
+    }
+#endif
+    pthread_listener_mark_next_created_thread_helper();
+    return pthread_create(thread, NULL, start, arg);
+}
+
 #if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
 gboolean
 pthread_listener_after_fork(void)

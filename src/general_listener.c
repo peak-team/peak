@@ -4933,11 +4933,8 @@ peak_general_listener_controller_start(void)
     pthread_mutex_lock(&general_controller_wake_mutex);
     if (!general_controller_thread_started) {
         general_controller_running = TRUE;
-        pthread_listener_mark_next_created_thread_helper();
-        if (pthread_create(&general_controller_thread,
-                           NULL,
-                           peak_general_controller_thread_main,
-                           NULL) == 0) {
+        if (pthread_listener_create_helper(&general_controller_thread,
+                                           peak_general_controller_thread_main, NULL) == 0) {
             general_controller_thread_started = TRUE;
         } else {
             general_controller_running = FALSE;

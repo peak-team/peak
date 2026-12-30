@@ -9,6 +9,7 @@
 #include "frida-gum.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <unistd.h>
@@ -117,6 +118,8 @@ void pthread_listener_exclude_current_thread(void);
 
 /** Tags the next pthread_create issued by this thread as a PEAK helper. */
 PEAK_PTHREAD_LISTENER_API void pthread_listener_mark_next_created_thread_helper(void);
+
+int pthread_listener_create_helper(pthread_t* thread, void* (*start)(void*), void* arg);
 
 #if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
 /* Rebuild process-local tracking in the single surviving fork thread.

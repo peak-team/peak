@@ -1333,11 +1333,8 @@ peak_start_heartbeat(void)
     } else
 #endif
     {
-        pthread_listener_mark_next_created_thread_helper();
-        heartbeat_create_result = pthread_create(&heartbeat_thread,
-                                                  NULL,
-                                                  peak_heartbeat_monitor,
-                                                  args);
+        heartbeat_create_result = pthread_listener_create_helper(
+            &heartbeat_thread, peak_heartbeat_monitor, args);
     }
     if (heartbeat_create_result != 0) {
         peak_report_snapshot_note_degraded(
