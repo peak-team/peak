@@ -180,19 +180,22 @@ check alone does not establish PC classification or unwind API availability.
 ## Fork safety in Linux preload builds
 
 A computing child may need a new Gum thread context on its first timed
-call. The preload library configures the devkit's embedded GLib to allocate
-slices from Gum's heap so a vanished parent thread cannot leave a locked
-slice cache behind. Before fork, PEAK locks the x86 unwind owner list,
-then the Gum thread-context table and the two private allocator arenas.
-Parent and child release these locks in reverse order. Only the fork
-handlers take the arena locks on PEAK's behalf. Ordinary target callbacks
-do not acquire additional locks for fork coordination.
+call. The preload library configures the embedded GLib to allocate slices
+from Gum's heap. GLib still takes its slice initialization mutex on first
+use by each thread and its slab mutex during deferred thread cleanup.
 
-This uses the spinlock layout of the pinned 17.15.3 Linux x86-64 and Arm64
-devkits. The patcher checks the original allocator object against the
-architecture-specific SHA-256 before exposing its arena pointers. Recheck
-both layouts when upgrading Gum. Rebuild externally provided patched
-devkits to pick up the fork changes.
+Before fork, PEAK locks the x86 unwind owner list where present, the Gum
+thread-context table, the GLib slice initialization and slab mutexes, and
+the two Gum allocator arenas, in that order. Parent and child release the
+locks in reverse order. The fork handlers perform this coordination
+outside ordinary target entry.
+
+The patcher checks architecture-specific SHA-256 fingerprints of the
+original `gummemory.c.o` and `gslice.c.o` members from the pinned 17.15.3
+Linux x86-64 and Arm64 devkits. Unrecognized layouts are rejected before
+the patcher exposes their allocator state. Recheck the layouts when
+upgrading Gum and rebuild externally provided patched devkits to pick up
+the fork changes.
 
 In a Linux glibc preload, PEAK forwards the application's first
 `__register_atfork` call after registering its own callbacks. Registration

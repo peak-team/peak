@@ -150,7 +150,11 @@ int main(int argc, char** argv)
         pthread_t worker;
         check_pthread(pthread_getattr_default_np(&saved), "save defaults");
         check_pthread(pthread_attr_init(&attr), "pthread_attr_init");
-        check_pthread(pthread_attr_setstacksize(&attr, 64 * 1024), "set 64 KiB stack");
+        size_t stack_size = 64 * 1024;
+        long minimum_stack_size = sysconf(_SC_THREAD_STACK_MIN);
+        if (minimum_stack_size > 0 && (size_t)minimum_stack_size > stack_size)
+            stack_size = (size_t)minimum_stack_size;
+        check_pthread(pthread_attr_setstacksize(&attr, stack_size), "set small stack");
         check_pthread(pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED),
                       "set detached");
         check_pthread(pthread_setattr_default_np(&attr), "set process defaults");

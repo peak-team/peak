@@ -1811,6 +1811,17 @@ peak_gum_unlock_mspace(gpointer heap)
 G_GNUC_INTERNAL extern GMutex peak_g__g_thread_gc_lock;
 G_GNUC_INTERNAL extern GQueue peak_g_thread_gc_pending;
 
+G_GNUC_INTERNAL extern guint8 peak_allocator[];
+G_GNUC_INTERNAL extern GMutex peak_gslice_init_mutex;
+
+/* The archive patch verifies the gslice.c.o layout. GLib's private
+ * cleanup takes the slab lock even when slices always use malloc. */
+static GMutex *
+peak_gum_slice_slab_mutex(void)
+{
+    return (GMutex *)(peak_allocator + 0x60);
+}
+
 static void
 peak_gum_fork_reset_gc(void)
 {
@@ -1826,6 +1837,11 @@ peak_gum_fork_lock(void)
     /* Thread-context insertion and retirement may allocate under this lock.
      * Take it first so the child inherits a usable allocator and table. */
     gum_spinlock_acquire(&peak_gum_interceptor_thread_context_lock);
+    /* A fresh thread takes the slice init lock before using its cache.
+     * Quiesce slice initialization and slab operations before locking the
+     * Gum heaps they can allocate from. */
+    g_mutex_lock(&peak_gslice_init_mutex);
+    g_mutex_lock(peak_gum_slice_slab_mutex());
     peak_gum_lock_mspace(peak_gum_mspace_main);
     peak_gum_lock_mspace(peak_gum_mspace_internal);
 }
@@ -1835,6 +1851,8 @@ peak_gum_fork_unlock(void)
 {
     peak_gum_unlock_mspace(peak_gum_mspace_internal);
     peak_gum_unlock_mspace(peak_gum_mspace_main);
+    g_mutex_unlock(peak_gum_slice_slab_mutex());
+    g_mutex_unlock(&peak_gslice_init_mutex);
     gum_spinlock_release(&peak_gum_interceptor_thread_context_lock);
 }
 #endif
