@@ -99,6 +99,11 @@ peak_signal_policy_pop_migration_disabled(void)
 {
 }
 
+void
+peak_signal_policy_controller_after_fork_child(void)
+{
+}
+
 int
 peak_signal_policy_unexpected_delivery_count(void)
 {

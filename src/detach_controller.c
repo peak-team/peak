@@ -687,6 +687,8 @@ peak_detach_controller_atfork_child(void)
     peak_detach_controller_signal_receipts_after_fork_child();
     peak_detach_controller_signal_slots_after_fork_child();
     peak_detach_controller_init_mutation_guard();
+    /* The parent mutation transaction and fork guard both end in the child. */
+    peak_signal_policy_controller_after_fork_child();
     peak_filesystem_stat_guard_controller_after_fork_child();
 }
 

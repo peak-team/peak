@@ -27,6 +27,7 @@
 #if defined(__linux__)
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #endif
 
 static int failures = 0;
@@ -5385,6 +5386,71 @@ run_signal_reserve_helper_auto(void)
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+#if defined(PEAK_ENABLE_TEST_HOOKS) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
+static volatile sig_atomic_t fork_signal_delivered;
+
+static void
+fork_signal_handler(int signum)
+{
+    fork_signal_delivered = signum;
+}
+
+static void
+check_fork_signal_delivery(int reserved)
+{
+    struct sigaction action = { .sa_handler = fork_signal_handler };
+    sigemptyset(&action.sa_mask);
+    int migrations = peak_signal_policy_migration_count();
+
+    int result = sigaction(reserved, &action, NULL);
+    check_int("application sigaction on reserved signal", result, 0);
+    if (result == 0) {
+        check_int("raise application's signal", raise(reserved), 0);
+        check_int("application handler received signal", fork_signal_delivered,
+                  reserved);
+        check_int("PEAK migrated its reservation",
+                  peak_signal_policy_migration_count(), migrations + 1);
+    }
+}
+
+static int
+run_signal_reserve_fork_child(void)
+{
+    int reserved = peak_signal_policy_reserved_signal();
+    if (reserved < SIGRTMIN || reserved > SIGRTMAX) {
+        fprintf(stderr, "expected an automatically reserved realtime signal\n");
+        return EXIT_FAILURE;
+    }
+
+    peak_detach_controller_test_register_atfork();
+    /* Model a parent transaction's hold in addition to the atfork guard. */
+    peak_signal_policy_push_migration_disabled();
+    pid_t child = fork();
+    if (child == 0) {
+        check_fork_signal_delivery(reserved);
+        _exit(failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    peak_signal_policy_pop_migration_disabled();
+    if (child < 0) {
+        perror("fork");
+        return EXIT_FAILURE;
+    }
+
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    check_true("child used the inherited reservation",
+               waited == child && WIFEXITED(status) &&
+               WEXITSTATUS(status) == EXIT_SUCCESS);
+    check_int("parent still owns its original reservation",
+              peak_signal_policy_reserved_signal(), reserved);
+    check_fork_signal_delivery(reserved);
+    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+#endif
+
 static int
 run_accounting_snapshot_contention(void)
 {
@@ -5584,7 +5650,7 @@ main(int argc, char** argv)
 {
     if (argc != 2) {
         fprintf(stderr,
-                "usage: %s strict|strict-helper-empty|cached-helper-configuration|strict-helper-stale-caller|fake-helper-trace-disabled-stop-window|fake-helper-shutdown-sequence|fake-helper-batch-attach|fake-helper-arm64-attach-plan|fake-helper-batch-detach|fake-helper-batch-abort-rollback|fake-helper-batch-mixed|fake-helper-batch-missing-gum-snapshot|fake-helper-listener-canonical-address|fake-helper-listener-ambiguous-address|fake-helper-batch-canonical-duplicate|fake-helper-batch-reattach|batch-guards|invalid|fake-helper-gum-pc-corridor|fake-helper-reattach-patch-entry|fake-helper-fail-closed|fake-helper-auto-fallback|fake-helper-auto-mpi|cached-auto-backend-configuration|signal-event-futex|signal-backend-blocked-thread|signal-backend-missing-thread-gate|helper-backend-missing-thread-gate|signal-reserve-early-never|signal-reserve-helper-auto|accounting-snapshot-contention|accounting-snapshot-concurrent\n",
+                "usage: %s strict|strict-helper-empty|cached-helper-configuration|strict-helper-stale-caller|fake-helper-trace-disabled-stop-window|fake-helper-shutdown-sequence|fake-helper-batch-attach|fake-helper-arm64-attach-plan|fake-helper-batch-detach|fake-helper-batch-abort-rollback|fake-helper-batch-mixed|fake-helper-batch-missing-gum-snapshot|fake-helper-listener-canonical-address|fake-helper-listener-ambiguous-address|fake-helper-batch-canonical-duplicate|fake-helper-batch-reattach|batch-guards|invalid|fake-helper-gum-pc-corridor|fake-helper-reattach-patch-entry|fake-helper-fail-closed|fake-helper-auto-fallback|fake-helper-auto-mpi|cached-auto-backend-configuration|signal-event-futex|signal-backend-blocked-thread|signal-backend-missing-thread-gate|helper-backend-missing-thread-gate|signal-reserve-early-never|signal-reserve-helper-auto|signal-reserve-fork-child|accounting-snapshot-contention|accounting-snapshot-concurrent\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -5699,6 +5765,11 @@ main(int argc, char** argv)
     if (strcmp(argv[1], "signal-reserve-helper-auto") == 0) {
         return run_signal_reserve_helper_auto();
     }
+#if defined(PEAK_ENABLE_TEST_HOOKS) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
+    if (strcmp(argv[1], "signal-reserve-fork-child") == 0) {
+        return run_signal_reserve_fork_child();
+    }
+#endif
     if (strcmp(argv[1], "accounting-snapshot-contention") == 0) {
         return run_accounting_snapshot_contention();
     }

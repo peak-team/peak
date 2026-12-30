@@ -1426,6 +1426,12 @@ peak_signal_policy_pop_migration_disabled(void)
     }
 }
 
+void
+peak_signal_policy_controller_after_fork_child(void)
+{
+    atomic_store_explicit(&migration_disabled_depth, 0, memory_order_release);
+}
+
 #ifdef PEAK_ENABLE_TEST_HOOKS
 int
 peak_signal_policy_test_block_reserved_for_current_thread(void)

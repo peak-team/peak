@@ -163,6 +163,15 @@ set_tests_properties(test_detach_controller_signal_reserve_helper_auto
     ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict;PEAK_DETACH_BACKEND=helper;PEAK_DETACH_SIGNAL=auto;PEAK_DETACH_HELPER=/no/such/peak_detach_helper"
 )
 
+if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
+  add_test(NAME test_detach_controller_signal_reserve_fork_child
+    COMMAND test_detach_controller signal-reserve-fork-child)
+  set_tests_properties(test_detach_controller_signal_reserve_fork_child
+    PROPERTIES
+      TIMEOUT 5
+      ENVIRONMENT "PEAK_TARGET=peak_probe;PEAK_DETACH_SIGNAL=auto;PEAK_SIGNAL_RESERVE_EARLY=always")
+endif()
+
 add_test(NAME test_detach_controller_require_env
   COMMAND test_detach_controller strict
 )
