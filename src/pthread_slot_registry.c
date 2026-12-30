@@ -559,7 +559,10 @@ peak_pthread_slot_registry_mark_final_destructor(
             *last_application_thread = true;
             for (size_t i = 0; i < registry->next_slot; ++i) {
                 const PeakPthreadSlotRegistryEntry* peer = &registry->entries[i];
-                if (peer->occupied && !peer->final_destructor_pass) {
+                /* A reservation can fail to publish and never get a TLS
+                 * destructor. The controller verifies actual kernel tasks. */
+                if (peer->occupied && peer->kernel_tid > 0 &&
+                    !peer->final_destructor_pass) {
                     *last_application_thread = false;
                     break;
                 }

@@ -421,7 +421,7 @@ run_detach_reuse_check(void)
     pthread_t tid = pthread_self();
     PeakPthreadSlotToken previous, current, captured;
     PeakPthreadDetachedCandidate candidate;
-    bool pending;
+    bool pending, last;
 
     CHECK(peak_pthread_slot_registry_init(&registry, 2));
     CHECK(peak_pthread_slot_registry_reserve_insert(&registry, tid, &previous));
@@ -432,6 +432,15 @@ run_detach_reuse_check(void)
 
     /* Reuse the identity before the successful detach is published. */
     CHECK(peak_pthread_slot_registry_reserve_insert(&registry, tid, &current));
+    /* An unpublished reservation cannot veto exit observation. Once it
+     * records a kernel TID, its final destructor must be seen too. */
+    CHECK(peak_pthread_slot_registry_mark_final_destructor(
+        &registry, previous, NULL, &last));
+    CHECK(last);
+    CHECK(peak_pthread_slot_registry_mark_kernel_tid(&registry, current, 1002));
+    CHECK(peak_pthread_slot_registry_mark_final_destructor(
+        &registry, previous, NULL, &last));
+    CHECK(!last);
     CHECK(peak_pthread_slot_registry_mark_detached(&registry, captured, &pending));
     CHECK(pending);
     CHECK(peak_pthread_slot_registry_snapshot_exit_pending(
@@ -443,7 +452,6 @@ run_detach_reuse_check(void)
 
     CHECK(peak_pthread_slot_registry_capture(&registry, tid, &captured));
     CHECK(captured.generation == current.generation);
-    CHECK(peak_pthread_slot_registry_mark_kernel_tid(&registry, current, 1002));
     CHECK(peak_pthread_slot_registry_mark_final_destructor(
         &registry, current, &pending, NULL));
     CHECK(!pending);

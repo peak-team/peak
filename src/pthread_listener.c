@@ -306,12 +306,26 @@ peak_pthread_start_cleanup(void* data)
 {
     PeakPthreadStartContext* context = data;
 
+    if (!context->skip_tracking && !pthread_slot_identity.valid) {
 #ifdef PEAK_HAVE_FORK_PROFILE
-    /* An untracked application thread has no PEAK key destructor. If one
-     * of its application destructors forks, the child must watch for exit. */
-    if (!context->skip_tracking && !pthread_slot_identity.valid)
+        /* This worker has no PEAK key destructor. A fork during application
+         * TLS cleanup must still watch for the child's last thread to exit. */
         pthread_slot_identity.destructor_passes = PEAK_PTHREAD_DESTRUCTOR_ITERATIONS;
 #endif
+        /* If cancellation sees PENDING, the wait cleanup abandons the
+         * handshake and the creator removes the reserve. READY transfers
+         * that responsibility to the worker. No callback used this slot. */
+        if (atomic_load_explicit(&context->handshake_state, memory_order_acquire) ==
+                PEAK_PTHREAD_START_READY &&
+            context->tracked) {
+            PeakPthreadSlotToken token = {
+                .slot = context->slot,
+                .generation = context->generation,
+            };
+            (void)peak_pthread_slot_registry_compare_remove_token(
+                &pthread_slot_registry, token, true);
+        }
+    }
     peak_pthread_start_context_release(context);
 }
 
@@ -343,20 +357,15 @@ peak_pthread_start(void* data)
                 peak_pthread_start_elapsed_ms(&wait_started) : -1.0);
     }
     if (!context->skip_tracking &&
-        handshake_state == PEAK_PTHREAD_START_READY) {
-        if (context->tracked) {
-            if (pthread_listener_publish_current_slot(context->slot,
-                                                       context->generation) &&
-                tid_mapping_initialized) {
-                PeakPthreadSlotToken token = {
-                    .slot = context->slot,
-                    .generation = context->generation,
-                };
-                (void)peak_pthread_slot_registry_mark_kernel_tid(
-                    &pthread_slot_registry,
-                    token,
-                    pthread_listener_current_kernel_tid());
-            }
+        handshake_state == PEAK_PTHREAD_START_READY && context->tracked) {
+        PeakPthreadSlotToken token = {
+            .slot = context->slot,
+            .generation = context->generation,
+        };
+        if (pthread_listener_publish_current_slot(token.slot, token.generation) &&
+            tid_mapping_initialized) {
+            (void)peak_pthread_slot_registry_mark_kernel_tid(
+                &pthread_slot_registry, token, pthread_listener_current_kernel_tid());
         }
     }
     (void)peak_signal_policy_unblock_reserved_for_current_thread();
