@@ -22,6 +22,8 @@ PEAK_SIGNAL_POLICY_INTERNAL void peak_signal_policy_configure(void);
 PEAK_SIGNAL_POLICY_INTERNAL void peak_signal_policy_set_reserved_signal(int signum);
 PEAK_SIGNAL_POLICY_INTERNAL void peak_signal_policy_clear_reserved_signal(void);
 PEAK_SIGNAL_POLICY_INTERNAL int peak_signal_policy_reserved_signal(void);
+PEAK_SIGNAL_POLICY_INTERNAL int peak_signal_policy_is_protective_handler(
+    const struct sigaction* action);
 
 PEAK_SIGNAL_POLICY_INTERNAL void peak_signal_policy_enter_internal(void);
 PEAK_SIGNAL_POLICY_INTERNAL void peak_signal_policy_leave_internal(void);

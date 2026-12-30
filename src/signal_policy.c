@@ -1232,6 +1232,13 @@ peak_signal_policy_protective_handler(int signo,
     peak_signal_policy_note_unexpected_delivery();
 }
 
+int
+peak_signal_policy_is_protective_handler(const struct sigaction* action)
+{
+    return (action->sa_flags & SA_SIGINFO) != 0 &&
+           action->sa_sigaction == peak_signal_policy_protective_handler;
+}
+
 static int
 peak_signal_policy_install_protective_handler(int signum)
 {
@@ -1395,9 +1402,16 @@ peak_signal_policy_last_conflict_api(void)
 void
 peak_signal_policy_push_migration_disabled(void)
 {
-    atomic_fetch_add_explicit(&migration_disabled_depth,
-                              1,
-                              memory_order_acq_rel);
+    /* The controller serializes holds. Drain any migration before raising
+     * the outermost hold, while a peer holding this mutex can still finish.
+     * Nested holds may be entered with other threads stopped. */
+    int outermost = atomic_load_explicit(&migration_disabled_depth,
+                                         memory_order_acquire) == 0;
+    if (outermost)
+        pthread_mutex_lock(&migration_mutex);
+    atomic_fetch_add_explicit(&migration_disabled_depth, 1, memory_order_acq_rel);
+    if (outermost)
+        pthread_mutex_unlock(&migration_mutex);
 }
 
 void

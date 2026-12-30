@@ -650,7 +650,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
    PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
   target_link_options(test_detach_controller PRIVATE
     -Wl,--wrap=peak_signal_policy_send_thread_signal)
-  foreach(preflight_case scalar batch clean_scalar clean_batch)
+  foreach(preflight_case scalar batch clean_scalar clean_batch clean_migration clean_recycled_signal)
     set(preflight_env
       "PEAK_TARGET=strict_helper_target;PEAK_SAFE_DETACH_MODE=signal;PEAK_DETACH_BACKEND=signal;PEAK_DETACH_HELPER=/no/such/peak_detach_helper")
     if(preflight_case MATCHES "batch")
@@ -658,6 +658,11 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
     endif()
     if(preflight_case MATCHES "clean")
       list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_CLEAN=1")
+    endif()
+    if(preflight_case STREQUAL "clean_migration")
+      list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_MIGRATION=1")
+    elseif(preflight_case STREQUAL "clean_recycled_signal")
+      list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_RECYCLED_SIGNAL=1")
     endif()
     add_test(NAME test_detach_controller_signal_preflight_${preflight_case}
       COMMAND test_detach_controller signal-preflight-contamination)

@@ -2049,21 +2049,21 @@ peak_detach_controller_signal_instruction_range_contains(uint64_t address,
 }
 
 static gboolean
-peak_detach_controller_signal_handler_is_installed(void)
+peak_detach_controller_signal_handler_is_installed(int signum,
+                                                   gboolean* protective)
 {
-    int signum = peak_detach_controller_signal_backend_signum_load();
-    if (signum <= 0) {
-        return FALSE;
-    }
-
     struct sigaction current;
     memset(&current, 0, sizeof(current));
     peak_signal_policy_enter_internal();
     int rc = sigaction(signum, NULL, &current);
     peak_signal_policy_leave_internal();
-    return rc == 0 &&
-           (current.sa_flags & SA_SIGINFO) != 0 &&
-           current.sa_sigaction == peak_detach_controller_signal_handler;
+    gboolean installed = rc == 0 &&
+        (current.sa_flags & SA_SIGINFO) != 0 &&
+        current.sa_sigaction == peak_detach_controller_signal_handler;
+    if (protective != NULL)
+        *protective = !installed && rc == 0 &&
+            peak_signal_policy_is_protective_handler(&current);
+    return installed;
 }
 
 static gboolean
@@ -3060,6 +3060,12 @@ static gboolean
 peak_detach_controller_install_signal_trap_handler(int candidate)
 {
     signal_breakpoint_supported = FALSE;
+    /* A signal migration may refresh the trap mask, but the application
+     * can replace our SIGTRAP handler between mutation transactions. */
+    if (signal_trap_handler_installed &&
+        !peak_detach_controller_signal_trap_handler_is_installed()) {
+        return FALSE;
+    }
     if (!signal_trap_handler_installed) {
         memset(&previous_trap_action, 0, sizeof(previous_trap_action));
         peak_signal_policy_enter_internal();
@@ -3111,28 +3117,22 @@ peak_detach_controller_ensure_signal_backend(PeakDetachStatus* status_out)
         }
         return FALSE;
     }
-    if (reserved_signum != backend_signum) {
-        if (!peak_detach_controller_install_signal_backend_handler(reserved_signum)) {
-            peak_detach_controller_note_failure_detail(
-                "signal-handler-not-installed",
-                0,
-                (uintptr_t)reserved_signum,
-                0);
-            if (status_out != NULL) {
-                *status_out = PEAK_DETACH_STATUS_UNSUPPORTED;
-            }
-            return FALSE;
-        }
+    gboolean protective;
+    gboolean handler_installed =
+        peak_detach_controller_signal_handler_is_installed(reserved_signum, &protective);
+    /* A migration can return to the cached signal number. The protective
+     * handler identifies a PEAK reservation that still needs our handler. */
+    if (protective &&
+        peak_detach_controller_install_signal_backend_handler(reserved_signum)) {
         (void)peak_detach_controller_install_signal_trap_handler(reserved_signum);
         peak_detach_controller_signal_backend_signum_store(reserved_signum);
         backend_signum = reserved_signum;
+        handler_installed =
+            peak_detach_controller_signal_handler_is_installed(reserved_signum, NULL);
     }
-
-    gboolean handler_installed =
-        peak_detach_controller_signal_handler_is_installed();
     int unexpected_deliveries =
         peak_signal_policy_unexpected_delivery_count();
-    if (!handler_installed || unexpected_deliveries != 0) {
+    if (!handler_installed || reserved_signum != backend_signum || unexpected_deliveries != 0) {
         peak_detach_controller_note_failure_detail(
             unexpected_deliveries != 0 ? "signal-unexpected-delivery" :
                                          "signal-handler-not-installed",

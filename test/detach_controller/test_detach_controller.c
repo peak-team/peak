@@ -3364,14 +3364,26 @@ static int preflight_inject;
 static int preflight_unexpected_before;
 static int preflight_injection_rc;
 static int preflight_seen_epoch;
+static int test_expected_stop_signum;
+static void test_migration_at_stop_preflight(void);
+static int start_stop_migration_test(pthread_t* migrator, const int* signum);
+static void finish_stop_migration_test(pthread_t migrator);
+static void test_recycle_signal_before_stop(int signum);
+static void test_native_trap_after_stop(void);
 
 extern int __real_peak_signal_policy_send_thread_signal(pid_t, int, unsigned long);
 int
 __wrap_peak_signal_policy_send_thread_signal(pid_t tid, int signo,
                                             unsigned long cookie)
 {
-    if (atomic_load(&preflight_tracking))
+    if (atomic_load(&preflight_tracking)) {
         atomic_fetch_add(&preflight_normal_sends, 1);
+        if (test_expected_stop_signum != 0 && signo != test_expected_stop_signum) {
+            check_int("STOP packet uses the committed replacement",
+                      signo, test_expected_stop_signum);
+            _exit(EXIT_FAILURE);
+        }
+    }
     if (atomic_exchange(&receipt_fail_next_send, 0)) {
         receipt_failed_tid = (int)tid;
         receipt_failed_signum = signo;
@@ -3400,6 +3412,7 @@ peak_test_after_signal_mask_preflight(int epoch)
 {
     supported_after_preflight(epoch);
     receipt_control_after_preflight(epoch);
+    test_migration_at_stop_preflight();
     if (!preflight_inject)
         return;
     preflight_seen_epoch = epoch;
@@ -3591,6 +3604,13 @@ run_signal_preflight_contamination(int batch, int inject)
         .interceptor = interceptor, .listener = listener,
         .operation = PEAK_DETACH_OPERATION_DETACH
     };
+    pthread_t migrator;
+    int migration_fixture = 0;
+    if (getenv("PEAK_TEST_PREFLIGHT_MIGRATION") != NULL)
+        migration_fixture = start_stop_migration_test(&migrator, &signo);
+    bool recycled_signal = getenv("PEAK_TEST_PREFLIGHT_RECYCLED_SIGNAL") != NULL;
+    if (recycled_signal)
+        test_recycle_signal_before_stop(signo);
     preflight_inject = inject;
     for (int operation = 0; operation < (inject ? 1 : 2); operation++) {
         PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
@@ -3686,6 +3706,8 @@ run_signal_preflight_contamination(int batch, int inject)
                   peak_detach_controller_test_thread_creation_gate_epoch(), 0);
         request.operation = PEAK_DETACH_OPERATION_REATTACH;
     }
+    if (recycled_signal)
+        test_native_trap_after_stop();
     /* The original target remains alive through every prepare and assertion. */
     check_int("preflight target still alive",
               (int)syscall(SYS_tgkill, getpid(), atomic_load(&preflight_worker_tid), 0), 0);
@@ -3717,6 +3739,8 @@ run_signal_preflight_contamination(int batch, int inject)
     fprintf(stderr, "preflight-application-sigaction signum=%d rc=%d errno=%d\n",
             signo, action_rc, errno);
     check_int("ordinary application sigaction remains accepted", action_rc, 0);
+    if (migration_fixture)
+        finish_stop_migration_test(migrator);
     atomic_store(&preflight_worker_running, 0);
     check_int("preflight worker pthread_join", pthread_join(worker, NULL), 0);
 cleanup_gum:
@@ -5424,6 +5448,11 @@ static bool fork_test_mask;
 static atomic_bool fork_start_mask;
 static atomic_bool fork_mask_locked;
 static atomic_bool fork_release_mask;
+static atomic_bool stop_migration_returned;
+static atomic_bool stop_migration_release;
+static int stop_migration_signum;
+static atomic_int stop_migration_status;
+static bool stop_migration_checked;
 
 static bool
 wait_for_fork_test_flag(const atomic_bool* flag)
@@ -5468,6 +5497,11 @@ fork_signal_migrator(void* argument)
     fork_migrator = true;
     int rc = sigaction(*(const int*)argument, &action, NULL);
     fork_migrator = false;
+    if (stop_migration_signum != 0) {
+        atomic_store(&stop_migration_status, rc);
+        atomic_store(&stop_migration_returned, true);
+        (void)wait_for_fork_test_flag(&stop_migration_release);
+    }
     pthread_testcancel();
     return (void*)(intptr_t)rc;
 }
@@ -5516,6 +5550,82 @@ check_fork_during_signal_migration(bool cancel_worker)
     check_true("child migrated the inherited replacement",
                child > 0 && waitpid(child, &status, 0) == child &&
                WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
+}
+
+static int
+start_stop_migration_test(pthread_t* migrator, const int* signum)
+{
+    stop_migration_signum = *signum;
+    if (pthread_create(migrator, NULL, fork_signal_migrator, (void*)signum) != 0) {
+        check_true("start STOP migration worker", false);
+        return 0;
+    }
+    check_true("migration is scanning candidates before STOP",
+               wait_for_fork_test_flag(&fork_candidate_ready));
+    return 1;
+}
+
+static void
+test_migration_at_stop_preflight(void)
+{
+    if (stop_migration_signum == 0 || stop_migration_checked)
+        return;
+
+    stop_migration_checked = true;
+    check_true("STOP drained migration before mask preflight",
+               atomic_load(&fork_migration_requested));
+    /* On the old path STOP never requested the mutex. Let the migration
+     * finish here to expose the stale preflight signal without sending it. */
+    atomic_store(&fork_migration_requested, true);
+    check_true("migration returned by STOP mask preflight",
+               wait_for_fork_test_flag(&stop_migration_returned));
+    check_int("migration completed before STOP", atomic_load(&stop_migration_status), 0);
+    int replacement = peak_signal_policy_reserved_signal();
+    check_true("STOP selected the committed replacement",
+               replacement > 0 && replacement != stop_migration_signum);
+    test_expected_stop_signum = replacement;
+    if (failures)
+        _exit(EXIT_FAILURE);
+}
+
+static void
+finish_stop_migration_test(pthread_t migrator)
+{
+    atomic_store(&fork_migration_requested, true);
+    atomic_store(&stop_migration_release, true);
+    check_int("join STOP migration worker", pthread_join(migrator, NULL), 0);
+    check_true("STOP reached the migration test hook", stop_migration_checked);
+}
+
+static void
+test_recycle_signal_before_stop(int signum)
+{
+    struct sigaction action = { .sa_handler = fork_signal_handler };
+    sigemptyset(&action.sa_mask);
+    check_int("install native trap handler", sigaction(SIGTRAP, &action, NULL), 0);
+    check_int("move reservation off first signal", sigaction(signum, &action, NULL), 0);
+    int replacement = peak_signal_policy_reserved_signal();
+    check_true("reservation moved to another signal", replacement != signum);
+    struct sigaction restore = { .sa_handler = SIG_DFL };
+    sigemptyset(&restore.sa_mask);
+    check_int("make first signal available again", sigaction(signum, &restore, NULL), 0);
+    check_int("move reservation back to first signal", sigaction(replacement, &action, NULL), 0);
+    check_int("reservation returned to first signal",
+              peak_signal_policy_reserved_signal(), signum);
+}
+
+static void
+test_native_trap_after_stop(void)
+{
+    struct sigaction current;
+    int rc = sigaction(SIGTRAP, NULL, &current);
+    bool preserved = rc == 0 && current.sa_handler == fork_signal_handler;
+    check_true("signal reconfiguration preserves the native trap handler", preserved);
+    if (preserved) {
+        fork_signal_delivered = 0;
+        check_int("raise application trap after physical reattach", raise(SIGTRAP), 0);
+        check_int("application receives its trap", fork_signal_delivered, SIGTRAP);
+    }
 }
 
 /* Registered before the controller so prepare runs after its barrier. */

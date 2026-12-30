@@ -26,6 +26,13 @@ peak_signal_policy_clear_reserved_signal(void)
 }
 
 int
+peak_signal_policy_is_protective_handler(const struct sigaction* action)
+{
+    (void)action;
+    return 0;
+}
+
+int
 peak_signal_policy_reserved_signal(void)
 {
     return 0;
