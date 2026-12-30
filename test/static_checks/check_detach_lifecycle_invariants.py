@@ -2778,9 +2778,12 @@ def check_exclusive_time_nonnegative(repo_root):
             "exclusive duration helper must return zero for underflow")
     require("total_duration - child_duration" in helper,
             "exclusive duration helper must preserve positive self time")
-    require(leave.count("peak_general_listener_exclusive_duration") >= 2,
-            "on_leave must use the exclusive duration clamp in both fast and "
-            "strict/detach paths")
+    fast_leave = extract_function(source, "peak_general_listener_fast_on_leave")
+    for callback in (leave, fast_leave):
+        clamp = callback.find("peak_general_listener_exclusive_duration(")
+        record = callback.find("peak_general_listener_record_timing(")
+        require(0 <= clamp < record,
+                "each return path must clamp exclusive duration before recording it")
     require("end_time - thread_data.child_time[thread_data.level]" not in leave,
             "on_leave must not accumulate open-coded negative exclusive time")
     require("exclusive_time[i] < 0.0" in sanitize and

@@ -57,6 +57,7 @@ def main():
     generic_enter = function_body(source, "peak_general_listener_on_enter")
     enter = function_body(source, "peak_general_listener_fast_on_enter")
     leave = function_body(source, "peak_general_listener_fast_on_leave")
+    record_timing = function_body(source, "peak_general_listener_record_timing")
     initialize = function_body(
         source, "peak_general_listener_thread_state_initialize"
     )
@@ -147,6 +148,7 @@ def main():
     for name, body in (
         ("enter", enter),
         ("leave", leave),
+        ("timing update", record_timing),
         ("threshold publish", threshold_publish),
         ("threshold snapshot publish", threshold_publish_snapshot),
         ("threshold initial snapshot", threshold_initial_snapshot),
@@ -174,12 +176,25 @@ def main():
         "PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE 64" in source
         and "guint8* fast_stats = (guint8*)self->fast_active" in source
         and "self->num_calls = (gulong*)(fast_stats + 8)" in source
-        and "self->total_time = (gdouble*)(fast_stats + 16)" in source
-        and "self->exclusive_time = (gdouble*)(fast_stats + 24)" in source
-        and "self->max_time = (gfloat*)(fast_stats + 32)" in source
-        and "self->min_time = (gfloat*)(fast_stats + 36)" in source
+        and "self->total_time = (_Atomic double*)(fast_stats + 16)" in source
+        and "self->exclusive_time = (_Atomic double*)(fast_stats + 24)" in source
+        and "self->max_time = (_Atomic float*)(fast_stats + 32)" in source
+        and "self->min_time = (_Atomic float*)(fast_stats + 36)" in source
+        and "self->timed_calls = (_Atomic gulong*)(fast_stats + 40)" in source
         and "peak_general_listener_num_calls_slot(self, index)" in enter,
         "per-thread accounting must remain isolated and coalesced by cache line",
+    )
+    publish_timing = "atomic_store_explicit(timed_calls, completed + 1, memory_order_release)"
+    require(
+        publish_timing in record_timing
+        and "atomic_load_explicit" in record_timing
+        and not re.search(
+            r"atomic_(?:fetch|exchange|compare_exchange)|memory_order_(?!relaxed)",
+            record_timing.replace(publish_timing, ""),
+        )
+        and "peak_general_listener_record_timing(" in leave
+        and "peak_general_listener_record_timing(" in function_body(source, "peak_general_listener_on_leave"),
+        "both return paths must update single-writer timing with relaxed loads and stores",
     )
     require(
         "peak_general_listener_map_zeroed(" in listener_init

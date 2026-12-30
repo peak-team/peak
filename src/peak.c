@@ -1936,11 +1936,8 @@ peak_mpi_runtime_allows_collectives(void)
 #endif
 
 static void
-peak_fini_impl(bool on_controller_thread, size_t timing_slot)
+peak_fini_impl(bool on_controller_thread)
 {
-#ifndef PEAK_HAVE_FORK_PROFILE
-    (void)timing_slot;
-#endif
 #ifdef PEAK_HAVE_FORK_PROFILE
     /* Finalization has claimed peak_fini_state. Wait for any fork snapshot
      * admitted before that claim before releasing its runtime resources. */
@@ -1997,7 +1994,7 @@ peak_fini_impl(bool on_controller_thread, size_t timing_slot)
      * parent's MPI communicator, module loader or other process services. */
     if (peak_output_identity_is_fork_child()) {
         peak_general_listener_suspend_callbacks();
-        peak_general_listener_print_fork_child(timing_slot);
+        peak_general_listener_print_fork_child();
         return;
     }
 #endif
@@ -2105,8 +2102,7 @@ peak_fini_impl(bool on_controller_thread, size_t timing_slot)
             peak_general_listener_print_with_mpi_job_policy(
                 output_mode,
                 TRUE,
-                &report_write_succeeded,
-                SIZE_MAX);
+                &report_write_succeeded);
         report_published = 1;
     }
 
@@ -2205,8 +2201,7 @@ peak_fini_impl(bool on_controller_thread, size_t timing_slot)
             peak_general_listener_print_with_mpi_job_policy(
                 output_mode,
                 found_MPI ? TRUE : FALSE,
-                &report_write_succeeded,
-                SIZE_MAX);
+                &report_write_succeeded);
         report_published = 1;
     }
     /*
@@ -2365,7 +2360,7 @@ peak_fini_impl(bool on_controller_thread, size_t timing_slot)
 #ifdef HAVE_MPI
     /* A PID attachment makes no guarantees about participation by peer ranks. */
     (void)peak_general_listener_print_with_mpi_job_policy(
-        PEAK_OUTPUT_AGGREGATION_LOCAL, found_MPI != 0, NULL, SIZE_MAX);
+        PEAK_OUTPUT_AGGREGATION_LOCAL, found_MPI != 0, NULL);
 #else
     (void)peak_general_listener_print(0, NULL);
 #endif
@@ -2466,7 +2461,7 @@ void peak_fini()
             peak_fini_cancellation_restore(saved_cancel_state);
             return;
         }
-        peak_fini_impl(false, SIZE_MAX);
+        peak_fini_impl(false);
         peak_fini_publish_done();
         peak_fini_cancellation_restore(saved_cancel_state);
         return;
@@ -2660,7 +2655,7 @@ static _Atomic bool fork_child_watch_thread_exit;
 enum {
     PEAK_CHILD_EXIT_IDLE,
     PEAK_CHILD_EXIT_REPORT_DONE,
-    PEAK_CHILD_EXIT_SLOT_BASE,
+    PEAK_CHILD_EXIT_REPORT_REQUESTED,
 };
 static _Atomic int peak_child_exit_report;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && sizeof(_Atomic int) == 4 &&
@@ -2681,19 +2676,16 @@ peak_fork_request_immediate_exit_report(void)
     /* A signal may have interrupted a lock owner. Leave that state alone
      * and bound the reporting attempt even if the controller is stuck. */
     const struct timespec timeout = { .tv_nsec = 100000000L };
-    size_t slot;
-    int request = pthread_listener_current_thread_slot(&slot)
-        ? (int)slot + PEAK_CHILD_EXIT_SLOT_BASE : INT_MAX;
     int expected = PEAK_CHILD_EXIT_IDLE;
     if (!atomic_compare_exchange_strong_explicit(
-            &peak_child_exit_report, &expected, request,
+            &peak_child_exit_report, &expected, PEAK_CHILD_EXIT_REPORT_REQUESTED,
             memory_order_release, memory_order_relaxed))
         return;
     peak_general_listener_controller_wake();
 
     (void)peak_exec_raw_syscall6(
         SYS_futex, (long)&peak_child_exit_report,
-        FUTEX_WAIT_PRIVATE, request,
+        FUTEX_WAIT_PRIVATE, PEAK_CHILD_EXIT_REPORT_REQUESTED,
         (long)&timeout, 0, 0);
 }
 
@@ -2765,12 +2757,12 @@ peak_fork_profile_child(void)
 bool
 peak_fork_report_immediate_exit(void)
 {
-    int request = atomic_load_explicit(&peak_child_exit_report, memory_order_acquire);
-    if (request < PEAK_CHILD_EXIT_SLOT_BASE)
+    if (atomic_load_explicit(&peak_child_exit_report, memory_order_acquire) !=
+        PEAK_CHILD_EXIT_REPORT_REQUESTED)
         return false;
     int expected = PEAK_FINI_NOT_STARTED;
     if (atomic_compare_exchange_strong(&peak_fini_state, &expected, PEAK_FINI_IN_PROGRESS)) {
-        peak_fini_impl(true, (size_t)(request - PEAK_CHILD_EXIT_SLOT_BASE));
+        peak_fini_impl(true);
         atomic_store(&peak_fini_state, PEAK_FINI_DONE);
     }
 
@@ -2841,8 +2833,8 @@ peak_fork_report_after_thread_exit(void)
     int expected = PEAK_FINI_NOT_STARTED;
     if (atomic_compare_exchange_strong(&peak_fini_state, &expected, PEAK_FINI_IN_PROGRESS)) {
         /* If procfs became unavailable, stop the helpers so they cannot
-         * keep the process alive. Only the atomic counts are safe then. */
-        peak_fini_impl(true, exited > 0 ? SIZE_MAX : SIZE_MAX - 1);
+         * keep the process alive. */
+        peak_fini_impl(true);
         atomic_store(&peak_fini_state, PEAK_FINI_DONE);
     }
     return true;
@@ -2857,12 +2849,8 @@ peak_fork_profile_finish(void)
     int expected = PEAK_FINI_NOT_STARTED;
     if (!atomic_compare_exchange_strong(&peak_fini_state, &expected, PEAK_FINI_IN_PROGRESS))
         return;
-    if (fork_child_started) {
-        size_t slot;
-        if (!pthread_listener_current_thread_slot(&slot))
-            slot = SIZE_MAX - 1;
-        peak_fini_impl(false, slot);
-    }
+    if (fork_child_started)
+        peak_fini_impl(false);
     atomic_store(&peak_fini_state, PEAK_FINI_DONE);
 }
 #endif

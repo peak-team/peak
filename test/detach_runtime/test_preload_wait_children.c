@@ -308,11 +308,26 @@ static void* delayed_child_target(void* unused)
     return NULL;
 }
 
-__attribute__((noinline, visibility("default")))
-void peak_preload_exit_worker_target(void)
+static atomic_bool live_worker_ready;
+static atomic_bool live_worker_can_return;
+
+static void wait_for_live_worker_release(void)
 {
-    const struct timespec duration = { .tv_nsec = 1000000L };
-    (void)nanosleep(&duration, NULL);
+    atomic_store_explicit(&live_worker_ready, true, memory_order_release);
+    while (!atomic_load_explicit(&live_worker_can_return, memory_order_acquire))
+        sched_yield();
+}
+
+__attribute__((noinline, visibility("default")))
+void peak_preload_exit_worker_target(long duration_ns)
+{
+    if (duration_ns == 0) {
+        wait_for_live_worker_release();
+        return;
+    }
+    struct timespec duration = { .tv_nsec = duration_ns };
+    while (nanosleep(&duration, &duration) == -1 && errno == EINTR)
+        continue;
 }
 
 /* The fork caller is the only application thread in the child. In one mode
@@ -332,7 +347,7 @@ static void* fork_from_worker(void* data)
             pthread_t peer;
             /* Only the fork caller records this target. Its timing must
              * survive pthread_exit even though the remaining peer never joins it. */
-            peak_preload_exit_worker_target();
+            peak_preload_exit_worker_target(1000000L);
             if (pthread_create(&peer, NULL, delayed_child_target, NULL) != 0)
                 _exit(3);
             pthread_exit(NULL);
@@ -451,15 +466,21 @@ static void immediate_exit_signal_handler(int signal_number)
     _exit(42);
 }
 
-static atomic_bool live_worker_completed_call;
-
-static void* live_exit_worker(void* unused)
+static void* retired_exit_worker(void* unused)
 {
     (void)unused;
-    for (;;) {
-        peak_preload_exit_worker_target();
-        atomic_store_explicit(&live_worker_completed_call, true, memory_order_release);
-    }
+    peak_preload_exit_worker_target(20000000L);
+    return NULL;
+}
+
+static void* live_exit_worker(void* in_flight)
+{
+    peak_preload_exit_worker_target(10000000L);
+    peak_preload_exit_worker_target(30000000L);
+    if (*(const bool*)in_flight)
+        peak_preload_exit_worker_target(0);
+    else
+        wait_for_live_worker_release();
     return NULL;
 }
 
@@ -483,7 +504,9 @@ int main(int argc, char** argv)
         return earlier_prepare_case();
 
     int stalled_report = argc == 2 && strcmp(argv[1], "signal-exit-stalled-report") == 0;
-    int live_exit = argc == 2 && strcmp(argv[1], "live-worker-exit") == 0;
+    bool racing_exit = argc == 2 && strcmp(argv[1], "live-worker-returning") == 0;
+    bool in_flight = racing_exit || (argc == 2 && strcmp(argv[1], "live-worker-in-flight") == 0);
+    bool live_exit = in_flight || (argc == 2 && strcmp(argv[1], "live-worker-exit") == 0);
     int signal_exit = live_exit || stalled_report || (argc == 2 && strcmp(argv[1], "signal-exit") == 0);
     int raw_exit = signal_exit || (argc == 2 && strcmp(argv[1], "raw-exit") == 0);
     int parallel_warm = argc == 2 && strcmp(argv[1], "parallel-warm") == 0;
@@ -511,10 +534,17 @@ int main(int argc, char** argv)
                 _exit(1);
             if (live_exit) {
                 pthread_t worker;
-                if (pthread_create(&worker, NULL, live_exit_worker, NULL) != 0)
+                if (pthread_create(&worker, NULL, retired_exit_worker, NULL) != 0 ||
+                    pthread_join(worker, NULL) != 0 ||
+                    pthread_create(&worker, NULL, live_exit_worker, &in_flight) != 0)
                     _exit(1);
-                while (!atomic_load_explicit(&live_worker_completed_call, memory_order_acquire))
+                peak_preload_exit_worker_target(20000000L);
+                while (!atomic_load_explicit(&live_worker_ready, memory_order_acquire))
                     sched_yield();
+                if (!in_flight)
+                    exit(42);
+                if (racing_exit)
+                    atomic_store_explicit(&live_worker_can_return, true, memory_order_release);
             }
             if (stalled_report) {
                 atomic_store_explicit(&stall_child_report, true, memory_order_relaxed);

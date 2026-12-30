@@ -284,8 +284,7 @@ print_with_stderr_capture_for_mpi_policy(
     (void)peak_general_listener_print_with_mpi_job_policy(
         PEAK_OUTPUT_AGGREGATION_LOCAL,
         active_mpi_job,
-        &report_write_succeeded,
-        SIZE_MAX);
+        &report_write_succeeded);
     fflush(stderr);
 
     if (dup2(saved_stderr, STDERR_FILENO) < 0) {

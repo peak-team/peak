@@ -15,6 +15,25 @@ FORK_TARGET = "peak_preload_fork_target"
 LIVE_TARGET = "peak_preload_exit_worker_target"
 DIRECTORY_KEY = "PEAK_FORK_REPORT_DIRECTORY="
 CHILD_REPORT_KEY = "PEAK_FORK_CHILD_REPORT="
+LIVE_WORKER_MODES = ("live-worker-exit", "live-worker-in-flight", "live-worker-returning")
+
+
+def check_worker_timing(row, mode):
+    total, exclusive, call_min, call_max, thread_min, thread_max = (
+        float(row[column]) for column in ("total_s", "exclusive_s", "call_min_s",
+                                         "call_max_s", "thread_min_s", "thread_max_s")
+    )
+    # The live worker completes 10 and 30 ms calls. The exiting and
+    # retired threads each complete a 20 ms call. When present, a fifth
+    # call is counted on entry and only the racing worker can finish it.
+    if not (total >= 0.079 and 0.079 <= exclusive <= total + 1e-6 and
+            0.029 <= call_max <= thread_max + 1e-6 and thread_max >= 0.039 and
+            thread_min >= 0.019 and total - thread_min - thread_max >= 0.019):
+        raise SystemExit(f"missing completed worker timing in {mode}: {row}")
+    if mode != "live-worker-returning" and not (
+        0.009 <= call_min <= thread_min + 1e-6 and abs(total - exclusive) < 1e-6
+    ):
+        raise SystemExit(f"unexpected timing for the four completed calls: {row}")
 
 
 def check_case(library, executable, mode, *, max_threads=64, fail_signal_init=False):
@@ -27,7 +46,7 @@ def check_case(library, executable, mode, *, max_threads=64, fail_signal_init=Fa
                          "early-destructor-second": {WAIT_TARGET: 3},
                          "early-destructor-final": {WAIT_TARGET: 1}}
     normal_exit = mode not in ("raw-exit", "signal-exit", "signal-exit-stalled-report",
-                               "live-worker-exit")
+                               *LIVE_WORKER_MODES)
     heartbeat = mode in ("warm", "parallel-warm")
     full_timing = (mode in ("timing", "thread-destructor-second", "early-destructor-second") or
                    mode in direct_children)
@@ -46,7 +65,7 @@ def check_case(library, executable, mode, *, max_threads=64, fail_signal_init=Fa
         PEAK_COST="100",
         PEAK_HEARTBEAT_INTERVAL="0" if full_timing else "0.01",
     )
-    if mode in ("live-worker-exit", "thread-pthread-exit"):
+    if mode in (*LIVE_WORKER_MODES, "thread-pthread-exit"):
         env["PEAK_TARGET"] += f",{LIVE_TARGET}"
     if mode == "signal-exit-stalled-report":
         env["PEAK_OUTPUT_ALLOW_OVERWRITE"] = "1"
@@ -136,6 +155,8 @@ def check_case(library, executable, mode, *, max_threads=64, fail_signal_init=Fa
                     child: (process.pid, {WAIT_TARGET: 2}),
                     fields["second_child_pid"]: (process.pid, {WAIT_TARGET: 2}),
                 }
+                if mode in LIVE_WORKER_MODES:
+                    expected_processes[child][1][LIVE_TARGET] = 4 if mode == "live-worker-exit" else 5
         if mode == "signal-exit-stalled-report":
             if "report_writer_reached_stdio_lock" not in output.splitlines():
                 raise SystemExit("controller never attempted to publish the report")
@@ -153,25 +174,25 @@ def check_case(library, executable, mode, *, max_threads=64, fail_signal_init=Fa
                 raise SystemExit(f"expected a fork report for {parent_pid} -> {pid}, got {matches}")
             with matches[0].open(newline="") as stream:
                 rows = list(csv.DictReader(stream))
+            if pid == child and mode in ("live-worker-exit", "live-worker-in-flight"):
+                partial = [row["capability_partial"] for row in rows
+                           if row["function"] == "PEAK_CAPABILITY_cpu-target"]
+                if partial != ["1" if mode == "live-worker-in-flight" else "0"]:
+                    raise SystemExit(f"{mode}: incorrect CPU timing partial marker: {partial}")
             descendants = [Path(r["function"][len(CHILD_REPORT_KEY):]) for r in rows
                            if r["function"].startswith(CHILD_REPORT_KEY)]
             if sorted(descendants) != sorted(paths[0].glob(f"fork-{pid}-*.csv")):
                 raise SystemExit(f"wrong descendants for {pid}: {descendants}")
             checked_targets = {WAIT_TARGET, FORK_TARGET}
-            if mode == "thread-pthread-exit":
+            if mode in (*LIVE_WORKER_MODES, "thread-pthread-exit"):
                 checked_targets.add(LIVE_TARGET)
             targets = [row for row in rows if row["function"] in checked_targets]
             counts = [(row["function"], int(row["count"])) for row in targets]
             if sorted(counts) != sorted(expected_counts.items()):
                 raise SystemExit(f"incorrect fork counters for {pid}: {counts}, expected {expected_counts}")
-            if mode == "live-worker-exit" and pid == child:
-                worker_rows = [row for row in rows if row["function"] == LIVE_TARGET]
-                if (len(worker_rows) != 1 or int(worker_rows[0]["count"]) == 0 or
-                        any(float(worker_rows[0][column]) != 0
-                            for column in ("total_s", "exclusive_s", "call_min_s",
-                                           "call_max_s", "thread_min_s", "thread_max_s"))):
-                    raise SystemExit(f"expected count-only capture from live peer: {worker_rows}")
             for row in targets:
+                if mode in LIVE_WORKER_MODES and row["function"] == LIVE_TARGET:
+                    check_worker_timing(row, mode)
                 if (row["ever_detached"], row["ever_reattached"]) != ("0", "0"):
                     raise SystemExit(f"unexpected physical transition in {mode}: {row}")
                 if float(row["total_s"]) <= 0:
@@ -185,7 +206,7 @@ def main():
         return
     failures = []
     for mode in ("timing", "warm", "parallel-count", "parallel-warm", "raw-exit", "signal-exit",
-                 "signal-exit-stalled-report", "live-worker-exit", "churn",
+                 "signal-exit-stalled-report", *LIVE_WORKER_MODES, "churn",
                  "earlier-prepare", "thread-return", "thread-pthread-exit",
                  "thread-destructor-second", "thread-destructor-final",
                  "early-destructor-second", "early-destructor-final"):

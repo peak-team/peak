@@ -1438,37 +1438,56 @@ peak_general_listener_num_calls_slot(PeakGeneralListener* listener,
                      thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
 
-static inline gdouble*
+static inline _Atomic double*
 peak_general_listener_total_time_slot(PeakGeneralListener* listener,
                                       size_t thread_id)
 {
-    return (gdouble*)((guint8*)listener->total_time +
+    return (_Atomic double*)((guint8*)listener->total_time +
                       thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
 
-static inline gdouble*
+static inline _Atomic double*
 peak_general_listener_exclusive_time_slot(PeakGeneralListener* listener,
                                           size_t thread_id)
 {
-    return (gdouble*)((guint8*)listener->exclusive_time +
+    return (_Atomic double*)((guint8*)listener->exclusive_time +
                       thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
 
-static inline gfloat*
+static inline _Atomic float*
 peak_general_listener_max_time_slot(PeakGeneralListener* listener,
                                     size_t thread_id)
 {
-    return (gfloat*)((guint8*)listener->max_time +
+    return (_Atomic float*)((guint8*)listener->max_time +
                      thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
 
-static inline gfloat*
+static inline _Atomic float*
 peak_general_listener_min_time_slot(PeakGeneralListener* listener,
                                     size_t thread_id)
 {
-    return (gfloat*)((guint8*)listener->min_time +
+    return (_Atomic float*)((guint8*)listener->min_time +
                      thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
+
+static inline _Atomic gulong*
+peak_general_listener_timed_calls_slot(PeakGeneralListener* listener,
+                                       size_t thread_id)
+{
+    return (_Atomic gulong*)((guint8*)listener->timed_calls +
+                              thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
+}
+
+/* Timing and its completion counter fit in the original 64-byte slot. */
+_Static_assert(sizeof(_Atomic double) == 8 && _Alignof(_Atomic double) <= 8,
+               "atomic double must fit the timing slot");
+_Static_assert(sizeof(_Atomic float) == 4 && _Alignof(_Atomic float) <= 4,
+               "atomic float must fit the timing slot");
+_Static_assert(sizeof(_Atomic gulong) <= 8 && _Alignof(_Atomic gulong) <= 8,
+               "atomic completion count must fit the timing slot");
+_Static_assert(__atomic_always_lock_free(8, 0) &&
+                   __atomic_always_lock_free(4, 0),
+               "timing slots must be lock-free");
 
 static inline _Atomic guint*
 peak_general_listener_fast_active_slot(PeakGeneralListener* listener,
@@ -5060,6 +5079,21 @@ peak_general_listener_num_calls_increment(PeakGeneralListener* listener,
     return next;
 }
 
+static void
+peak_general_listener_reset_timing(PeakGeneralListener* listener, size_t slot)
+{
+    atomic_store_explicit(peak_general_listener_total_time_slot(listener, slot),
+                          0.0, memory_order_relaxed);
+    atomic_store_explicit(peak_general_listener_exclusive_time_slot(listener, slot),
+                          0.0, memory_order_relaxed);
+    atomic_store_explicit(peak_general_listener_max_time_slot(listener, slot),
+                          0.0f, memory_order_relaxed);
+    atomic_store_explicit(peak_general_listener_min_time_slot(listener, slot),
+                          0.0f, memory_order_relaxed);
+    atomic_store_explicit(peak_general_listener_timed_calls_slot(listener, slot),
+                          0, memory_order_relaxed);
+}
+
 static gboolean
 peak_general_listener_retire_listener_slot(PeakGeneralListener* listener,
                                            size_t slot)
@@ -5070,11 +5104,21 @@ peak_general_listener_retire_listener_slot(PeakGeneralListener* listener,
 
     gulong* calls_slot = peak_general_listener_num_calls_slot(listener, slot);
     gulong calls = peak_general_listener_num_calls_load(calls_slot);
-    gdouble total = *peak_general_listener_total_time_slot(listener, slot);
-    gdouble exclusive =
-        *peak_general_listener_exclusive_time_slot(listener, slot);
-    gfloat maximum = *peak_general_listener_max_time_slot(listener, slot);
-    gfloat minimum = *peak_general_listener_min_time_slot(listener, slot);
+    gulong timed_calls = atomic_load_explicit(
+        peak_general_listener_timed_calls_slot(listener, slot),
+        memory_order_relaxed);
+    gdouble total = atomic_load_explicit(
+        peak_general_listener_total_time_slot(listener, slot),
+        memory_order_relaxed);
+    gdouble exclusive = atomic_load_explicit(
+        peak_general_listener_exclusive_time_slot(listener, slot),
+        memory_order_relaxed);
+    gfloat maximum = atomic_load_explicit(
+        peak_general_listener_max_time_slot(listener, slot),
+        memory_order_relaxed);
+    gfloat minimum = atomic_load_explicit(
+        peak_general_listener_min_time_slot(listener, slot),
+        memory_order_relaxed);
 
     /* The exiting thread is this slot's only callback writer.  Publish its
      * completed contribution before clearing the slot for a future thread. */
@@ -5088,29 +5132,32 @@ peak_general_listener_retire_listener_slot(PeakGeneralListener* listener,
         if (listener->retired_thread_count != G_MAXULONG) {
             listener->retired_thread_count++;
         }
+    }
+    listener->retired_timing_partial |= calls != timed_calls;
+    if (timed_calls != 0) {
+        if (listener->retired_timed_thread_count != G_MAXULONG) {
+            listener->retired_timed_thread_count++;
+        }
         listener->retired_total_time += total;
         listener->retired_exclusive_time += exclusive;
         if (total > listener->retired_max_total_time) {
             listener->retired_max_total_time = total;
         }
         if (total < listener->retired_min_total_time ||
-            listener->retired_thread_count == 1) {
+            listener->retired_timed_thread_count == 1) {
             listener->retired_min_total_time = total;
         }
         if (maximum > listener->retired_max_time) {
             listener->retired_max_time = maximum;
         }
         if (minimum < listener->retired_min_time ||
-            listener->retired_thread_count == 1) {
+            listener->retired_timed_thread_count == 1) {
             listener->retired_min_time = minimum;
         }
     }
 
     __atomic_store_n(calls_slot, 0, __ATOMIC_RELAXED);
-    *peak_general_listener_total_time_slot(listener, slot) = 0.0;
-    *peak_general_listener_exclusive_time_slot(listener, slot) = 0.0;
-    *peak_general_listener_max_time_slot(listener, slot) = 0.0f;
-    *peak_general_listener_min_time_slot(listener, slot) = 0.0f;
+    peak_general_listener_reset_timing(listener, slot);
     gboolean checkpoint_reset_safe = TRUE;
     if (listener->checkpoint_shadow != NULL) {
         PeakGeneralListenerCheckpointShadow* shadow =
@@ -6979,6 +7026,47 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
     thread_data.in_callback = FALSE;
 }
 
+/* The slot owner is the only callback writer. Relaxed loads and stores
+ * allow report readers without imposing an atomic read-modify-write. */
+static inline __attribute__((always_inline)) void
+peak_general_listener_record_timing(PeakGeneralListener* listener,
+                                   size_t index,
+                                   gdouble duration,
+                                   gdouble exclusive_duration)
+{
+    _Atomic double* total_time =
+        peak_general_listener_total_time_slot(listener, index);
+    _Atomic double* exclusive_time =
+        peak_general_listener_exclusive_time_slot(listener, index);
+    _Atomic float* max_time =
+        peak_general_listener_max_time_slot(listener, index);
+    _Atomic float* min_time =
+        peak_general_listener_min_time_slot(listener, index);
+
+    _Atomic gulong* timed_calls =
+        peak_general_listener_timed_calls_slot(listener, index);
+    gulong completed = atomic_load_explicit(timed_calls, memory_order_relaxed);
+
+    atomic_store_explicit(
+        total_time,
+        atomic_load_explicit(total_time, memory_order_relaxed) + duration,
+        memory_order_relaxed);
+    if (duration > atomic_load_explicit(max_time, memory_order_relaxed)) {
+        atomic_store_explicit(max_time, duration, memory_order_relaxed);
+    }
+    if (duration < atomic_load_explicit(min_time, memory_order_relaxed) ||
+        completed == 0) {
+        atomic_store_explicit(min_time, duration, memory_order_relaxed);
+    }
+    atomic_store_explicit(
+        exclusive_time,
+        atomic_load_explicit(exclusive_time, memory_order_relaxed) +
+            exclusive_duration,
+        memory_order_relaxed);
+    /* Publish completed timings before a concurrent report reads the slot. */
+    atomic_store_explicit(timed_calls, completed + 1, memory_order_release);
+}
+
 static void
 peak_general_listener_on_leave(GumInvocationListener* listener,
                                GumInvocationContext* ic)
@@ -7019,41 +7107,23 @@ peak_general_listener_on_leave(GumInvocationListener* listener,
     double end_time = peak_second();
     PeakGeneralListener* self = PEAKGENERAL_LISTENER(listener);
     size_t index = thread_data.self_mapped_id;
-    gulong* num_calls =
-        peak_general_listener_num_calls_slot(self, index);
-    gdouble* total_time =
-        peak_general_listener_total_time_slot(self, index);
-    gdouble* exclusive_time =
-        peak_general_listener_exclusive_time_slot(self, index);
-    gfloat* max_time =
-        peak_general_listener_max_time_slot(self, index);
-    gfloat* min_time =
-        peak_general_listener_min_time_slot(self, index);
     gdouble child_duration = 0.0;
     end_time -= priv->start_time;
     if (!peak_general_listener_pop_invocation(priv, &child_duration)) {
         thread_data.in_callback = FALSE;
         return;
     }
-    if (end_time > *max_time) {
-        *max_time = end_time;
-    }
-    if (end_time < *min_time ||
-        peak_general_listener_num_calls_load(num_calls) == 1) {
-        *min_time = end_time;
-    }
-    *total_time += end_time;
+    gdouble exclusive_duration =
+        peak_general_listener_exclusive_duration(end_time, child_duration);
+    peak_general_listener_record_timing(self, index, end_time, exclusive_duration);
     if (thread_data.level > 0) {
         thread_data.entries[thread_data.level - 1].child_time += end_time;
     }
-    *exclusive_time +=
-        peak_general_listener_exclusive_duration(end_time, child_duration);
     if (G_UNLIKELY(self->checkpoint_shadow != NULL)) {
         peak_general_listener_checkpoint_shadow_update(
             &self->checkpoint_shadow[index],
             end_time,
-            peak_general_listener_exclusive_duration(end_time,
-                                                     child_duration));
+            exclusive_duration);
     }
     thread_data.in_callback = FALSE;
 }
@@ -7265,26 +7335,8 @@ peak_general_listener_fast_on_leave(gpointer user_data,
         gdouble exclusive_duration =
             peak_general_listener_exclusive_duration(duration,
                                                      entry.child_time);
-        gulong* num_calls =
-            peak_general_listener_num_calls_slot(self, index);
-        gdouble* total_time =
-            peak_general_listener_total_time_slot(self, index);
-        gdouble* exclusive_time =
-            peak_general_listener_exclusive_time_slot(self, index);
-        gfloat* max_time =
-            peak_general_listener_max_time_slot(self, index);
-        gfloat* min_time =
-            peak_general_listener_min_time_slot(self, index);
-
-        if (duration > *max_time) {
-            *max_time = duration;
-        }
-        if (duration < *min_time ||
-            peak_general_listener_num_calls_load(num_calls) == 1) {
-            *min_time = duration;
-        }
-        *total_time += duration;
-        *exclusive_time += exclusive_duration;
+        peak_general_listener_record_timing(
+            self, index, duration, exclusive_duration);
         if (thread_data.level > 0) {
             thread_data.entries[thread_data.level - 1].child_time += duration;
         }
@@ -7736,13 +7788,15 @@ peak_general_listener_is_ready(const PeakGeneralListener* self)
                    PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE &&
            self->num_calls == (gulong*)((guint8*)self->fast_active + 8) &&
            self->total_time ==
-               (gdouble*)((guint8*)self->fast_active + 16) &&
+               (_Atomic double*)((guint8*)self->fast_active + 16) &&
            self->exclusive_time ==
-               (gdouble*)((guint8*)self->fast_active + 24) &&
+               (_Atomic double*)((guint8*)self->fast_active + 24) &&
            self->max_time ==
-               (gfloat*)((guint8*)self->fast_active + 32) &&
+               (_Atomic float*)((guint8*)self->fast_active + 32) &&
            self->min_time ==
-               (gfloat*)((guint8*)self->fast_active + 36);
+               (_Atomic float*)((guint8*)self->fast_active + 36) &&
+           self->timed_calls ==
+               (_Atomic gulong*)((guint8*)self->fast_active + 40);
 }
 
 static void
@@ -7802,13 +7856,23 @@ peak_general_listener_init(PeakGeneralListener* self)
         self->fast_stats_capacity = total_count;
         guint8* fast_stats = (guint8*)self->fast_active;
         self->num_calls = (gulong*)(fast_stats + 8);
-        self->total_time = (gdouble*)(fast_stats + 16);
-        self->exclusive_time = (gdouble*)(fast_stats + 24);
-        self->max_time = (gfloat*)(fast_stats + 32);
-        self->min_time = (gfloat*)(fast_stats + 36);
+        self->total_time = (_Atomic double*)(fast_stats + 16);
+        self->exclusive_time = (_Atomic double*)(fast_stats + 24);
+        self->max_time = (_Atomic float*)(fast_stats + 32);
+        self->min_time = (_Atomic float*)(fast_stats + 36);
+        self->timed_calls = (_Atomic gulong*)(fast_stats + 40);
         for (size_t index = 0; index < self->fast_stats_capacity; index++) {
             atomic_init(peak_general_listener_fast_active_slot(self, index),
                         0);
+            atomic_init(peak_general_listener_total_time_slot(self, index),
+                        0.0);
+            atomic_init(peak_general_listener_exclusive_time_slot(self, index),
+                        0.0);
+            atomic_init(peak_general_listener_max_time_slot(self, index),
+                        0.0f);
+            atomic_init(peak_general_listener_min_time_slot(self, index),
+                        0.0f);
+            atomic_init(peak_general_listener_timed_calls_slot(self, index), 0);
         }
     } else {
         self->fast_stats_errno = errno;
@@ -7817,6 +7881,7 @@ peak_general_listener_init(PeakGeneralListener* self)
         self->exclusive_time = NULL;
         self->max_time = NULL;
         self->min_time = NULL;
+        self->timed_calls = NULL;
         self->checkpoint_shadow = NULL;
         self->checkpoint_shadow_mapping_size = 0;
         return;
@@ -7858,6 +7923,7 @@ peak_general_listener_free(PeakGeneralListener* self)
     self->exclusive_time = NULL;
     self->max_time = NULL;
     self->min_time = NULL;
+    self->timed_calls = NULL;
     if (self->checkpoint_shadow != NULL &&
         self->checkpoint_shadow_mapping_size != 0) {
         (void)munmap(self->checkpoint_shadow,
@@ -8892,15 +8958,28 @@ bool peak_general_listener_after_fork(double parent_elapsed)
         PeakGeneralListener* listener = (PeakGeneralListener*)array_listener[i];
         if (listener == NULL)
             continue;
+        /* The anonymous private mapping can be reset without copying its
+         * pages in the child. Fall back to resetting each field in place. */
         if (listener->fast_active != NULL &&
-            madvise(listener->fast_active, listener->fast_stats_mapping_size, MADV_DONTNEED) != 0)
-            memset(listener->fast_active, 0, listener->fast_stats_mapping_size);
+            madvise(listener->fast_active, listener->fast_stats_mapping_size, MADV_DONTNEED) != 0) {
+            for (size_t slot = 0; slot < listener->fast_stats_capacity; slot++) {
+                atomic_store_explicit(
+                    peak_general_listener_fast_active_slot(listener, slot),
+                    0, memory_order_relaxed);
+                __atomic_store_n(
+                    peak_general_listener_num_calls_slot(listener, slot),
+                    0, __ATOMIC_RELAXED);
+                peak_general_listener_reset_timing(listener, slot);
+            }
+        }
         if (listener->checkpoint_shadow != NULL &&
             madvise(listener->checkpoint_shadow, listener->checkpoint_shadow_mapping_size, MADV_DONTNEED) != 0)
             memset(listener->checkpoint_shadow, 0, listener->checkpoint_shadow_mapping_size);
         atomic_store_explicit(&listener->calls_seen, 0, memory_order_relaxed);
         atomic_store_explicit(&listener->fast_lifetime_abandoners, 0, memory_order_relaxed);
         listener->retired_num_calls = listener->retired_thread_count = 0;
+        listener->retired_timed_thread_count = 0;
+        listener->retired_timing_partial = FALSE;
         listener->retired_total_time = listener->retired_exclusive_time = 0;
         listener->retired_max_total_time = listener->retired_min_total_time = 0;
         listener->retired_max_time = listener->retired_min_time = 0;
@@ -10035,13 +10114,13 @@ gboolean
 peak_general_listener_print_with_mpi_job_policy(
     PeakOutputAggregationMode aggregation_mode,
     gboolean active_mpi_job,
-    gboolean* report_write_succeeded,
-    size_t timing_slot)
+    gboolean* report_write_succeeded)
 {
     gboolean used_mpi_aggregation = FALSE;
     gboolean write_succeeded = FALSE;
     gboolean report_capture_ready;
     gboolean skip_report_output = FALSE;
+    gboolean timing_partial = FALSE;
     PeakReportSnapshot* local_snapshot = NULL;
 
     if (report_write_succeeded != NULL) {
@@ -10102,46 +10181,63 @@ peak_general_listener_print_with_mpi_job_policy(
             sum_max_time[i] = pg_listener->retired_max_time;
             sum_min_time[i] = pg_listener->retired_min_time;
             thread_count[i] = pg_listener->retired_thread_count;
-            gulong timed_threads = thread_count[i];
+            gulong timed_threads = pg_listener->retired_timed_thread_count;
+            timing_partial |= pg_listener->retired_timing_partial;
             for (size_t j = 0; j < pg_listener->fast_stats_capacity; j++) {
+                _Atomic gulong* timed =
+                    peak_general_listener_timed_calls_slot(pg_listener, j);
+                gulong completed = atomic_load_explicit(timed, memory_order_acquire);
                 gulong calls = peak_general_listener_num_calls_load(
                     peak_general_listener_num_calls_slot(pg_listener, j));
                 sum_num_calls[i] += calls;
-                if (calls != 0)
-                    thread_count[i]++;
-                /* A fork child can exit while peers are still in callbacks.
-                 * Their live counters are atomic. Timing is readable only
-                 * for retired slots and the thread requesting exit. */
-                if (timing_slot != SIZE_MAX && j != timing_slot)
+                if (calls == 0)
+                    continue;
+                thread_count[i]++;
+                gdouble total_time, exclusive_time;
+                gfloat max_time, min_time;
+                /* One return may already have passed the suspension check.
+                 * If it publishes during capture, reread once. Never wait
+                 * for a worker interrupted inside a target or callback. */
+                for (unsigned attempt = 0; ; attempt++) {
+                    max_time = atomic_load_explicit(
+                        peak_general_listener_max_time_slot(pg_listener, j),
+                        memory_order_relaxed);
+                    min_time = atomic_load_explicit(
+                        peak_general_listener_min_time_slot(pg_listener, j),
+                        memory_order_relaxed);
+                    exclusive_time = atomic_load_explicit(
+                        peak_general_listener_exclusive_time_slot(pg_listener, j),
+                        memory_order_relaxed);
+                    total_time = atomic_load_explicit(
+                        peak_general_listener_total_time_slot(pg_listener, j),
+                        memory_order_relaxed);
+                    if (completed == calls || attempt != 0)
+                        break;
+                    gulong latest = atomic_load_explicit(timed, memory_order_acquire);
+                    if (latest == completed)
+                        break;
+                    completed = latest;
+                }
+                timing_partial |= calls != completed;
+                if (completed == 0)
                     continue;
 
-                gdouble total_time =
-                    *peak_general_listener_total_time_slot(pg_listener, j);
-                gdouble exclusive_time =
-                    *peak_general_listener_exclusive_time_slot(pg_listener, j);
-                gfloat max_time =
-                    *peak_general_listener_max_time_slot(pg_listener, j);
-                gfloat min_time =
-                    *peak_general_listener_min_time_slot(pg_listener, j);
-
+                timed_threads++;
                 sum_total_time[i] += total_time;
                 sum_exclusive_time[i] += exclusive_time;
-                if (calls != 0) {
-                    timed_threads++;
-                    if (total_time > max_total_time[i]) {
-                        max_total_time[i] = total_time;
-                    }
-                    if (total_time < min_total_time[i] ||
-                        timed_threads == 1) {
-                        min_total_time[i] = total_time;
-                    }
-                    if (max_time > sum_max_time[i]) {
-                        sum_max_time[i] = max_time;
-                    }
-                    if (min_time < sum_min_time[i] ||
-                        timed_threads == 1) {
-                        sum_min_time[i] = min_time;
-                    }
+                if (total_time > max_total_time[i]) {
+                    max_total_time[i] = total_time;
+                }
+                if (total_time < min_total_time[i] ||
+                    timed_threads == 1) {
+                    min_total_time[i] = total_time;
+                }
+                if (max_time > sum_max_time[i]) {
+                    sum_max_time[i] = max_time;
+                }
+                if (min_time < sum_min_time[i] ||
+                    timed_threads == 1) {
+                    sum_min_time[i] = min_time;
                 }
             }
             g_mutex_unlock(&pg_listener->retired_mutex);
@@ -10190,6 +10286,8 @@ peak_general_listener_print_with_mpi_job_policy(
             manifest->requested &= child_capabilities;
             manifest->active &= child_capabilities;
             manifest->partial &= child_capabilities;
+            if (timing_partial)
+                manifest->partial |= PEAK_CAPABILITY_CPU_TARGET;
             manifest->retained &= child_capabilities;
             manifest->failed &= child_capabilities;
             manifest->cuda_found_apis = 0;
@@ -10414,16 +10512,15 @@ peak_general_listener_print(PeakOutputAggregationMode aggregation_mode,
     return peak_general_listener_print_with_mpi_job_policy(
         aggregation_mode,
         FALSE,
-        report_write_succeeded,
-        SIZE_MAX);
+        report_write_succeeded);
 }
 
 #ifdef PEAK_HAVE_FORK_PROFILE
 void
-peak_general_listener_print_fork_child(size_t timing_slot)
+peak_general_listener_print_fork_child(void)
 {
     (void)peak_general_listener_print_with_mpi_job_policy(
-        PEAK_OUTPUT_AGGREGATION_LOCAL, FALSE, NULL, timing_slot);
+        PEAK_OUTPUT_AGGREGATION_LOCAL, FALSE, NULL);
 }
 #endif
 
