@@ -783,6 +783,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
   target_link_libraries(test_signal_nonrt_event_reentry PRIVATE Threads::Threads ${DL_LIBRARY} ${RT_LIBRARY})
   add_test(NAME test_signal_nonrt_event_reentry COMMAND test_signal_nonrt_event_reentry)
   set_tests_properties(test_signal_nonrt_event_reentry PROPERTIES TIMEOUT 5 ENVIRONMENT "PEAK_DETACH_SIGNAL=auto")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64|ARM64)$")
   add_executable(test_signal_null_mask_reentry
     test_signal_null_mask_reentry.c ${PROJECT_SOURCE_DIR}/src/signal_policy.c
     ${PROJECT_SOURCE_DIR}/src/exec_raw_syscall_trampoline.S)

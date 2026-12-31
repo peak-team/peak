@@ -260,9 +260,15 @@ peak_signal_policy_safe_read(void* dst, const void* src, size_t size)
                                   &remote_iov,
                                   1,
                                   0);
+        int read_errno = errno;
         peak_signal_policy_leave_internal();
         if (rc == (long)size) {
             return 1;
+        }
+        /* procfs can read mappings the kernel's user-copy rejects. If
+         * process_vm_readv could run, trust its access check. */
+        if (rc >= 0 || read_errno == EFAULT) {
+            return 0;
         }
     }
 #endif
@@ -685,7 +691,13 @@ peak_signal_policy_prepare_reserved_set_for_user(const sigset_t* set,
         return 1;
     }
 
-    if (!peak_signal_policy_set_has_rt(set)) {
+    /* Initial reservation publishes the candidate before the reservation
+     * and clears it afterwards. Observe the candidate first so a cleared
+     * candidate cannot hide a reservation already published by that commit. */
+    int candidate = atomic_load_explicit(&migration_candidate_signal,
+                                         memory_order_acquire);
+    int current = atomic_load_explicit(&reserved_signal, memory_order_acquire);
+    if ((current <= 0 && candidate <= 0) || !peak_signal_policy_set_has_rt(set)) {
         return 1;
     }
 
@@ -696,7 +708,7 @@ peak_signal_policy_prepare_reserved_set_for_user(const sigset_t* set,
 
     int signum = atomic_load_explicit(&reserved_signal,
                                       memory_order_acquire);
-    if (signum <= 0 || set == NULL || sigismember(set, signum) != 1) {
+    if (signum <= 0 || sigismember(set, signum) != 1) {
         pthread_mutex_unlock(&migration_mutex);
         return 1;
     }

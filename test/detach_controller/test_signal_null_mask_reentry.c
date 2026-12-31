@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -161,6 +162,43 @@ static int raw_rt_controls(void)
     }
     return failures;
 }
+
+static int unreadable_mask(void)
+{
+    int reserved = peak_signal_policy_reserved_signal();
+    if (reserved < SIGRTMIN || reserved > SIGRTMAX)
+        return 1;
+    uint64_t *set = mmap(NULL, sizeof(*set), PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (set == MAP_FAILED)
+        return 1;
+    *set = UINT64_C(1) << (reserved - 1);
+    if (mprotect(set, sizeof(*set), PROT_NONE) != 0) {
+        munmap(set, sizeof(*set));
+        return 1;
+    }
+
+    int migrations = peak_signal_policy_migration_count();
+    int native_rc = native_syscall(SYS_rt_sigprocmask, SIG_BLOCK, set, NULL, sizeof(*set));
+    int native_errno = errno;
+    int raw_rc = syscall(SYS_rt_sigprocmask, SIG_BLOCK, set, NULL, sizeof(*set));
+    int raw_errno = errno;
+    int raw_ok = native_rc == -1 && native_errno == EFAULT &&
+        raw_rc == native_rc && raw_errno == native_errno &&
+        peak_signal_policy_reserved_signal() == reserved &&
+        peak_signal_policy_migration_count() == migrations;
+
+    peak_signal_policy_clear_reserved_signal();
+    struct timespec no_wait = {0};
+    int libc_rc = ppoll(NULL, 0, &no_wait, (const sigset_t *)set);
+    int libc_errno = errno;
+    int libc_ok = libc_rc == -1 && libc_errno == EFAULT &&
+        peak_signal_policy_reserved_signal() == 0;
+    munmap(set, sizeof(*set));
+    printf("unreadable mask raw=%d libc=%d\n", raw_ok, libc_ok);
+    return !raw_ok || !libc_ok;
+}
+
 int main(void)
 {
     native_syscall=dlsym(RTLD_NEXT,"syscall");native_mask=dlsym(RTLD_NEXT,"sigprocmask");
@@ -169,5 +207,6 @@ int main(void)
     unsetenv("PEAK_DETACH_SIGNAL");int failures=errors();
     for(int i=0;i<3;i++) for(int op=0;op<4;op++)failures+=run(i,op);
     failures+=raw_rt_controls();
+    failures+=unreadable_mask();
     return failures?1:0;
 }
