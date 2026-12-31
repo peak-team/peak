@@ -374,6 +374,26 @@ same sanitized default action when PEAK can safely copy it to user memory, or
 fails closed with `EFAULT` if the sanitized copy-out cannot be proven safe. A
 later attempt to install, wait on, block, consume, generate, or send that same
 signal still triggers migration or fails closed.
+Immediate RT disposition changes and persistent thread-mask updates now
+serialize their reservation check with the native operation. The policy lock
+owner defers signals and cancellation only around trylock and ownership;
+contenders restore their real thread state before yielding. Candidate
+selection uses raw procfs task/mask observations and the lock owner's saved
+mask, never another thread's intended mask. Persistent mask updates release
+the lock before restoring the new actual mask so a newly unmasked application
+handler cannot interrupt the lock owner. The intermediate task is still fully
+masked, so a migration cannot select a candidate that the updating task is
+about to block. Ordinary non-RT disposition and mask operations bypass this
+lock. The controller lease wait also restores delivery before waiting, then
+rechecks the reservation after reacquiring.
+
+This addresses immediate disposition and persistent mask transactions, not
+every race involving asynchronous event registration, blocking signal waits,
+or a pending owned packet during native disposition handoff. Raw syscall mask
+arguments that cannot be inspected retain native handling. In particular the
+pending-packet limitation above remains; this is not arbitrary signal migration
+or signal-handler transparency qualification.
+
 If a TID has the reserved signal truly blocked, strict signal mutation fails
 closed before any patch write. A short mask recheck distinguishes that condition
 from the kernel's tiny handler-unwind window where the delivered signal may

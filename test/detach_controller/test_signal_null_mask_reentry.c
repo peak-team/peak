@@ -49,13 +49,13 @@ static void handler(int sig)
         mode,nr,ne,wr,we,memcmp(&native_old,&wrapped_old,sizeof(native_old))==0,before==after);
     write(event_fd,returned?"R":"F",1);
 }
-int __real_pthread_mutex_lock(pthread_mutex_t *);
-int __wrap_pthread_mutex_lock(pthread_mutex_t *m)
+int __real_pthread_mutex_trylock(pthread_mutex_t *);
+int __wrap_pthread_mutex_trylock(pthread_mutex_t *m)
 {
-    int rc=__real_pthread_mutex_lock(m);
+    int rc=__real_pthread_mutex_trylock(m);
     if (!rc && armed) { armed=0;write(event_fd,"L",1);
         native_syscall(SYS_tgkill,getpid(),native_syscall(SYS_gettid),SIGUSR1);
-        write(event_fd,returned?"S":"F",1); }
+        write(event_fd,returned?"F":"D",1); }
     return rc;
 }
 static int run(int kind)
@@ -90,7 +90,7 @@ static int run(int kind)
     if(!finished){kill(child,SIGKILL);waitpid(child,&status,0);}
     while(used<31){int n=read(p[0],events+used,31-used);if(n<=0)break;used+=n;}
     close(p[0]);
-    int pass=finished && WIFEXITED(status) && WEXITSTATUS(status)==0 && !strcmp(events,"LENRS");
+    int pass=finished && WIFEXITED(status) && WEXITSTATUS(status)==0 && !strcmp(events,"LDENR");
     printf("mode=%d events=%s completed=%d status=%d reaped=1 pass=%d\n",kind,events,finished,status,pass);
     fflush(stdout);return !pass;
 }

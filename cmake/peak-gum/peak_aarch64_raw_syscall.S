@@ -5,6 +5,9 @@
     .hidden peak_aarch64_raw_syscall6_raw
     .type peak_aarch64_raw_syscall6_raw, %function
 peak_aarch64_raw_syscall6_raw:
+    .cfi_startproc
+    .cfi_def_cfa sp, 0
+    .cfi_same_value 30
     mov x8, x0
     mov x0, x1
     mov x1, x2
@@ -14,6 +17,7 @@ peak_aarch64_raw_syscall6_raw:
     mov x5, x6
     svc #0
     ret
+    .cfi_endproc
     .size peak_aarch64_raw_syscall6_raw, .-peak_aarch64_raw_syscall6_raw
 
     .section .note.GNU-stack,"",%progbits

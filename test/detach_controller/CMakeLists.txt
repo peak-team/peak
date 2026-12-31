@@ -1,3 +1,8 @@
+# Signal-policy cancellation restoration uses unwind-only cleanup, not a
+# stack-registered pthread cleanup buffer that siglongjmp could abandon.
+set_property(SOURCE ${PROJECT_SOURCE_DIR}/src/signal_policy.c
+  test_signal_native_transaction.c APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
+set_property(SOURCE test_signal_cancel_observer.c APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
 add_executable(test_detach_controller
   test_detach_controller.c
   ${PROJECT_SOURCE_DIR}/src/detach_controller.c
@@ -770,7 +775,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
     test_signal_nonrt_reentry.c ${PROJECT_SOURCE_DIR}/src/signal_policy.c
     ${PROJECT_SOURCE_DIR}/src/exec_raw_syscall_trampoline.S)
   target_include_directories(test_signal_nonrt_reentry PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_link_options(test_signal_nonrt_reentry PRIVATE -Wl,--wrap=pthread_mutex_lock)
+  target_link_options(test_signal_nonrt_reentry PRIVATE -Wl,--wrap=pthread_mutex_trylock)
   target_link_libraries(test_signal_nonrt_reentry PRIVATE Threads::Threads ${DL_LIBRARY} ${RT_LIBRARY})
   add_test(NAME test_signal_nonrt_reentry COMMAND test_signal_nonrt_reentry)
   set_tests_properties(test_signal_nonrt_reentry PROPERTIES TIMEOUT 5 ENVIRONMENT "PEAK_DETACH_SIGNAL=auto")
@@ -778,7 +783,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
     test_signal_nonrt_event_reentry.c ${PROJECT_SOURCE_DIR}/src/signal_policy.c
     ${PROJECT_SOURCE_DIR}/src/exec_raw_syscall_trampoline.S)
   target_include_directories(test_signal_nonrt_event_reentry PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_link_options(test_signal_nonrt_event_reentry PRIVATE -Wl,--wrap=pthread_mutex_lock)
+  target_link_options(test_signal_nonrt_event_reentry PRIVATE -Wl,--wrap=pthread_mutex_trylock)
   target_link_libraries(test_signal_nonrt_event_reentry PRIVATE Threads::Threads ${DL_LIBRARY} ${RT_LIBRARY})
   add_test(NAME test_signal_nonrt_event_reentry COMMAND test_signal_nonrt_event_reentry)
   set_tests_properties(test_signal_nonrt_event_reentry PROPERTIES TIMEOUT 5 ENVIRONMENT "PEAK_DETACH_SIGNAL=auto")
@@ -786,10 +791,38 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
     test_signal_null_mask_reentry.c ${PROJECT_SOURCE_DIR}/src/signal_policy.c
     ${PROJECT_SOURCE_DIR}/src/exec_raw_syscall_trampoline.S)
   target_include_directories(test_signal_null_mask_reentry PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_link_options(test_signal_null_mask_reentry PRIVATE -Wl,--wrap=pthread_mutex_lock)
+  target_link_options(test_signal_null_mask_reentry PRIVATE -Wl,--wrap=pthread_mutex_trylock)
   target_link_libraries(test_signal_null_mask_reentry PRIVATE Threads::Threads ${DL_LIBRARY} ${RT_LIBRARY})
   add_test(NAME test_signal_null_mask_reentry COMMAND test_signal_null_mask_reentry)
   set_tests_properties(test_signal_null_mask_reentry PROPERTIES TIMEOUT 5 ENVIRONMENT "PEAK_DETACH_SIGNAL=auto")
+endif()
+
+# Native Linux signal policy transaction and adversarial handler probes.
+# The fixture includes the exact implementation to interpose native-call
+# seams without a production test API.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64|ARM64)$")
+  add_executable(test_signal_native_transaction
+    test_signal_native_transaction.c test_signal_cancel_observer.c
+    ${PROJECT_SOURCE_DIR}/src/exec_raw_syscall_trampoline.S)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    target_sources(test_signal_native_transaction PRIVATE
+      ${PROJECT_SOURCE_DIR}/cmake/peak-gum/peak_aarch64_raw_syscall.S)
+  endif()
+  target_include_directories(test_signal_native_transaction PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_link_options(test_signal_native_transaction PRIVATE
+    -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_trylock)
+  target_link_libraries(test_signal_native_transaction PRIVATE Threads::Threads ${DL_LIBRARY} ${RT_LIBRARY})
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    # Match the production DSO's shared unwinder for real pthread cancellation.
+    # Release executables otherwise inherit -static-libgcc.
+    target_link_libraries(test_signal_native_transaction PRIVATE gcc_s)
+  endif()
+  foreach(mode disposition mask parity 0 1 2 3 4 cancel-async cancel-deferred cancel-native cancel-unmask jump-cancel jump-native)
+    add_test(NAME test_signal_native_transaction_${mode} COMMAND test_signal_native_transaction ${mode})
+    set_tests_properties(test_signal_native_transaction_${mode} PROPERTIES
+      TIMEOUT 5 ENVIRONMENT "PEAK_DETACH_SIGNAL=auto")
+  endforeach()
 endif()
 
 # Genuine receipt-backed owned frames, with a separate unowned SI_QUEUE packet

@@ -11,6 +11,8 @@
 #include <limits.h>
 #include <mqueue.h>
 #include <poll.h>
+#include <sched.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -52,6 +54,114 @@ static __thread int internal_depth;
 static pthread_once_t cookie_once = PTHREAD_ONCE_INIT;
 static pthread_once_t signal_configuration_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t migration_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* A handler must not interrupt an owner of the non-recursive policy lock.
+ * Block delivery only for trylock and ownership; a contending thread restores
+ * its actual mask before waiting. This is not an application mask shadow for
+ * other threads. Candidate admission still inspects their real kernel masks. */
+static __thread struct {
+    uint64_t mask;
+    int cancellation;
+    int active;
+} migration_owner __attribute__((tls_model("initial-exec")));
+
+__attribute__((noinline)) static void
+peak_signal_policy_restore_mask(void* argument)
+{
+    uint64_t* mask = argument;
+    if (peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK,
+            (long)(uintptr_t)mask, 0, sizeof(*mask), 0, 0) != 0)
+        abort();
+}
+
+/* A pending application signal may siglongjmp out of raw unmask. A
+ * stack-registered pthread_cleanup_push buffer would remain linked to the
+ * abandoned stack and crash later cancellation. Require unwind cleanup
+ * tables instead: longjmp leaves no registered cleanup pointer. */
+#ifndef __EXCEPTIONS
+#error "signal_policy requires -fexceptions for cancellation-safe signal restoration"
+#endif
+typedef struct {
+    uint64_t mask;
+    int armed;
+} PeakSignalMaskRestore;
+
+static void
+peak_signal_policy_restore_mask_on_unwind(PeakSignalMaskRestore* restore)
+{
+    if (restore->armed)
+        peak_signal_policy_restore_mask(&restore->mask);
+}
+
+/* Cancellation can start at the unmask syscall itself. Keep that syscall in
+ * a real callee and its call site unwindable (including with optimization),
+ * rather than inlining a non-throwing asm instruction outside the cleanup's
+ * language exception region. */
+static void (*volatile peak_signal_policy_restore_mask_call)(void*) =
+    peak_signal_policy_restore_mask;
+
+static void
+peak_signal_policy_restore_thread(uint64_t mask, int cancellation)
+{
+    int saved_errno = errno;
+    PeakSignalMaskRestore restore
+        __attribute__((cleanup(peak_signal_policy_restore_mask_on_unwind))) =
+            { mask, 1 };
+    (void)pthread_setcancelstate(cancellation, NULL);
+    peak_signal_policy_restore_mask_call(&mask);
+    restore.armed = 0;
+    errno = saved_errno;
+}
+
+static int
+peak_signal_policy_lock_migration(void)
+{
+    int saved_errno = errno;
+    /* All application signals are deferred while active. No nested internal
+     * operation is allowed to reacquire this lock; locked helpers below do
+     * not call the public wrappers. */
+    if (migration_owner.active)
+        return EDEADLK;
+    for (;;) {
+        uint64_t all = UINT64_MAX, previous;
+        if (peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK,
+                (long)(uintptr_t)&all, (long)(uintptr_t)&previous,
+                sizeof(all), 0, 0) != 0)
+            return errno;
+        int cancellation;
+        int rc = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
+        if (rc != 0) {
+            peak_signal_policy_restore_mask(&previous);
+            return rc;
+        }
+        rc = pthread_mutex_trylock(&migration_mutex);
+        if (rc == 0) {
+            migration_owner.mask = previous;
+            migration_owner.cancellation = cancellation;
+            migration_owner.active = 1;
+            errno = saved_errno;
+            return 0;
+        }
+        peak_signal_policy_restore_thread(previous, cancellation);
+        if (rc != EBUSY)
+            return rc;
+        sched_yield();
+    }
+}
+
+static void
+peak_signal_policy_unlock_migration(void)
+{
+    if (!migration_owner.active)
+        return; /* Failed reacquisition is propagated by the caller. */
+    uint64_t mask = migration_owner.mask;
+    int cancellation = migration_owner.cancellation;
+    migration_owner.active = 0;
+    if (pthread_mutex_unlock(&migration_mutex) != 0)
+        abort();
+    peak_signal_policy_restore_thread(mask, cancellation);
+}
+
 static int configured_signal_parse_result;
 static int configured_forced_signal;
 
@@ -433,67 +543,212 @@ peak_signal_policy_env_forces_signal(void)
 }
 
 static int
+peak_signal_policy_open_proc(const char* path, int flags)
+{
+    int fd;
+    do {
+        fd = (int)peak_exec_raw_syscall6(SYS_openat, AT_FDCWD,
+            (long)(uintptr_t)path, O_RDONLY | O_CLOEXEC | flags, 0, 0, 0);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static long
+peak_signal_policy_read_proc(long syscall_number, int fd, void* buffer, size_t size)
+{
+    long count;
+    do {
+        count = peak_exec_raw_syscall6(syscall_number, fd,
+            (long)(uintptr_t)buffer, size, 0, 0, 0);
+    } while (count < 0 && errno == EINTR);
+    return count;
+}
+
+static int
+peak_signal_policy_parse_blocked_mask(const char* line, size_t length,
+                                          int signum)
+{
+    size_t i = 7; /* Skip "SigBlk:". */
+    while (i < length && (line[i] == ' ' || line[i] == '\t'))
+        i++;
+
+    uint64_t mask = 0;
+    size_t digits = length - i;
+    if (digits == 0 || digits > 16)
+        return -1;
+    for (; i < length; i++) {
+        unsigned char c = line[i];
+        unsigned int digit;
+        if (c >= '0' && c <= '9')
+            digit = c - '0';
+        else if (c >= 'a' && c <= 'f')
+            digit = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F')
+            digit = c - 'A' + 10;
+        else
+            return -1;
+        mask = (mask << 4) | digit;
+    }
+    return (mask & (UINT64_C(1) << (signum - 1))) != 0;
+}
+
+static int
+peak_signal_policy_tid_blocks_signal_once(pid_t tid, int signum)
+{
+    if (signum <= 0 || signum > 64 || tid <= 0)
+        return -1;
+
+    /* A Linux TID fits in ten decimal digits. Build the path without stdio
+     * because this function also runs during late thread admission. */
+    char path[sizeof("/proc/self/task/") + 10 + sizeof("/status") - 1] =
+        "/proc/self/task/";
+    char digits[10];
+    size_t count_digits = 0;
+    for (unsigned int value = (unsigned int)tid; value != 0; value /= 10)
+        digits[count_digits++] = '0' + value % 10;
+    char* next = path + sizeof("/proc/self/task/") - 1;
+    while (count_digits != 0)
+        *next++ = digits[--count_digits];
+    memcpy(next, "/status", sizeof("/status"));
+    int fd = peak_signal_policy_open_proc(path, 0);
+    if (fd < 0)
+        return peak_exec_raw_syscall6(SYS_tgkill, getpid(), tid, 0, 0, 0, 0) != 0 && errno == ESRCH ? 0 : -1;
+
+    char buffer[1024];
+    char line[64];
+    size_t length = 0;
+    int truncated = 0;
+    int blocked = -1;
+    long count;
+    while ((count = peak_signal_policy_read_proc(SYS_read, fd,
+                                                    buffer, sizeof(buffer))) > 0) {
+        const char* cursor = buffer;
+        const char* end = buffer + count;
+        while (cursor < end) {
+            const char* newline = memchr(cursor, '\n', end - cursor);
+            size_t part = (newline != NULL ? newline : end) - cursor;
+            /* Keep only the prefix of unrelated long lines (e.g. Groups). */
+            size_t copied = (part < sizeof(line) - length ? part : sizeof(line) - length);
+            memcpy(line + length, cursor, copied);
+            length += copied;
+            truncated |= part != copied;
+            if (newline == NULL)
+                break;
+            if (length >= 7 && memcmp(line, "SigBlk:", 7) == 0) {
+                if (!truncated)
+                    blocked = peak_signal_policy_parse_blocked_mask(line, length, signum);
+                goto done;
+            }
+            length = 0;
+            truncated = 0;
+            cursor = newline + 1;
+        }
+    }
+done:
+    (void)peak_exec_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (blocked < 0 && peak_exec_raw_syscall6(SYS_tgkill, getpid(), tid, 0, 0, 0, 0) != 0 && errno == ESRCH)
+        return 0;
+    return blocked;
+}
+
+typedef struct {
+    uint64_t inode;
+    int64_t offset;
+    uint16_t record_length;
+    uint8_t type;
+    char name[];
+} PeakProcDirent;
+
+_Static_assert(offsetof(PeakProcDirent, record_length) == 16 &&
+               offsetof(PeakProcDirent, name) == 19, "Linux getdents64 ABI");
+
+typedef struct {
+    unsigned char buffer[4096];
+    size_t used;
+    size_t next;
+} PeakProcTaskReader;
+
+/* Return 1 for a TID, 0 at end of file, and -1 on malformed input or I/O error. */
+static int
+peak_signal_policy_next_proc_tid(int fd, PeakProcTaskReader* reader, pid_t* tid)
+{
+    for (;;) {
+        if (reader->next == reader->used) {
+            long count = peak_signal_policy_read_proc(SYS_getdents64, fd,
+                reader->buffer, sizeof(reader->buffer));
+            if (count <= 0)
+                return (int)count;
+            reader->next = 0;
+            reader->used = (size_t)count;
+        }
+
+        size_t remaining = reader->used - reader->next;
+        const size_t name_offset = offsetof(PeakProcDirent, name);
+        if (remaining <= name_offset)
+            return -1;
+        const unsigned char* record = reader->buffer + reader->next;
+        uint16_t length;
+        memcpy(&length, record + offsetof(PeakProcDirent, record_length), sizeof(length));
+        if (length <= name_offset || length > remaining)
+            return -1;
+        reader->next += length;
+        const char* name = (const char*)record + name_offset;
+        const char* end = memchr(name, '\0', length - name_offset);
+        if (end == NULL)
+            return -1;
+        if ((end - name == 1 && name[0] == '.') ||
+            (end - name == 2 && name[0] == '.' && name[1] == '.'))
+            continue;
+
+        int value = 0;
+        for (; name < end; name++) {
+            int digit = *name - '0';
+            if (digit < 0 || digit > 9 || value > (INT_MAX - digit) / 10)
+                return -1;
+            value = value * 10 + digit;
+        }
+        if (value == 0)
+            return -1;
+        *tid = (pid_t)value;
+        return 1;
+    }
+}
+
+
+static int
 peak_signal_policy_tid_blocks_signal(pid_t tid, int signum)
 {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/self/task/%ld/status", (long)tid);
-
-    FILE* fp = fopen(path, "r");
-    if (fp == NULL) {
-        return errno == ENOENT || errno == ESRCH ? 0 : -1;
+    if (migration_owner.active && signum > 0 && signum <= 64 &&
+        tid == (pid_t)peak_exec_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0))
+        return (migration_owner.mask & (UINT64_C(1) << (signum - 1))) != 0;
+    /* Other callers may be in the short masked trylock or restore corridor.
+     * Never assume their intended mask; repeat a real kernel observation. */
+    for (unsigned attempt = 0; attempt < 8; attempt++) {
+        int blocked = peak_signal_policy_tid_blocks_signal_once(tid, signum);
+        if (blocked <= 0 || attempt == 7)
+            return blocked;
+        sched_yield();
     }
-
-    char line[256];
-    int blocked = -1;
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        if (strncmp(line, "SigBlk:", 7) != 0) {
-            continue;
-        }
-
-        char* value = line + 7;
-        while (*value == ' ' || *value == '\t') {
-            value++;
-        }
-
-        errno = 0;
-        unsigned long long mask = strtoull(value, NULL, 16);
-        if (errno == 0 && signum > 0 && signum <= 64) {
-            unsigned long long bit = 1ull << (unsigned int)(signum - 1);
-            blocked = (mask & bit) != 0 ? 1 : 0;
-        }
-        break;
-    }
-    fclose(fp);
-    return blocked;
+    return 1;
 }
 
 static int
 peak_signal_policy_signal_unblocked_in_all_threads(int signum)
 {
-    DIR* dir = opendir("/proc/self/task");
-    if (dir == NULL) {
+    int fd = peak_signal_policy_open_proc("/proc/self/task", O_DIRECTORY);
+    if (fd < 0)
         return 0;
-    }
-
-    int ok = 1;
-    struct dirent* entry;
-    while ((entry = readdir(dir)) != NULL) {
-        char* end = NULL;
-        errno = 0;
-        long tid = strtol(entry->d_name, &end, 10);
-        if (errno != 0 || end == entry->d_name || *end != '\0' || tid <= 0) {
-            continue;
-        }
-
-        int blocked = peak_signal_policy_tid_blocks_signal((pid_t)tid, signum);
-        if (blocked != 0) {
+    PeakProcTaskReader reader = {0};
+    pid_t tid = 0;
+    int result, ok = 1;
+    while ((result = peak_signal_policy_next_proc_tid(fd, &reader, &tid)) > 0) {
+        if (peak_signal_policy_tid_blocks_signal(tid, signum) != 0) {
             ok = 0;
             break;
         }
     }
-
-    closedir(dir);
-    return ok;
+    (void)peak_exec_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return ok && result == 0;
 }
 
 static int
@@ -543,41 +798,27 @@ static int
 peak_signal_policy_wait_until_migration_enabled(void)
 {
     if (atomic_load_explicit(&migration_disabled_depth,
-                             memory_order_acquire) == 0) {
+                             memory_order_acquire) == 0)
         return 1;
+
+    peak_signal_policy_unlock_migration();
+    struct timespec start, now;
+    const struct timespec pause = { .tv_nsec = 1000000L };
+    if (clock_gettime(CLOCK_MONOTONIC, &start) == 0) {
+        do {
+            (void)peak_exec_raw_syscall6(SYS_nanosleep,
+                (long)(uintptr_t)&pause, 0, 0, 0, 0, 0);
+            if (atomic_load_explicit(&migration_disabled_depth,
+                                     memory_order_acquire) == 0)
+                break;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+                break;
+        } while ((now.tv_sec - start.tv_sec) * 1000000000L +
+                 (now.tv_nsec - start.tv_nsec) < 100000000L);
     }
-
-    struct timespec start;
-    struct timespec now;
-    const long timeout_ns = 100000000LL;
-    const struct timespec pause = {
-        .tv_sec = 0,
-        .tv_nsec = 1000000L
-    };
-
-    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
-        return 0;
-    }
-
-    do {
-        nanosleep(&pause, NULL);
-        if (atomic_load_explicit(&migration_disabled_depth,
-                                 memory_order_acquire) == 0) {
-            return 1;
-        }
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-            return 0;
-        }
-        long elapsed_ns =
-            (now.tv_sec - start.tv_sec) * 1000000000L +
-            (now.tv_nsec - start.tv_nsec);
-        if (elapsed_ns >= timeout_ns) {
-            break;
-        }
-    } while (1);
-
-    return atomic_load_explicit(&migration_disabled_depth,
-                                memory_order_acquire) == 0;
+    return peak_signal_policy_lock_migration() == 0 &&
+        atomic_load_explicit(&migration_disabled_depth,
+                             memory_order_acquire) == 0;
 }
 
 static int
@@ -636,7 +877,6 @@ peak_signal_policy_migrate_reserved_signal_locked(int old_signum,
         return 0;
     }
 
-    (void)peak_signal_policy_unblock_reserved_for_current_thread();
     atomic_fetch_add_explicit(&migration_count, 1, memory_order_relaxed);
     atomic_store_explicit(&migration_releasing_signal,
                           0,
@@ -653,14 +893,40 @@ static int
 peak_signal_policy_migrate_and_unlock(int signum, const sigset_t* excluded_set,
                                       const char* api)
 {
-    int previous_cancel_state;
-    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous_cancel_state);
     int migrated = peak_signal_policy_migrate_reserved_signal_locked(signum, excluded_set, api);
-    pthread_mutex_unlock(&migration_mutex);
-    (void)pthread_setcancelstate(previous_cancel_state, NULL);
+    peak_signal_policy_unlock_migration();
     if (!migrated)
         errno = EINVAL;
     return migrated;
+}
+
+static uint64_t
+peak_signal_policy_rt_mask(void)
+{
+    return (UINT64_MAX << (SIGRTMIN - 1)) &
+        (UINT64_MAX >> (64 - SIGRTMAX));
+}
+
+static int
+peak_signal_policy_prepare_signal_locked(int signum, const char* api)
+{
+    if (signum != atomic_load_explicit(&reserved_signal, memory_order_acquire))
+        return 1;
+    return peak_signal_policy_migrate_reserved_signal_locked(signum, NULL, api);
+}
+
+static int
+peak_signal_policy_prepare_set_locked(const sigset_t* set, const char* api)
+{
+    /* Another migration can complete while this caller waits for a controller
+     * lease. Recheck the entire excluded mask, not just the old signal. */
+    for (;;) {
+        int signum = atomic_load_explicit(&reserved_signal, memory_order_acquire);
+        if (signum <= 0 || sigismember(set, signum) != 1)
+            return 1;
+        if (!peak_signal_policy_migrate_reserved_signal_locked(signum, set, api))
+            return 0;
+    }
 }
 
 static int
@@ -672,19 +938,20 @@ peak_signal_policy_prepare_reserved_set_for_user(const sigset_t* set,
         return 1;
     }
 
-    if (pthread_mutex_lock(&migration_mutex) != 0) {
+    uint64_t bits;
+    memcpy(&bits, set, sizeof(bits));
+    if ((bits & peak_signal_policy_rt_mask()) == 0)
+        return 1;
+
+    if (peak_signal_policy_lock_migration() != 0) {
         errno = EINVAL;
         return 0;
     }
 
-    int signum = atomic_load_explicit(&reserved_signal,
-                                      memory_order_acquire);
-    if (signum <= 0 || set == NULL || sigismember(set, signum) != 1) {
-        pthread_mutex_unlock(&migration_mutex);
-        return 1;
-    }
-
-    return peak_signal_policy_migrate_and_unlock(signum, set, api);
+    int migrated = peak_signal_policy_prepare_set_locked(set, api);
+    peak_signal_policy_unlock_migration();
+    if (!migrated) errno = EINVAL;
+    return migrated;
 }
 
 static int
@@ -697,14 +964,14 @@ peak_signal_policy_prepare_reserved_signal_for_user(int signum,
         return 1;
     }
 
-    if (pthread_mutex_lock(&migration_mutex) != 0) {
+    if (peak_signal_policy_lock_migration() != 0) {
         errno = EINVAL;
         return 0;
     }
 
     if (signum != atomic_load_explicit(&reserved_signal,
                                        memory_order_acquire)) {
-        pthread_mutex_unlock(&migration_mutex);
+        peak_signal_policy_unlock_migration();
         return 1;
     }
 
@@ -780,14 +1047,14 @@ peak_signal_policy_prepare_event_for_user_excluding(
         return 1;
     }
 
-    if (pthread_mutex_lock(&migration_mutex) != 0) {
+    if (peak_signal_policy_lock_migration() != 0) {
         errno = EINVAL;
         return 0;
     }
 
     if (signum != atomic_load_explicit(&reserved_signal,
                                        memory_order_acquire)) {
-        pthread_mutex_unlock(&migration_mutex);
+        peak_signal_policy_unlock_migration();
         return 1;
     }
 
@@ -868,7 +1135,7 @@ peak_signal_policy_prepare_reserved_raw_set_for_user(const void* set,
         return 1;
     }
 
-    if (pthread_mutex_lock(&migration_mutex) != 0) {
+    if (peak_signal_policy_lock_migration() != 0) {
         errno = EINVAL;
         return 0;
     }
@@ -878,11 +1145,11 @@ peak_signal_policy_prepare_reserved_raw_set_for_user(const void* set,
     int contains = signum > 0 ?
         peak_signal_policy_raw_set_contains_signal(set, set_size, signum) : 0;
     if (signum <= 0 || contains == 0) {
-        pthread_mutex_unlock(&migration_mutex);
+        peak_signal_policy_unlock_migration();
         return 1;
     }
     if (contains < 0) {
-        pthread_mutex_unlock(&migration_mutex);
+        peak_signal_policy_unlock_migration();
         return 1;
     }
 
@@ -1115,14 +1382,10 @@ peak_signal_policy_set_reserved_signal(int signum)
 void
 peak_signal_policy_clear_reserved_signal(void)
 {
-    int signum = atomic_exchange_explicit(&reserved_signal,
-                                          0,
-                                          memory_order_acq_rel);
-    if (signum <= 0) {
-        return;
-    }
-
-    (void)peak_signal_policy_restore_default_handler(signum);
+    if (peak_signal_policy_lock_migration() != 0) return;
+    int signum = atomic_exchange_explicit(&reserved_signal, 0, memory_order_acq_rel);
+    if (signum > 0) (void)peak_signal_policy_restore_default_handler(signum);
+    peak_signal_policy_unlock_migration();
 }
 
 static int
@@ -1269,19 +1532,19 @@ peak_signal_policy_commit_reserved_signal(int signum)
         return 0;
     }
 
-    if (pthread_mutex_lock(&migration_mutex) != 0) {
+    if (peak_signal_policy_lock_migration() != 0) {
         return 0;
     }
 
     int current = atomic_load_explicit(&reserved_signal,
                                        memory_order_acquire);
     if (current > 0) {
-        pthread_mutex_unlock(&migration_mutex);
+        peak_signal_policy_unlock_migration();
         return current;
     }
 
     if (atomic_load_explicit(&reservation_fork_in_progress, memory_order_acquire)) {
-        pthread_mutex_unlock(&migration_mutex);
+        peak_signal_policy_unlock_migration();
         return 0;
     }
 
@@ -1293,7 +1556,7 @@ peak_signal_policy_commit_reserved_signal(int signum)
         atomic_store_explicit(&migration_candidate_signal,
                               0,
                               memory_order_release);
-        pthread_mutex_unlock(&migration_mutex);
+        peak_signal_policy_unlock_migration();
         return 0;
     }
     if (!peak_signal_policy_install_protective_handler(signum)) {
@@ -1301,7 +1564,7 @@ peak_signal_policy_commit_reserved_signal(int signum)
         atomic_store_explicit(&migration_candidate_signal,
                               0,
                               memory_order_release);
-        pthread_mutex_unlock(&migration_mutex);
+        peak_signal_policy_unlock_migration();
         return 0;
     }
     atomic_store_explicit(&reserved_signal,
@@ -1310,7 +1573,7 @@ peak_signal_policy_commit_reserved_signal(int signum)
     atomic_store_explicit(&migration_candidate_signal,
                           0,
                           memory_order_release);
-    pthread_mutex_unlock(&migration_mutex);
+    peak_signal_policy_unlock_migration();
     return signum;
 }
 
@@ -1407,11 +1670,11 @@ peak_signal_policy_push_migration_disabled(void)
      * Nested holds may be entered with other threads stopped. */
     int outermost = atomic_load_explicit(&migration_disabled_depth,
                                          memory_order_acquire) == 0;
-    if (outermost)
-        pthread_mutex_lock(&migration_mutex);
+    if (outermost && peak_signal_policy_lock_migration() != 0)
+        abort();
     atomic_fetch_add_explicit(&migration_disabled_depth, 1, memory_order_acq_rel);
     if (outermost)
-        pthread_mutex_unlock(&migration_mutex);
+        peak_signal_policy_unlock_migration();
 }
 
 void
@@ -1437,8 +1700,9 @@ peak_signal_policy_controller_prepare_fork(void)
      * initial reservation too, and drain any transaction already in flight.
      * Release the mutex here so other atfork callbacks can use signal APIs. */
     atomic_store_explicit(&reservation_fork_in_progress, 1, memory_order_release);
-    (void)pthread_mutex_lock(&migration_mutex);
-    (void)pthread_mutex_unlock(&migration_mutex);
+    if (peak_signal_policy_lock_migration() != 0)
+        abort();
+    peak_signal_policy_unlock_migration();
 }
 
 void
@@ -1453,6 +1717,7 @@ peak_signal_policy_controller_after_fork_child(void)
     /* A peer may have taken the mutex again to check a signal or mask, but
      * it cannot have changed the reservation after the prepare barrier. */
     migration_mutex = (pthread_mutex_t) PTHREAD_MUTEX_INITIALIZER;
+    migration_owner.active = 0;
     atomic_store_explicit(&migration_disabled_depth, 0, memory_order_release);
     peak_signal_policy_controller_after_fork_parent();
 }
@@ -1507,87 +1772,117 @@ __attribute__((visibility("default"))) int
 sigaction(int signum, const struct sigaction* act, struct sigaction* oldact)
 {
     peak_signal_policy_ensure_real_symbols();
-    if (real_sigaction_fn == NULL) {
-        errno = ENOSYS;
-        return -1;
-    }
-    if (!peak_signal_policy_enabled_for_process()) {
+    if (real_sigaction_fn == NULL) { errno = ENOSYS; return -1; }
+    if (!peak_signal_policy_enabled_for_process() ||
+        peak_signal_policy_is_internal() || signum < SIGRTMIN || signum > SIGRTMAX)
         return real_sigaction_fn(signum, act, oldact);
-    }
-    int reserved = atomic_load_explicit(&reserved_signal, memory_order_acquire);
-    if (!peak_signal_policy_is_internal() && act == NULL && oldact != NULL &&
-        signum > 0 &&
-        (signum == reserved ||
-         peak_signal_policy_signal_is_transitioning(signum))) {
+
+    if (peak_signal_policy_lock_migration() != 0) { errno = EINVAL; return -1; }
+    int rc;
+    if (act == NULL && oldact != NULL &&
+        peak_signal_policy_should_hide_raw_sigaction_query(signum)) {
         memset(oldact, 0, sizeof(*oldact));
         sigemptyset(&oldact->sa_mask);
         oldact->sa_handler = SIG_DFL;
-        return 0;
+        rc = 0;
+    } else if (act != NULL &&
+               !peak_signal_policy_prepare_signal_locked(signum, "sigaction")) {
+        errno = EINVAL; rc = -1;
+    } else {
+        rc = real_sigaction_fn(signum, act, oldact);
     }
-    if (act != NULL &&
-        !peak_signal_policy_prepare_reserved_signal_for_user(signum,
-                                                             "sigaction")) {
-        return -1;
-    }
-    return real_sigaction_fn(signum, act, oldact);
+    int saved_errno = errno;
+    peak_signal_policy_unlock_migration();
+    errno = saved_errno;
+    return rc;
 }
 
 __attribute__((visibility("default"))) void (*signal(int signum, void (*handler)(int)))(int)
 {
     peak_signal_policy_ensure_real_symbols();
-    if (real_signal_fn == NULL) {
-        errno = ENOSYS;
-        return SIG_ERR;
-    }
-    if (!peak_signal_policy_enabled_for_process()) {
+    if (real_signal_fn == NULL) { errno = ENOSYS; return SIG_ERR; }
+    if (!peak_signal_policy_enabled_for_process() ||
+        peak_signal_policy_is_internal() || signum < SIGRTMIN || signum > SIGRTMAX)
         return real_signal_fn(signum, handler);
+
+    if (peak_signal_policy_lock_migration() != 0) { errno = EINVAL; return SIG_ERR; }
+    void (*rc)(int) = SIG_ERR;
+    if (peak_signal_policy_prepare_signal_locked(signum, "signal"))
+        rc = real_signal_fn(signum, handler);
+    else
+        errno = EINVAL;
+    int saved_errno = errno;
+    peak_signal_policy_unlock_migration();
+    errno = saved_errno;
+    return rc;
+}
+
+static int
+peak_signal_policy_guarded_libc_mask(int how, const sigset_t* set, sigset_t* oldset,
+                                     int pthread_api)
+{
+    int (*native)(int, const sigset_t*, sigset_t*) =
+        pthread_api ? real_pthread_sigmask_fn : real_sigprocmask_fn;
+    if (!peak_signal_policy_enabled_for_process() || peak_signal_policy_is_internal() ||
+        set == NULL || (how != SIG_BLOCK && how != SIG_SETMASK))
+        return native(how, set, oldset);
+
+    uint64_t requested;
+    memcpy(&requested, set, sizeof(requested));
+    if ((requested & peak_signal_policy_rt_mask()) == 0)
+        return native(how, set, oldset);
+
+    if (peak_signal_policy_lock_migration() != 0) {
+        errno = EINVAL; return pthread_api ? EINVAL : -1;
     }
-    if (!peak_signal_policy_prepare_reserved_signal_for_user(signum,
-                                                            "signal")) {
-        return SIG_ERR;
+    if (!peak_signal_policy_prepare_set_locked(set,
+            pthread_api ? "pthread_sigmask" : "sigprocmask")) {
+        peak_signal_policy_unlock_migration();
+        errno = EINVAL; return pthread_api ? EINVAL : -1;
     }
-    return real_signal_fn(signum, handler);
+
+    /* Kernel mask remains full until release. Validate the actual libc input
+     * without unmasking inside the lock. Compute from the saved caller mask,
+     * not the temporary guard mask. libc's sigfillset omits NPTL-reserved
+     * signals, just as its public mask functions do. */
+    uint64_t previous = migration_owner.mask, allowed;
+    sigset_t all;
+    sigfillset(&all);
+    memcpy(&allowed, &all, sizeof(allowed));
+    int rc = native(SIG_BLOCK, set, NULL);
+    int saved_errno = errno;
+    if (rc == 0) {
+        if (oldset != NULL) {
+            /* Preserve kernel validation and the precise bytes libc writes. */
+            rc = native(SIG_SETMASK, NULL, oldset);
+            saved_errno = errno;
+            if (rc == 0)
+                memcpy(oldset, &previous, sizeof(previous));
+        }
+        migration_owner.mask = (how == SIG_BLOCK ? previous : 0) |
+            (requested & allowed);
+    }
+    /* Unlock before restoring the new mask. A migrating peer can observe
+     * only the still-fully-blocked task or the actual final blocked mask. */
+    peak_signal_policy_unlock_migration();
+    errno = saved_errno;
+    return rc;
 }
 
 __attribute__((visibility("default"))) int
 pthread_sigmask(int how, const sigset_t* set, sigset_t* oldset)
 {
     peak_signal_policy_ensure_real_symbols();
-    if (real_pthread_sigmask_fn == NULL) {
-        errno = ENOSYS;
-        return errno;
-    }
-    if (!peak_signal_policy_enabled_for_process()) {
-        return real_pthread_sigmask_fn(how, set, oldset);
-    }
-    if (how == SIG_BLOCK || how == SIG_SETMASK) {
-        if (!peak_signal_policy_prepare_reserved_set_for_user(
-                set,
-                "pthread_sigmask")) {
-            return EINVAL;
-        }
-    }
-    return real_pthread_sigmask_fn(how, set, oldset);
+    if (real_pthread_sigmask_fn == NULL) { errno = ENOSYS; return errno; }
+    return peak_signal_policy_guarded_libc_mask(how, set, oldset, 1);
 }
 
 __attribute__((visibility("default"))) int
 sigprocmask(int how, const sigset_t* set, sigset_t* oldset)
 {
     peak_signal_policy_ensure_real_symbols();
-    if (real_sigprocmask_fn == NULL) {
-        errno = ENOSYS;
-        return -1;
-    }
-    if (!peak_signal_policy_enabled_for_process()) {
-        return real_sigprocmask_fn(how, set, oldset);
-    }
-    if (how == SIG_BLOCK || how == SIG_SETMASK) {
-        if (!peak_signal_policy_prepare_reserved_set_for_user(set,
-                                                              "sigprocmask")) {
-            return -1;
-        }
-    }
-    return real_sigprocmask_fn(how, set, oldset);
+    if (real_sigprocmask_fn == NULL) { errno = ENOSYS; return -1; }
+    return peak_signal_policy_guarded_libc_mask(how, set, oldset, 0);
 }
 
 __attribute__((visibility("default"))) int
@@ -2009,6 +2304,75 @@ peak_signal_policy_forward_syscall(long number,
     return real_syscall_fn(number, a1, a2, a3, a4, a5, a6);
 }
 
+static long
+peak_signal_policy_guarded_raw_sigaction(long number,long a1,long a2,long a3,long a4)
+{
+    int signum = (int)a1;
+    if (peak_signal_policy_is_internal() || signum < SIGRTMIN || signum > SIGRTMAX)
+        return real_syscall_fn(number,a1,a2,a3,a4);
+    if (peak_signal_policy_lock_migration() != 0) { errno = EINVAL; return -1; }
+    long rc;
+    if (a2 != 0 && !peak_signal_policy_prepare_signal_locked(signum,
+              "syscall:rt_sigaction")) {
+        errno = EINVAL; rc = -1;
+    } else if (a2 == 0 && a3 != 0 &&
+               peak_signal_policy_should_hide_raw_sigaction_query(signum)) {
+        PeakSignalPolicyRawSigaction action;
+        rc = real_syscall_fn(number,a1,0,&action,a4);
+        if (rc == 0) {
+            memset(&action,0,sizeof(action));
+            action.handler = (uintptr_t)SIG_DFL;
+            if (!peak_signal_policy_safe_write((void*)(uintptr_t)a3,&action,sizeof(action))) {
+                errno = EFAULT; rc = -1;
+            }
+        }
+    } else {
+        rc = real_syscall_fn(number,a1,a2,a3,a4);
+    }
+    int saved_errno = errno;
+    peak_signal_policy_unlock_migration();
+    errno = saved_errno;
+    return rc;
+}
+
+static long
+peak_signal_policy_guarded_raw_mask(long number,long a1,long a2,long a3,long a4)
+{
+    uint64_t requested;
+    int incoming_errno = errno;
+    if (peak_signal_policy_is_internal() || (a1 != SIG_BLOCK && a1 != SIG_SETMASK) ||
+        a2 == 0 || a4 != sizeof(requested) ||
+        !peak_signal_policy_safe_read(&requested,(const void*)(uintptr_t)a2,sizeof(requested)) ||
+        (requested & peak_signal_policy_rt_mask()) == 0) {
+        errno = incoming_errno;
+        return real_syscall_fn(number,a1,a2,a3,a4);
+    }
+    errno = incoming_errno;
+    if (peak_signal_policy_lock_migration() != 0) { errno = EINVAL; return -1; }
+    sigset_t excluded;
+    memset(&excluded,0,sizeof(excluded));
+    memcpy(&excluded,&requested,sizeof(requested));
+    if (!peak_signal_policy_prepare_set_locked(&excluded,"syscall:rt_sigprocmask")) {
+        peak_signal_policy_unlock_migration();
+        errno = EINVAL; return -1;
+    }
+    uint64_t previous = migration_owner.mask;
+    long rc = real_syscall_fn(number,SIG_BLOCK,a2,0,a4);
+    int saved_errno = errno;
+    if (rc == 0) {
+        if (a3 != 0) {
+            rc = real_syscall_fn(number,SIG_SETMASK,0,a3,a4);
+            saved_errno = errno;
+            if (rc == 0)
+                memcpy((void*)(uintptr_t)a3,&previous,sizeof(previous));
+        }
+        migration_owner.mask = (a1 == SIG_BLOCK ? previous : 0) | requested;
+    }
+    peak_signal_policy_unlock_migration();
+    errno = saved_errno;
+    return rc;
+}
+
 /*
  * The exported syscall symbol is an architecture trampoline.  libc exposes
  * it as variadic, so a C definition with six mandatory arguments is invalid
@@ -2067,42 +2431,11 @@ peak_signal_policy_syscall_dispatch(long number,
 #endif
 #ifdef SYS_rt_sigaction
         case SYS_rt_sigaction:
-            if (a2 != 0 &&
-                !peak_signal_policy_prepare_reserved_signal_for_user(
-                    (int)a1,
-                    "syscall:rt_sigaction")) {
-                return -1;
-            }
-            if (a2 == 0 && a3 != 0 &&
-                peak_signal_policy_should_hide_raw_sigaction_query((int)a1)) {
-                PeakSignalPolicyRawSigaction action;
-                memset(&action, 0, sizeof(action));
-                long rc = real_syscall_fn(number, a1, 0, &action, a4);
-                if (rc != 0) {
-                    return rc;
-                }
-                memset(&action, 0, sizeof(action));
-                action.handler = (uintptr_t)SIG_DFL;
-                if (!peak_signal_policy_safe_write((void*)(uintptr_t)a3,
-                                                   &action,
-                                                   sizeof(action))) {
-                    errno = EFAULT;
-                    return -1;
-                }
-                return 0;
-            }
-            return real_syscall_fn(number, a1, a2, a3, a4);
+            return peak_signal_policy_guarded_raw_sigaction(number,a1,a2,a3,a4);
 #endif
 #ifdef SYS_rt_sigprocmask
         case SYS_rt_sigprocmask:
-            if ((a1 == SIG_BLOCK || a1 == SIG_SETMASK) &&
-                !peak_signal_policy_prepare_reserved_raw_set_for_user(
-                    (const void*)(uintptr_t)a2,
-                    a4 > 0 ? (size_t)a4 : 0,
-                    "syscall:rt_sigprocmask")) {
-                return -1;
-            }
-            return real_syscall_fn(number, a1, a2, a3, a4);
+            return peak_signal_policy_guarded_raw_mask(number,a1,a2,a3,a4);
 #endif
 #ifdef SYS_rt_sigsuspend
         case SYS_rt_sigsuspend:
