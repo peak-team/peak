@@ -15,6 +15,8 @@ static int fake_interrupt_calls;
 static int fake_wait_event;
 static int fake_running;
 static int fake_detach_signal;
+static int fake_step_siginfo_code;
+static int fake_step_signal;
 static int protocol_failure_mode;
 static long fake_time_ms;
 static pid_t waitpid_for_test(pid_t pid, int* status, int options);
@@ -47,6 +49,31 @@ ptrace_for_test(enum __ptrace_request request, ...)
         errno = fake_ptrace_errno;
         return -1;
     }
+    if (fake_step_signal && request == PTRACE_GETSIGINFO) {
+        va_list args;
+        va_start(args, request);
+        (void)va_arg(args, pid_t);
+        (void)va_arg(args, void*);
+        siginfo_t* info = va_arg(args, siginfo_t*);
+        va_end(args);
+        memset(info, 0, sizeof(*info));
+        info->si_signo = fake_step_signal;
+        info->si_code = fake_step_siginfo_code;
+        return 0;
+    }
+#if defined(__x86_64__) || defined(__amd64__)
+    if (fake_step_signal && request == PTRACE_GETREGS) {
+        va_list args;
+        va_start(args, request);
+        (void)va_arg(args, pid_t);
+        (void)va_arg(args, void*);
+        PeakRegs* regs = va_arg(args, PeakRegs*);
+        va_end(args);
+        memset(regs, 0, sizeof(*regs));
+        regs->orig_rax = (uint64_t)-1; /* ordinary application instruction */
+        return 0;
+    }
+#endif
     if (request != PTRACE_DETACH) {
         errno = EINVAL;
         return -1;
@@ -173,6 +200,30 @@ test_running_tracee_is_stopped_then_released(void)
 }
 
 static int
+test_inflight_step_release(void)
+{
+    int detail=0;
+    const int codes[]={TRAP_TRACE, SI_USER};
+    for (size_t i=0; i<sizeof(codes)/sizeof(codes[0]); ++i) {
+        held_thread_count=1;
+        held_threads[0]=(PeakHeldThread){
+            .tid=getpid(), .pid=getpid(), .attached=1, .stop_valid=1,
+            .step_inflight=1, .detach_signal=SIGTRAP,
+            .stop_status=(SIGTRAP<<8)|0x7f
+        };
+        fake_step_signal=SIGTRAP;
+        fake_step_siginfo_code=codes[i];
+        fake_ptrace_errno=0;
+        fake_ptrace_calls=0;
+        CHECK(detach_held_threads(&detail)==PEAK_DETACH_HELPER_STATUS_OK);
+        CHECK(!held_thread_count && fake_ptrace_calls==1);
+        CHECK(fake_detach_signal==(codes[i]==TRAP_TRACE ? 0 : SIGTRAP));
+    }
+    fake_step_signal=0;
+    return 0;
+}
+
+static int
 test_seize_exit_discrimination(void)
 {
     pid_t child = fork();
@@ -290,6 +341,7 @@ main(void)
         test_esrch_exited_tracee_is_released() != 0 ||
         test_normal_detach_releases_tracee() != 0 ||
         test_running_tracee_is_stopped_then_released() != 0 ||
+        test_inflight_step_release() != 0 ||
         test_seize_exit_discrimination() != 0 ||
         test_write_permission_before_mutation() != 0 ||
         test_stop_release_failure_exits_helper() != 0) {

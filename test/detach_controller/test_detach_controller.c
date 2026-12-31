@@ -2,6 +2,8 @@
 #include "detach_controller.h"
 #include "internal/filesystem_stat_guard.h"
 #include <sys/vfs.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include "detach_helper_protocol.h"
 #include "internal/exec_raw_syscall.h"
 #include "internal/signal_policy_internal.h"
@@ -31,7 +33,145 @@
 #include <sys/wait.h>
 #endif
 
+
 static int failures = 0;
+
+#if defined(PEAK_HAVE_GUM_PEAK_PC_API) && defined(PEAK_ENABLE_TEST_HOOKS)
+static int suppress_fatal_test_witness;
+static atomic_int fatal_stderr_locked;
+
+void peak_test_fatal_release(const char* reason, PeakDetachStatus status)
+{
+    if (!suppress_fatal_test_witness)
+        fprintf(stderr, "fatal safe-detach helper failure (%s: %d)\n", reason, (int)status);
+}
+
+static void* lock_stderr_for_fatal_test(void* unused)
+{
+    (void)unused;
+    flockfile(stderr);
+    atomic_store(&fatal_stderr_locked, 1);
+    for (;;) pause();
+    return NULL;
+}
+
+static int run_fatal_no_io(void)
+{
+    pthread_t worker;
+    suppress_fatal_test_witness = 1;
+    if (pthread_create(&worker, NULL, lock_stderr_for_fatal_test, NULL) != 0)
+        return EXIT_FAILURE;
+    while (!atomic_load(&fatal_stderr_locked))
+        sched_yield();
+    peak_detach_controller_abort_after_failed_finish("fatal no-I/O fixture",
+                                                     PEAK_DETACH_STATUS_ERROR);
+    return EXIT_FAILURE;
+}
+
+extern int peak_detach_controller_test_signal_write_memory(
+    uint64_t, const uint8_t*, size_t, int, long*);
+
+static int count_rx_mappings(void* region, size_t size)
+{
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (maps == NULL) return -1;
+    char line[512], perms[5];
+    unsigned long low, high;
+    uintptr_t start=(uintptr_t)region, end=start+size;
+    int count=0;
+    while (fgets(line, sizeof(line), maps) != NULL) {
+        if (sscanf(line, "%lx-%lx %4s", &low, &high, perms) != 3 ||
+            high<=start || low>=end) continue;
+        if (strcmp(perms, "r-xp") != 0) {
+            count=-1;
+            break;
+        }
+        count++;
+    }
+    fclose(maps);
+    return count;
+}
+
+static int run_signal_memory_writer(void)
+{
+    long pagesize=sysconf(_SC_PAGESIZE);
+    if (pagesize <= 0) return EXIT_FAILURE;
+    size_t span=(size_t)pagesize*3;
+    char path[]="/tmp/peak-signal-writer-XXXXXX";
+    int fd=mkstemp(path);
+    if (fd<0) return EXIT_FAILURE;
+    unlink(path);
+
+#if defined(__x86_64__)
+    /* mov eax, 17; ret; patch only the immediate. */
+    const uint8_t code[]={0xb8,17,0,0,0,0xc3}, patch[]={23};
+    const size_t patch_offset=1;
+#elif defined(__aarch64__)
+    const uint32_t code_words[]={0x52800220,0xd65f03c0}; /* mov w0, 17; ret */
+    const uint32_t patch_word=0x528002e0; /* mov w0, 23 */
+    const uint8_t* code=(const uint8_t*)code_words;
+    const uint8_t* patch=(const uint8_t*)&patch_word;
+    const size_t patch_offset=0;
+#else
+    close(fd);
+    return 77;
+#endif
+#if defined(__aarch64__)
+    const size_t code_size=sizeof(code_words), patch_size=sizeof(patch_word);
+#else
+    const size_t code_size=sizeof(code), patch_size=sizeof(patch);
+#endif
+    if (ftruncate(fd,(off_t)span)!=0 ||
+        pwrite(fd,code,code_size,pagesize)!=(ssize_t)code_size) {
+        close(fd);
+        return EXIT_FAILURE;
+    }
+    for (int fallback=0; fallback<=1; ++fallback) {
+        uint8_t* region=mmap(NULL,span,PROT_READ|PROT_EXEC,MAP_PRIVATE,fd,0);
+        if (region==MAP_FAILED) { close(fd); return EXIT_FAILURE; }
+        int (*entry)(void)=(int (*)(void))(region+pagesize);
+        int before=count_rx_mappings(region,span);
+        long proc_result=-1;
+        int rc=entry()==17 ? peak_detach_controller_test_signal_write_memory(
+            (uint64_t)(uintptr_t)(region+pagesize+patch_offset),
+            patch,patch_size,fallback,&proc_result) : -1;
+        int after=count_rx_mappings(region,span);
+        int value=rc==0 ? entry() : -1;
+        printf("signal writer fallback=%d proc_result=%ld maps=%d->%d return=%d\n",
+               fallback,proc_result,before,after,value);
+        if (rc!=0 || value!=23 || before!=1 || after<=0 ||
+            (proc_result>0 && after!=before) ||
+            (fallback && proc_result>0)) {
+            munmap(region,span); close(fd); return EXIT_FAILURE;
+        }
+        munmap(region,span);
+    }
+    close(fd);
+    return EXIT_SUCCESS;
+}
+
+static int run_signal_memory_partial(void)
+{
+    long pagesize=sysconf(_SC_PAGESIZE);
+    if (pagesize<=0) return EXIT_FAILURE;
+    uint8_t* region=mmap(NULL,(size_t)pagesize*2,PROT_READ|PROT_EXEC,
+                         MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (region==MAP_FAILED) return EXIT_FAILURE;
+    if (munmap(region+pagesize,(size_t)pagesize)!=0)
+        return EXIT_FAILURE;
+    const uint8_t patch[]={1,2};
+    long proc_result=-1;
+    int rc=peak_detach_controller_test_signal_write_memory(
+        (uint64_t)(uintptr_t)(region+pagesize-1),patch,sizeof(patch),0,&proc_result);
+    munmap(region,(size_t)pagesize);
+    /* A kernel that refused procfs before any byte may also reject the
+     * fallback for the incomplete mapping. Otherwise a short write must
+     * terminate before reaching this point. */
+    if (rc!=0 && proc_result<=0) return 77;
+    return EXIT_FAILURE;
+}
+#endif
+
 
 /* An application query must be admitted after recoverable helper cleanup.
  * Reopen only on test failure so the worker can always be joined. */
@@ -6153,6 +6293,12 @@ main(int argc, char** argv)
     }
 
 #if defined(PEAK_ENABLE_TEST_HOOKS) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
+    if (strcmp(argv[1], "fatal-no-io") == 0)
+        return run_fatal_no_io();
+    if (strcmp(argv[1], "signal-memory-writer") == 0)
+        return run_signal_memory_writer();
+    if (strcmp(argv[1], "signal-memory-partial") == 0)
+        return run_signal_memory_partial();
     if (strcmp(argv[1], "signal-reserve-fork-child") == 0 &&
         pthread_atfork(start_mask_call_in_fork_prepare, NULL, NULL) != 0) {
         perror("pthread_atfork");

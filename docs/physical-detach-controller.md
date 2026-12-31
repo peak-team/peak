@@ -214,6 +214,16 @@ The external helper provides thread control and PC classification:
 The helper does not call Gum APIs directly. Gum mutation remains in-process so it
 can operate on Gum's live data structures.
 
+Cleanup distinguishes a seized but running task from a task with a consumed
+ptrace-stop event. It interrupts and waits for running tracees before attempting
+detach, preserving genuine delivery signals. A timed-out step is handled only
+with bounded, task-owned stop recovery; unknown stop or release state still
+fails closed. An EPERM from SEIZE is retryable only when the exact task is
+independently proven exited. If no tracee is held, the helper checks access to
+the target's memory before proceeding with writes; a failed open before any
+write is not reported as mutation. Once a write has been attempted, uncertain
+or incomplete code changes are still fatal.
+
 ### Strict signal backend
 
 On systems where ptrace is denied, PEAK can use
@@ -404,6 +414,15 @@ and release only reports success after each handler confirms the rewrite
 succeeded. If a signal is masked, a thread never arrives, cleanup cannot prove
 release, or a rewrite fails, strict mode fails closed; after a physical
 byte/register mutation starts, release failure is fatal.
+
+Signal-mode entry writes prefer direct writes to `/proc/self/mem` so ordinary
+private executable mappings retain their VMA boundaries. If the kernel refuses
+the write before any bytes change, the existing temporary-protection path may
+be used. The controller flushes the instruction cache and verifies the bytes
+before releasing peers. Partial writes, failed protection restoration and
+unverified changes remain fatal. An unrecoverable strict Linux release exits
+the process directly with status 128, without logging through the application's
+stderr, altering shared descriptor flags, or entering profiling shutdown.
 
 Because a new pthread can appear after a `/proc/self/task` scan, strict mutation
 windows also hold a lightweight pthread creation gate. PEAK's pthread wrapper
