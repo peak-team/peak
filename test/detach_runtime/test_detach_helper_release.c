@@ -1,4 +1,6 @@
+#define _GNU_SOURCE
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -9,12 +11,17 @@
 
 static int fake_ptrace_errno;
 static int fake_ptrace_calls;
+static int fake_interrupt_calls;
+static int fake_wait_event;
+static int fake_running;
+static int fake_detach_signal;
 static int protocol_failure_mode;
 static long fake_time_ms;
 static pid_t waitpid_for_test(pid_t pid, int* status, int options);
 static int clock_gettime_for_test(clockid_t clock_id, struct timespec* ts);
 
 #define PEAK_DETACH_HELPER_PTRACE_STOP_WAIT_UNIT_TEST 1
+#define PEAK_DETACH_HELPER_ENABLE_TEST_HOOKS 1
 #define ptrace ptrace_for_test
 #define waitpid waitpid_for_test
 #define clock_gettime clock_gettime_for_test
@@ -30,10 +37,26 @@ ptrace_for_test(enum __ptrace_request request, ...)
         (request == PTRACE_SEIZE || request == PTRACE_INTERRUPT)) {
         return 0;
     }
+    if (request == PTRACE_INTERRUPT) {
+        fake_interrupt_calls++;
+        if (fake_running) {
+            fake_wait_event = (PEAK_DETACH_PTRACE_EVENT_STOP << 16) |
+                (SIGTRAP << 8) | 0x7f;
+            return 0;
+        }
+        errno = fake_ptrace_errno;
+        return -1;
+    }
     if (request != PTRACE_DETACH) {
         errno = EINVAL;
         return -1;
     }
+    va_list args;
+    va_start(args, request);
+    (void)va_arg(args, pid_t);
+    (void)va_arg(args, void*);
+    fake_detach_signal = (int)(intptr_t)va_arg(args, void*);
+    va_end(args);
     fake_ptrace_calls++;
     if (fake_ptrace_errno != 0) {
         errno = fake_ptrace_errno;
@@ -45,9 +68,16 @@ ptrace_for_test(enum __ptrace_request request, ...)
 static pid_t
 waitpid_for_test(pid_t pid, int* status, int options)
 {
-    (void)pid;
-    (void)status;
     (void)options;
+    if (!protocol_failure_mode && pid == 99999999) {
+        errno = ECHILD;
+        return -1;
+    }
+    if (!protocol_failure_mode && fake_wait_event != 0) {
+        *status = fake_wait_event;
+        fake_wait_event = 0;
+        return pid;
+    }
     return 0;
 }
 
@@ -78,9 +108,10 @@ test_esrch_running_tracee_is_release_failure(void)
     CHECK(cleanup_held_threads_or_release_failed(
               PEAK_DETACH_HELPER_STATUS_TIMEOUT, &detail) ==
           PEAK_DETACH_HELPER_STATUS_RELEASE_FAILED);
-    CHECK(detail == ESRCH);
+    CHECK(detail == ETIMEDOUT);
     CHECK(held_thread_count == 1);
-    CHECK(fake_ptrace_calls == 1);
+    CHECK(fake_interrupt_calls == 1);
+    CHECK(fake_ptrace_calls == 0);
     return 0;
 }
 
@@ -105,12 +136,108 @@ test_normal_detach_releases_tracee(void)
     int detail = 0;
 
     held_thread_count = 1;
-    held_threads[0] = (PeakHeldThread){.tid = getpid(), .attached = 1};
+    held_threads[0] = (PeakHeldThread){.tid = getpid(), .attached = 1,
+                                      .stop_valid = 1, .detach_signal = SIGUSR1};
     fake_ptrace_errno = 0;
     CHECK(cleanup_held_threads_or_release_failed(
               PEAK_DETACH_HELPER_STATUS_OK, &detail) ==
           PEAK_DETACH_HELPER_STATUS_OK);
     CHECK(held_thread_count == 0);
+    CHECK(fake_detach_signal == SIGUSR1);
+    return 0;
+}
+
+static int
+test_running_tracee_is_stopped_then_released(void)
+{
+    int detail = -1;
+    size_t retained = 1;
+    fake_running = 1;
+    fake_ptrace_errno = 0;
+    fake_ptrace_calls = fake_interrupt_calls = 0;
+    fake_time_ms = 0;
+    CHECK(peak_detach_helper_test_release_running(getpid(), &detail, &retained) ==
+          PEAK_DETACH_HELPER_STATUS_OK);
+    CHECK(retained == 0);
+    CHECK(fake_interrupt_calls == 1 && fake_ptrace_calls == 1);
+    CHECK(fake_detach_signal == 0);
+    fake_running = 0;
+    /* A real delivery stop consumed during cleanup must not be dropped. */
+    fake_ptrace_calls = fake_interrupt_calls = 0;
+    fake_wait_event = (SIGTRAP << 8) | 0x7f;
+    CHECK(peak_detach_helper_test_release_running(getpid(), &detail, &retained) ==
+          PEAK_DETACH_HELPER_STATUS_OK);
+    CHECK(retained == 0 && fake_interrupt_calls == 0 && fake_ptrace_calls == 1);
+    CHECK(fake_detach_signal == SIGTRAP);
+    return 0;
+}
+
+static int
+test_seize_exit_discrimination(void)
+{
+    pid_t child = fork();
+    siginfo_t info = {0};
+    CHECK(child >= 0);
+    if (child == 0) _exit(0);
+    CHECK(waitid(P_PID, child, &info, WEXITED | WNOWAIT) == 0);
+    CHECK(peak_detach_helper_test_seize_errno(getpid(), getpid(), EPERM) == EPERM);
+    CHECK(peak_detach_helper_test_seize_errno(child, child, EPERM) == ESRCH);
+    CHECK(peak_detach_helper_test_seize_errno(child, child, EACCES) == EACCES);
+    CHECK(waitpid(child, NULL, 0) == child);
+    CHECK(peak_detach_helper_test_seize_errno(child, child, EPERM) == ESRCH);
+    return 0;
+}
+
+static int
+test_write_permission_before_mutation(void)
+{
+    const int errors[] = { EACCES, EPERM, EIO };
+    for (size_t i = 0; i < sizeof(errors)/sizeof(errors[0]); ++i) {
+        int detail = -1, mutation = -1;
+        PeakDetachHelperStatus expected = errors[i] == EIO ?
+            PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR :
+            PEAK_DETACH_HELPER_STATUS_PERMISSION_DENIED;
+        CHECK(peak_detach_helper_test_apply_denied_write(getpid(), errors[i],
+                    &detail, &mutation) == expected);
+        CHECK(detail == errors[i] && mutation == 0);
+        CHECK(peak_detach_helper_test_preflight_write_memory(getpid(), 1, 1,
+                    errors[i], &detail) == PEAK_DETACH_HELPER_STATUS_OK);
+        CHECK(peak_detach_helper_test_preflight_write_memory(getpid(), 0, 0,
+                    errors[i], &detail) == PEAK_DETACH_HELPER_STATUS_OK);
+
+        volatile unsigned char byte = 0x11;
+        PeakDetachHelperInstruction instruction = {
+            .action = PEAK_DETACH_HELPER_INSTRUCTION_WRITE_MEMORY,
+            .address = (uint64_t)(uintptr_t)&byte, .size = 1, .bytes = {0x22}
+        };
+        held_thread_count = 0;
+        test_preflight_open_errno = errors[i];
+        mutation = 0;
+        CHECK(apply_write_instruction(getpid(), &instruction, &detail, &mutation) == expected);
+        CHECK(mutation == 0 && detail == errors[i] && byte == 0x11);
+        mutation = 1;
+        CHECK(apply_write_instruction(getpid(), &instruction, &detail, &mutation) == expected);
+        CHECK(mutation == 1 && byte == 0x11);
+        test_preflight_open_errno = 0;
+    }
+    volatile unsigned char byte = 0x11;
+    PeakDetachHelperInstruction instruction = {
+        .action = PEAK_DETACH_HELPER_INSTRUCTION_WRITE_MEMORY,
+        .address = (uint64_t)(uintptr_t)&byte, .size = 1, .bytes = {0x22}
+    };
+    int fd = open_tracee_memory_rw(getpid());
+    if (fd >= 0) {
+        close(fd);
+        int detail = 0, mutation = 0;
+        CHECK(apply_instructions(getpid(), getpid(), &instruction, 1,
+                  &detail, &mutation) == PEAK_DETACH_HELPER_STATUS_OK);
+        CHECK(mutation == 1 && byte == 0x22);
+        instruction.address = 1;
+        mutation = 0;
+        CHECK(apply_write_instruction(getpid(), &instruction, &detail, &mutation) !=
+              PEAK_DETACH_HELPER_STATUS_OK);
+        CHECK(mutation == 1);
+    }
     return 0;
 }
 
@@ -162,6 +289,9 @@ main(void)
     if (test_esrch_running_tracee_is_release_failure() != 0 ||
         test_esrch_exited_tracee_is_released() != 0 ||
         test_normal_detach_releases_tracee() != 0 ||
+        test_running_tracee_is_stopped_then_released() != 0 ||
+        test_seize_exit_discrimination() != 0 ||
+        test_write_permission_before_mutation() != 0 ||
         test_stop_release_failure_exits_helper() != 0) {
         return 1;
     }
