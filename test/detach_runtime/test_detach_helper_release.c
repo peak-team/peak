@@ -350,6 +350,42 @@ test_write_permission_before_mutation(void)
 }
 
 static int
+test_invalid_write_does_not_begin_mutation(void)
+{
+    PeakDetachHelperInstruction instruction = {
+        .action = PEAK_DETACH_HELPER_INSTRUCTION_WRITE_MEMORY,
+        .address = UINT64_MAX - 1, .size = 2
+    };
+    int detail = 0, mutation = -1;
+    CHECK(apply_instructions(getpid(), getpid(), &instruction, 1, &detail, &mutation) ==
+          PEAK_DETACH_HELPER_STATUS_PROTOCOL_ERROR);
+    CHECK(detail == EINVAL && mutation == 0);
+    return 0;
+}
+
+static int
+test_register_mutation_boundary(void)
+{
+    PeakDetachHelperInstruction instruction = {
+        .action = PEAK_DETACH_HELPER_INSTRUCTION_SET_PC,
+        .tid = getpid(), .pc = 4096
+    };
+    int detail = 0, mutation = 0;
+    held_thread_count = 1;
+    held_threads[0] = (PeakHeldThread){.tid=getpid(), .pid=getpid(), .attached=1, .stop_valid=1};
+    CHECK(apply_set_pc_instruction(&instruction, &detail, &mutation) != PEAK_DETACH_HELPER_STATUS_OK);
+    CHECK(mutation == 0); /* GETREGS denied: nothing was attempted. */
+#if defined(__x86_64__) || defined(__amd64__)
+    /* The fixture permits GETREGS and refuses SETREGS. A write was attempted,
+     * so the caller cannot downgrade the error to a recoverable refusal. */
+    fake_step_signal = SIGTRAP;
+    CHECK(apply_set_pc_instruction(&instruction, &detail, &mutation) != PEAK_DETACH_HELPER_STATUS_OK);
+    CHECK(mutation == 1);
+#endif
+    return 0;
+}
+
+static int
 test_expired_cleanup_still_releases_stopped_peer(void)
 {
     int detail = 0;
@@ -441,6 +477,8 @@ main(void)
         test_inflight_step_release,
         test_seize_exit_discrimination,
         test_write_permission_before_mutation,
+        test_invalid_write_does_not_begin_mutation,
+        test_register_mutation_boundary,
         test_expired_cleanup_still_releases_stopped_peer,
         test_stop_release_failure_exits_helper
     };

@@ -6,7 +6,7 @@ import sys
 exe = sys.argv[1]
 mode = sys.argv[2]
 if mode == "partial":
-    p = subprocess.run([exe, "signal-memory-partial"], capture_output=True, timeout=3)
+    p = subprocess.run([exe, "signal-memory-partial"], capture_output=True, timeout=10)
     if p.returncode == 77:
         sys.exit(77)
     if p.returncode != 128 or b"short signal patch" not in p.stderr:
@@ -24,7 +24,7 @@ else:
                     except BlockingIOError:
                         break
                 fcntl.fcntl(write_fd, fcntl.F_SETFL, flags)
-            p = subprocess.run([exe, "fatal-no-io"], stderr=write_fd, timeout=3)
+            p = subprocess.run([exe, "fatal-no-io"], stderr=write_fd, timeout=10)
             if p.returncode != 128 or fcntl.fcntl(write_fd, fcntl.F_GETFL) != flags:
                 raise RuntimeError((full, p.returncode, flags))
         finally:

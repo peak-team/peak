@@ -511,7 +511,8 @@ find_held_thread(pid_t tid)
 static int
 tid_is_held(pid_t tid)
 {
-    return find_held_thread(tid) != NULL;
+    PeakHeldThread* held = find_held_thread(tid);
+    return held != NULL && held->attached && held->stop_valid;
 }
 
 static PeakDetachHelperStatus
@@ -1104,7 +1105,7 @@ validate_instruction(const PeakDetachHelperInstruction* instruction,
         PeakHeldThread* held_thread = find_held_thread((pid_t)instruction->tid);
         PeakRegs regs;
 
-        if (held_thread == NULL || !held_thread->attached) {
+        if (held_thread == NULL || !held_thread->attached || !held_thread->stop_valid) {
             *errno_out = ESRCH;
             return PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR;
         }
@@ -1123,7 +1124,7 @@ validate_instruction(const PeakDetachHelperInstruction* instruction,
         PEAK_DETACH_HELPER_INSTRUCTION_SINGLE_STEP_OUT_OF_RANGE) {
         PeakHeldThread* held_thread = find_held_thread((pid_t)instruction->tid);
 
-        if (held_thread == NULL || !held_thread->attached) {
+        if (held_thread == NULL || !held_thread->attached || !held_thread->stop_valid) {
             *errno_out = ESRCH;
             return PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR;
         }
@@ -1141,7 +1142,8 @@ validate_instruction(const PeakDetachHelperInstruction* instruction,
     if (instruction->action == PEAK_DETACH_HELPER_INSTRUCTION_WRITE_MEMORY) {
         if (instruction->address == 0 ||
             instruction->size == 0 ||
-            instruction->size > PEAK_DETACH_HELPER_MAX_PATCH_BYTES) {
+            instruction->size > PEAK_DETACH_HELPER_MAX_PATCH_BYTES ||
+            instruction->size > UINT64_MAX - instruction->address) {
             *errno_out = EINVAL;
             return PEAK_DETACH_HELPER_STATUS_PROTOCOL_ERROR;
         }
@@ -1161,7 +1163,7 @@ apply_single_step_out_of_range_instruction(
     PeakRegs regs;
     uint32_t max_steps = instruction->size + 4u;
 
-    if (held_thread == NULL || !held_thread->attached) {
+    if (held_thread == NULL || !held_thread->attached || !held_thread->stop_valid) {
         *errno_out = ESRCH;
         return PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR;
     }
@@ -1242,12 +1244,12 @@ apply_write_instruction(pid_t pid,
 
 static PeakDetachHelperStatus
 apply_set_pc_instruction(const PeakDetachHelperInstruction* instruction,
-                         int* errno_out)
+                         int* errno_out, int* mutation_started_out)
 {
     PeakHeldThread* held_thread = find_held_thread((pid_t)instruction->tid);
     PeakRegs regs;
 
-    if (held_thread == NULL || !held_thread->attached) {
+    if (held_thread == NULL || !held_thread->attached || !held_thread->stop_valid) {
         *errno_out = ESRCH;
         return PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR;
     }
@@ -1256,8 +1258,13 @@ apply_set_pc_instruction(const PeakDetachHelperInstruction* instruction,
         *errno_out = errno;
         return PEAK_DETACH_HELPER_STATUS_REGISTER_ERROR;
     }
-    if (peak_regs_set_pc(&regs, instruction->pc) != 0 ||
-        peak_regs_set(held_thread->tid, &regs) != 0) {
+    if (peak_regs_set_pc(&regs, instruction->pc) != 0) {
+        *errno_out = errno;
+        return PEAK_DETACH_HELPER_STATUS_REGISTER_ERROR;
+    }
+    if (mutation_started_out != NULL)
+        *mutation_started_out = 1;
+    if (peak_regs_set(held_thread->tid, &regs) != 0) {
         *errno_out = errno;
         return PEAK_DETACH_HELPER_STATUS_REGISTER_ERROR;
     }
@@ -1335,10 +1342,8 @@ apply_instructions(pid_t pid,
         const PeakDetachHelperInstruction* instruction = &instructions[i];
         if (instruction->action == PEAK_DETACH_HELPER_INSTRUCTION_SET_PC) {
             PeakDetachHelperStatus status =
-                apply_set_pc_instruction(instruction, errno_out);
-            if (mutation_started_out != NULL) {
-                *mutation_started_out = 1;
-            }
+                apply_set_pc_instruction(instruction, errno_out,
+                                         mutation_started_out);
             if (status != PEAK_DETACH_HELPER_STATUS_OK) {
                 return status;
             }

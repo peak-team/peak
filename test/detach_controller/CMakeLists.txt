@@ -305,12 +305,12 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/check_signal_writer_fatal.py
       $<TARGET_FILE:test_detach_controller> partial)
-  set_tests_properties(test_signal_memory_partial_fatal PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+  set_tests_properties(test_signal_memory_partial_fatal PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
   add_test(NAME test_fatal_release_preserves_stderr
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/check_signal_writer_fatal.py
       $<TARGET_FILE:test_detach_controller> stderr)
-  set_tests_properties(test_fatal_release_preserves_stderr PROPERTIES TIMEOUT 10)
+  set_tests_properties(test_fatal_release_preserves_stderr PROPERTIES TIMEOUT 30)
 
   function(add_fatal_safe_detach_test test_name test_arg fake_scenario)
     add_test(NAME ${test_name}

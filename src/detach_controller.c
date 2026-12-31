@@ -221,10 +221,8 @@ static gboolean helper_warmup_active = FALSE;
 static gboolean helper_warmup_failed = FALSE;
 static PeakDetachStatus helper_warmup_status = PEAK_DETACH_STATUS_SAFE;
 static gboolean warned_helper_unavailable = FALSE;
-static gboolean warned_helper_fatal = FALSE;
 static gboolean warned_auto_helper_ptrace_scope = FALSE;
 static gboolean warned_auto_mpi_signal_backend = FALSE;
-static gboolean helper_state_fatal = FALSE;
 static gboolean warned_signal_gate_unavailable = FALSE;
 static gboolean warned_helper_gate_unavailable = FALSE;
 static gboolean warned_strict_gate_wait_timeout = FALSE;
@@ -688,7 +686,6 @@ peak_detach_controller_atfork_child(void)
     helper_fd = -1;
     helper_pid = -1;
     helper_owner_pid = -1;
-    helper_state_fatal = FALSE;
     peak_detach_controller_clear_held_mutation();
     /* The child abandons the parent's mutation transaction. Receipt and tagged
      * frame cleanup below still preserve the surviving caller's reader debt. */
@@ -760,7 +757,6 @@ peak_detach_controller_reset_inherited_helper_if_needed(void)
         helper_fd = -1;
         helper_pid = -1;
         helper_owner_pid = -1;
-        helper_state_fatal = FALSE;
         peak_detach_controller_clear_held_mutation();
         memset(physical_patch_records, 0, sizeof(physical_patch_records));
     }
@@ -1217,8 +1213,6 @@ peak_detach_controller_mark_helper_fatal(const char* reason,
      * interposer (fork reporting) or any I/O on a fatal release path. */
     (void)reason;
     (void)status;
-    helper_state_fatal = TRUE;
-    warned_helper_fatal = TRUE;
 #ifdef PEAK_ENABLE_TEST_HOOKS
     /* The explicit test fixture supplies an isolated reason witness. No
      * production build invokes a diagnostic callback. */
@@ -3959,16 +3953,11 @@ peak_detach_controller_signal_write_with_mprotect(uint64_t address,
     return 0;
 }
 
-#ifdef PEAK_ENABLE_TEST_HOOKS
-/* Source-local controls exercised only by the isolated writer unit fixture. */
-static int test_force_signal_memory_fallback;
-static long test_signal_proc_result;
-#endif
-
 static int
-peak_detach_controller_signal_write_memory(uint64_t address,
-                                           const uint8_t* bytes,
-                                           size_t size)
+peak_detach_controller_signal_write_memory_impl(uint64_t address,
+                                                const uint8_t* bytes,
+                                                size_t size, gboolean use_proc,
+                                                long* proc_result)
 {
     if (address == 0 || bytes == NULL || size == 0 ||
         size > PEAK_DETACH_HELPER_MAX_PATCH_BYTES ||
@@ -3981,10 +3970,7 @@ peak_detach_controller_signal_write_memory(uint64_t address,
      * split the mapping after copy-on-write. No descriptor survives a write. */
     long written = -1;
 #ifdef SYS_pwrite64
-#ifdef PEAK_ENABLE_TEST_HOOKS
-    if (!test_force_signal_memory_fallback)
-#endif
-    {
+    if (use_proc) {
         long fd = peak_exec_raw_syscall6(SYS_openat, AT_FDCWD,
             (long)"/proc/self/mem", O_WRONLY | O_CLOEXEC, 0, 0, 0);
         if (fd >= 0) {
@@ -3993,10 +3979,11 @@ peak_detach_controller_signal_write_memory(uint64_t address,
             (void)peak_exec_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
         }
     }
+#else
+    (void)use_proc;
 #endif
-#ifdef PEAK_ENABLE_TEST_HOOKS
-    test_signal_proc_result = written;
-#endif
+    if (proc_result != NULL)
+        *proc_result = written;
     if (written <= 0) {
         /* Procfs can be unavailable or reject forced writes. Fall back only
          * before any part of the instruction has been written. */
@@ -4026,6 +4013,14 @@ peak_detach_controller_signal_write_memory(uint64_t address,
     return 0;
 }
 
+static int
+peak_detach_controller_signal_write_memory(uint64_t address,
+                                           const uint8_t* bytes, size_t size)
+{
+    return peak_detach_controller_signal_write_memory_impl(address, bytes, size,
+                                                            TRUE, NULL);
+}
+
 #ifdef PEAK_ENABLE_TEST_HOOKS
 int
 peak_detach_controller_test_signal_write_memory(uint64_t address,
@@ -4033,13 +4028,8 @@ peak_detach_controller_test_signal_write_memory(uint64_t address,
                                                 size_t size, int force_fallback,
                                                 long* proc_result)
 {
-    test_force_signal_memory_fallback = force_fallback;
-    test_signal_proc_result = -1;
-    int rc = peak_detach_controller_signal_write_memory(address, bytes, size);
-    test_force_signal_memory_fallback = 0;
-    if (proc_result != NULL)
-        *proc_result = test_signal_proc_result;
-    return rc;
+    return peak_detach_controller_signal_write_memory_impl(address, bytes, size,
+                                                            !force_fallback, proc_result);
 }
 #endif
 
@@ -5465,14 +5455,6 @@ peak_detach_controller_prepare_hook_mutation_internal(const PeakDetachRequest* r
     peak_detach_controller_dispose_held_buffers();
     held_mutation_started_at = 0.0;
 
-    if (helper_state_fatal) {
-        if (status_out != NULL) {
-            *status_out = PEAK_DETACH_STATUS_ERROR;
-        }
-        peak_detach_controller_unlock_mutation_guard();
-        return FALSE;
-    }
-
     PeakDetachRequestedBackend requested_backend =
         peak_detach_controller_requested_backend();
     PeakDetachHoldBackend stop_backend = PEAK_DETACH_HOLD_BACKEND_NONE;
@@ -5870,7 +5852,7 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
 
     /* A reentrant request can arrive while the current transaction has
      * parked peers. Reject it before entering the allocator. */
-    if (held_mutation.active || helper_state_fatal) {
+    if (held_mutation.active) {
         if (status_out != NULL)
             *status_out = PEAK_DETACH_STATUS_ERROR;
         peak_detach_controller_unlock_mutation_guard();
