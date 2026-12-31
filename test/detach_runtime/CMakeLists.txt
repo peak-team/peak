@@ -51,6 +51,11 @@ if(TARGET peak_detach_helper)
       ${PROJECT_SOURCE_DIR}/include
   )
 
+  add_executable(test_detach_helper_native_release
+    test_detach_helper_native_release.c)
+  target_include_directories(test_detach_helper_native_release PRIVATE
+    ${PROJECT_SOURCE_DIR}/include)
+
   add_executable(test_detach_helper_release
     test_detach_helper_release.c)
   target_include_directories(test_detach_helper_release
