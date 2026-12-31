@@ -3,7 +3,6 @@ add_compile_options(-fno-omit-frame-pointer) # add for tracing caller stack
 
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")
     set(PEAK_SIGNAL_POLICY_SOURCE signal_policy.c)
-    set_property(SOURCE signal_policy.c APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
 else()
     set(PEAK_SIGNAL_POLICY_SOURCE signal_policy_stub.c)
 endif()

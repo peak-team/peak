@@ -65,17 +65,17 @@ static void interrupted_handler(int sig)
     (void)write(event_fd, returned ? "R" : "F", 1);
 }
 
-int __real_pthread_mutex_trylock(pthread_mutex_t *mutex);
-int __wrap_pthread_mutex_trylock(pthread_mutex_t *mutex)
+int __real_pthread_mutex_lock(pthread_mutex_t *mutex);
+int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex)
 {
-    int rc = __real_pthread_mutex_trylock(mutex);
+    int rc = __real_pthread_mutex_lock(mutex);
     if (rc == 0 && armed) {
         armed = 0;
         /* First lock after arming is prepare's migration_mutex, before any
          * internal-depth scope. Native tgkill cannot recurse through policy. */
         (void)write(event_fd, "L", 1);
         native_syscall(SYS_tgkill, getpid(), native_syscall(SYS_gettid), SIGUSR1);
-        (void)write(event_fd, returned ? "F" : "D", 1);
+        (void)write(event_fd, returned ? "S" : "F", 1);
     }
     return rc;
 }
@@ -136,7 +136,7 @@ static int reentry(int raw)
            raw ? "raw-rt_sigaction" : "libc-sigaction", events, finished, status,
            finished && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? "PASS" : "NOT-PASSED");
     return !(finished && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-             strcmp(events, "LDER") == 0);
+             strcmp(events, "LERS") == 0);
 }
 
 static int controls(void)

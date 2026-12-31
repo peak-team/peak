@@ -64,15 +64,15 @@ static void interrupted_handler(int sig)
     (void)write(event_fd, returned ? "R" : "F", 1);
 }
 
-int __real_pthread_mutex_trylock(pthread_mutex_t *);
-int __wrap_pthread_mutex_trylock(pthread_mutex_t *mutex)
+int __real_pthread_mutex_lock(pthread_mutex_t *);
+int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex)
 {
-    int rc = __real_pthread_mutex_trylock(mutex);
+    int rc = __real_pthread_mutex_lock(mutex);
     if (rc == 0 && armed) {
         armed = 0;
         (void)write(event_fd, "L", 1);
         native_syscall(SYS_tgkill, getpid(), native_syscall(SYS_gettid), SIGUSR1);
-        (void)write(event_fd, returned ? "F" : "D", 1);
+        (void)write(event_fd, returned ? "S" : "F", 1);
     }
     return rc;
 }
@@ -136,7 +136,7 @@ static int reentry(int raw)
     }
     close(pipefd[0]);
     int passed = finished && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-        strcmp(events, "LDENR") == 0;
+        strcmp(events, "LENRS") == 0;
     printf("api=%s events=%s completed=%d status=%d reaped=1 native_event_mask_errno_actions_unarmed_delete=%s\n",
         raw ? "raw-timer_create" : "libc-timer_create", events, finished, status,
         passed ? "PASS" : "NOT-PASSED");

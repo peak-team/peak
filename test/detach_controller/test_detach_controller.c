@@ -40,6 +40,14 @@ static int failures = 0;
 static int suppress_fatal_test_witness;
 static atomic_int fatal_stderr_locked;
 
+/* An application shutdown interposer must not run on fatal physical release.
+ * All unrelated test paths retain the ordinary exit behavior. */
+__attribute__((noreturn)) void __real__exit(int);
+__attribute__((noreturn)) void __wrap__exit(int status)
+{
+    __real__exit(suppress_fatal_test_witness ? 125 : status);
+}
+
 void peak_test_fatal_release(const char* reason, PeakDetachStatus status)
 {
     if (!suppress_fatal_test_witness)
@@ -126,6 +134,19 @@ static int run_signal_memory_writer(void)
         close(fd);
         return EXIT_FAILURE;
     }
+    /* Independently check the kernel capability on a separate mapping. A
+     * regression that always takes mprotect fallback must not self-report
+     * procfs unavailability on a kernel that actually supports forced writes. */
+    uint8_t* probe=mmap(NULL,span,PROT_READ|PROT_EXEC,MAP_PRIVATE,fd,0);
+    if (probe==MAP_FAILED) { close(fd); return EXIT_FAILURE; }
+    int memfd=open("/proc/self/mem",O_WRONLY|O_CLOEXEC);
+    int proc_supported=0;
+    if (memfd>=0) {
+        proc_supported=pwrite(memfd,patch,patch_size,
+            (off_t)(uintptr_t)(probe+pagesize+patch_offset))==(ssize_t)patch_size;
+        close(memfd);
+    }
+    munmap(probe,span);
     for (int fallback=0; fallback<=1; ++fallback) {
         uint8_t* region=mmap(NULL,span,PROT_READ|PROT_EXEC,MAP_PRIVATE,fd,0);
         if (region==MAP_FAILED) { close(fd); return EXIT_FAILURE; }
@@ -141,6 +162,7 @@ static int run_signal_memory_writer(void)
                fallback,proc_result,before,after,value);
         if (rc!=0 || value!=23 || before!=1 || after<=0 ||
             (proc_result>0 && after!=before) ||
+            (!fallback && proc_supported && proc_result!=(long)patch_size) ||
             (fallback && proc_result>0)) {
             munmap(region,span); close(fd); return EXIT_FAILURE;
         }
@@ -6004,6 +6026,14 @@ start_mask_call_in_fork_prepare(void)
                wait_for_fork_test_flag(&fork_mask_locked));
 }
 
+/* Exercise the real reservation mutex, not the unrelated-handler fast path. */
+static int
+fork_test_mask_signal(void)
+{
+    int reserved = peak_signal_policy_reserved_signal();
+    return reserved == SIGRTMAX ? SIGRTMAX - 1 : SIGRTMAX;
+}
+
 static void*
 fork_mask_worker(void* unused)
 {
@@ -6012,9 +6042,15 @@ fork_mask_worker(void* unused)
         return (void*)1;
     sigset_t mask;
     sigemptyset(&mask);
+    int signum = fork_test_mask_signal();
+    sigaddset(&mask, signum);
     fork_mask_peer = true;
     int rc = pthread_sigmask(SIG_SETMASK, &mask, NULL);
     fork_mask_peer = false;
+    sigset_t observed;
+    if (rc == 0 && (pthread_sigmask(SIG_SETMASK, NULL, &observed) != 0 ||
+                    sigismember(&observed, signum) != 1))
+        rc = EINVAL;
     return (void*)(intptr_t)rc;
 }
 
@@ -6033,8 +6069,13 @@ check_fork_during_mask_call(void)
         alarm(2);
         sigset_t mask;
         sigemptyset(&mask);
+        int signum = fork_test_mask_signal();
+        sigaddset(&mask, signum);
         check_int("child sets a mask with a fresh reservation mutex",
                   pthread_sigmask(SIG_SETMASK, &mask, NULL), 0);
+        sigset_t observed;
+        check_int("child reads its new RT mask", pthread_sigmask(SIG_SETMASK, NULL, &observed), 0);
+        check_int("child actually blocked the requested RT signal", sigismember(&observed, signum), 1);
         _exit(failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
     }
     atomic_store(&fork_release_mask, true);
