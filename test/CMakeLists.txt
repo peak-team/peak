@@ -79,6 +79,19 @@ if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_subdirectory(attach)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+       _peak_effective_gum_provider STREQUAL "auto-patched-devkit")
+        add_executable(test_gum_gslice_fork gum_fork/test_gslice.c)
+        target_include_directories(test_gum_gslice_fork PRIVATE ${FRIDA_GUM_INCLUDE_DIRS})
+        target_compile_options(test_gum_gslice_fork PRIVATE -UNDEBUG)
+        target_link_options(test_gum_gslice_fork PRIVATE
+            "LINKER:--wrap=_frida_g_mutex_lock")
+        target_link_libraries(test_gum_gslice_fork PRIVATE
+            ${FRIDA_GUM_LIBRARIES} Threads::Threads ${DL_LIBRARY}
+            ${RT_LIBRARY} ${RESOLV_LIBRARY} ${M_LIBRARY})
+        add_test(NAME test_gum_gslice_fork COMMAND test_gum_gslice_fork)
+        set_tests_properties(test_gum_gslice_fork PROPERTIES TIMEOUT 15)
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
        CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
         if(PEAK_GUM_PEAK_EXACT_ATTACH_API_AVAILABLE)
             add_executable(test_gum_cfi_record gum_cfi/test_record.c)
@@ -672,6 +685,76 @@ if(BUILD_TESTING)
         PROPERTIES
             PASS_REGULAR_EXPRESSION "detach_helper_install_layout_ok")
 
+    if(TARGET peak_detach_helper AND PEAK_GUM_PEAK_PC_API_AVAILABLE AND
+       CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+       CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64|ARM64)$")
+        add_executable(test_preload_wait_children
+            detach_runtime/test_preload_wait_children.c)
+        target_compile_options(test_preload_wait_children PRIVATE -O0)
+        target_link_libraries(test_preload_wait_children PRIVATE Threads::Threads)
+        set_target_properties(test_preload_wait_children PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(test_preload_wait_children peak peak_detach_helper)
+        add_test(NAME test_preload_wait_children
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_wait_children.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_wait_children>)
+        set_tests_properties(test_preload_wait_children PROPERTIES TIMEOUT 50)
+        add_test(NAME test_preload_wait_children_signal_init_failure
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_wait_children.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_wait_children>
+                    --fail-signal-init)
+        set_tests_properties(test_preload_wait_children_signal_init_failure PROPERTIES TIMEOUT 15)
+
+        add_executable(test_preload_fork_controller
+            detach_runtime/test_preload_fork_controller.c)
+        target_link_libraries(test_preload_fork_controller PRIVATE Threads::Threads)
+        set_target_properties(test_preload_fork_controller PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(test_preload_fork_controller peak peak_detach_helper)
+        add_test(NAME test_preload_fork_controller
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_fork_controller.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_fork_controller>)
+        set_tests_properties(test_preload_fork_controller PROPERTIES TIMEOUT 50)
+
+        add_executable(test_preload_fork_memory detach_runtime/test_preload_fork_memory.c)
+        set_target_properties(test_preload_fork_memory PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(test_preload_fork_memory peak)
+        add_test(NAME test_preload_fork_memory
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_fork_memory.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_fork_memory>)
+        set_tests_properties(test_preload_fork_memory PROPERTIES TIMEOUT 12)
+
+        add_executable(test_fork_wait_budget detach_runtime/fork_wait_budget.c)
+        set_target_properties(test_fork_wait_budget PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(test_fork_wait_budget peak)
+        add_test(NAME test_fork_wait_budget
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/run_fork_wait_budget.py
+                    --library $<TARGET_FILE:peak>
+                    --executable $<TARGET_FILE:test_fork_wait_budget> --check-debit)
+        set_tests_properties(test_fork_wait_budget PROPERTIES TIMEOUT 15)
+
+        add_library(test_preload_fork_module_gate_dso MODULE
+            detach_runtime/test_preload_fork_module_gate.c)
+        target_compile_definitions(test_preload_fork_module_gate_dso
+            PRIVATE PEAK_FORK_MODULE_GATE_DSO)
+        add_executable(test_preload_fork_module_gate
+            detach_runtime/test_preload_fork_module_gate.c)
+        target_link_libraries(test_preload_fork_module_gate
+            PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+        set_target_properties(test_preload_fork_module_gate PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(test_preload_fork_module_gate
+            test_preload_fork_module_gate_dso peak peak_detach_helper)
+        add_test(NAME test_preload_fork_module_gate
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/detach_runtime/check_preload_fork_module_gate.py
+                    $<TARGET_FILE:peak> $<TARGET_FILE:test_preload_fork_module_gate>
+                    $<TARGET_FILE:test_preload_fork_module_gate_dso>)
+        set_tests_properties(test_preload_fork_module_gate PROPERTIES TIMEOUT 20)
+    endif()
+
     if(TARGET peak_detach_helper)
         add_test(NAME test_detach_helper_self_test
             COMMAND $<TARGET_FILE:peak_detach_helper> --self-test)
@@ -1206,13 +1289,16 @@ if(BUILD_TESTING)
         # crossing so transient-thread churn cannot turn scheduling delay into
         # millions of extra pre-detach samples. The callback benchmark below
         # independently enforces steady-state overhead and scaling.
+        # On oversubscribed hosts the first stop can consume enough of a
+        # six-second budget to preclude the next stop. Give the controller
+        # time to admit reattachment under the same 10% budget.
         add_test(NAME test_detach_hotloop_signal_wait_stress_strict
             COMMAND ${Python3_EXECUTABLE}
                     ${PROJECT_SOURCE_DIR}/test/detach_runtime/run_detach_hotloop_trace_check.py
                     --exe ${PROJECT_BINARY_DIR}/test/detach_runtime/test_detach_hotloop
                     --libpeak ${PROJECT_BINARY_DIR}/src/libpeak.so
                     --threads 32
-                    --seconds 6
+                    --seconds 15
                     --samples 2
                     --timeout 90
                     --overhead-ratio 0.10

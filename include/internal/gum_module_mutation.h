@@ -17,6 +17,22 @@ peak_gum_module_mutation_begin(void)
 #endif
 }
 
+/* A loader constructor may call fork and wait for the listener mutex.
+ * Its owner cannot wait for a module sync that needs the loader lock. */
+static inline gboolean
+peak_gum_module_mutation_try_begin(void)
+{
+#if defined(__linux__) && defined(__GLIBC__) && !defined(PEAK_ATTACH_RUNTIME) && \
+    (defined(__x86_64__) || defined(__aarch64__)) && \
+    defined(GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION) && \
+    GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION >= 6
+    return gum_interceptor_peak_try_begin_module_mutation();
+#else
+    peak_gum_module_mutation_begin();
+    return TRUE;
+#endif
+}
+
 static inline void
 peak_gum_module_mutation_end(void)
 {

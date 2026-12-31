@@ -40,6 +40,12 @@ static char peak_output_checkpoint_prefix[PATH_MAX];
 static _Atomic unsigned int peak_output_checkpoint_prefix_length;
 static _Atomic int peak_output_checkpoint_state;
 static pthread_once_t peak_output_checkpoint_once = PTHREAD_ONCE_INIT;
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+static char peak_output_fork_directory[PATH_MAX];
+static pid_t peak_output_fork_parent_pid;
+static pid_t peak_output_fork_child_pid;
+static uint64_t peak_output_process_started_ns;
+#endif
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "exec checkpoint state requires lock-free atomics");
 
@@ -68,6 +74,14 @@ peak_output_identity_session_once(void)
 {
     unsigned char* cursor = (unsigned char*)&peak_output_session;
     size_t remaining = sizeof(peak_output_session);
+
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        peak_output_process_started_ns =
+            (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+    }
+#endif
 
 #ifdef PEAK_ENABLE_TEST_HOOKS
     if (getenv("PEAK_TEST_OUTPUT_IDENTITY_ENTROPY_FAIL") != NULL) {
@@ -165,6 +179,10 @@ peak_output_identity_checkpoint_path(char* out,
     char digits[32];
     size_t count = 0;
 
+    /* The inherited raw path still names the parent's report. */
+    if (peak_output_identity_is_fork_child())
+        return PEAK_OUTPUT_CHECKPOINT_UNAVAILABLE;
+
     int state = atomic_load_explicit(&peak_output_checkpoint_state,
                                      memory_order_acquire);
     if (state != PEAK_OUTPUT_CHECKPOINT_READY_STATE) {
@@ -192,6 +210,125 @@ peak_output_identity_checkpoint_path(char* out,
     out[output++] = '.'; out[output++] = 'c'; out[output++] = 's';
     out[output++] = 'v'; out[output] = '\0';
     return PEAK_OUTPUT_CHECKPOINT_READY;
+}
+
+static _Atomic int peak_output_fork_parent;
+
+void
+peak_output_identity_note_fork_parent(void)
+{
+    atomic_store_explicit(&peak_output_fork_parent, 1, memory_order_relaxed);
+}
+
+bool
+peak_output_identity_has_fork_children(void)
+{
+    return atomic_load_explicit(&peak_output_fork_parent, memory_order_relaxed) != 0;
+}
+
+static void
+peak_output_identity_prepare_fork_directory(const char* report_path)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    char cwd[PATH_MAX];
+    const char* parent = "";
+    const char* slash = strrchr(report_path, '/');
+    int length;
+
+    if (report_path[0] != '/') {
+        if (getcwd(cwd, sizeof(cwd)) == NULL)
+            return;
+        parent = cwd;
+    }
+    length = snprintf(peak_output_fork_directory,
+                      sizeof(peak_output_fork_directory),
+                      "%s%s%.*s.peak-forks-%ld-%016llx",
+                      parent, parent[0] != '\0' && strcmp(parent, "/") != 0 ? "/" : "",
+                      slash != NULL ? (int)(slash - report_path + 1) : 0,
+                      report_path, (long)getpid(),
+                      (unsigned long long)peak_output_session);
+    if (length < 0 || (size_t)length >= sizeof(peak_output_fork_directory))
+        peak_output_fork_directory[0] = '\0';
+#else
+    (void)report_path;
+#endif
+}
+
+const char*
+peak_output_identity_fork_directory(void)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    if (atomic_load_explicit(&peak_output_checkpoint_state,
+                             memory_order_acquire) ==
+            PEAK_OUTPUT_CHECKPOINT_READY_STATE &&
+        peak_output_fork_directory[0] != '\0') {
+        return peak_output_fork_directory;
+    }
+#endif
+    return NULL;
+}
+
+uint64_t
+peak_output_identity_process_started_ns(void)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    return peak_output_process_started_ns;
+#else
+    return 0;
+#endif
+}
+
+void
+peak_output_identity_after_fork(pid_t parent_pid, pid_t child_pid,
+                               uint64_t started_ns)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    peak_output_fork_parent_pid = parent_pid;
+    peak_output_fork_child_pid = child_pid;
+    peak_output_process_started_ns = started_ns;
+    atomic_store_explicit(&peak_output_fork_parent, 0, memory_order_relaxed);
+#else
+    (void)parent_pid;
+    (void)child_pid;
+    (void)started_ns;
+#endif
+}
+
+bool
+peak_output_identity_is_fork_child(void)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    return peak_output_fork_child_pid > 0;
+#else
+    return false;
+#endif
+}
+
+bool
+peak_output_identity_fork_path(char* out, size_t out_size)
+{
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    const char* directory = peak_output_identity_fork_directory();
+
+    if (directory == NULL || !peak_output_identity_is_fork_child()) {
+        errno = EINVAL;
+        return false;
+    }
+    int length = snprintf(out, out_size, "%s/fork-%ld-%ld-%llu.csv",
+                          directory, (long)peak_output_fork_parent_pid,
+                          (long)peak_output_fork_child_pid,
+                          (unsigned long long)peak_output_process_started_ns);
+    if (length < 0 || (size_t)length >= out_size) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    return true;
+#else
+    (void)out;
+    (void)out_size;
+    errno = ENOTSUP;
+    return false;
+#endif
 }
 
 static void
@@ -238,6 +375,7 @@ peak_output_identity_checkpoint_once(void)
     }
     memcpy(peak_output_checkpoint_prefix, final_path, length);
     peak_output_checkpoint_prefix[length] = '\0';
+    peak_output_identity_prepare_fork_directory(final_path);
     atomic_store_explicit(&peak_output_checkpoint_prefix_length, (unsigned int)length,
                           memory_order_release);
     atomic_store_explicit(&peak_output_checkpoint_state,

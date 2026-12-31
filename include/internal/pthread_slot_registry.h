@@ -31,6 +31,7 @@ typedef struct {
     PeakPthreadSlotToken token;
     pid_t kernel_tid;
     bool occupied;
+    bool tid_reused;
     bool detached;
     bool final_destructor_pass;
     bool exit_pending;
@@ -58,6 +59,12 @@ typedef struct {
 bool peak_pthread_slot_registry_init(PeakPthreadSlotRegistry* registry,
                                      size_t capacity);
 void peak_pthread_slot_registry_destroy(PeakPthreadSlotRegistry* registry);
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+/* Reinitialize the child copy before it creates any threads. */
+bool peak_pthread_slot_registry_after_fork(
+    PeakPthreadSlotRegistry* registry, size_t capacity, pthread_t caller,
+    const PeakPthreadSlotToken* inherited_token, pid_t kernel_tid);
+#endif
 bool peak_pthread_slot_registry_reserve_insert(
     PeakPthreadSlotRegistry* registry, pthread_t tid, PeakPthreadSlotToken* token);
 bool peak_pthread_slot_registry_capture(PeakPthreadSlotRegistry* registry,
@@ -87,13 +94,13 @@ bool peak_pthread_slot_registry_mark_kernel_tid(
     pid_t kernel_tid);
 bool peak_pthread_slot_registry_mark_detached(
     PeakPthreadSlotRegistry* registry,
-    pthread_t tid,
-    uint64_t generation,
+    PeakPthreadSlotToken token,
     bool* became_exit_pending);
 bool peak_pthread_slot_registry_mark_final_destructor(
     PeakPthreadSlotRegistry* registry,
     PeakPthreadSlotToken token,
-    bool* became_exit_pending);
+    bool* became_exit_pending,
+    bool* last_application_thread);
 size_t peak_pthread_slot_registry_snapshot_exit_pending(
     PeakPthreadSlotRegistry* registry,
     PeakPthreadDetachedCandidate* candidates,

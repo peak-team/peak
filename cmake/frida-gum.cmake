@@ -200,7 +200,8 @@ endfunction()
 
 function(_peak_compile_peak_gum_overlay _source_dir _input_dir _output_dir)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${_source_dir}/peak-gum/peak_gum_invoke_cfi.inc")
+        "${_source_dir}/peak-gum/peak_gum_invoke_cfi.inc"
+        "${_source_dir}/peak-gum/peak_gum_unwind_frames.inc")
     file(MAKE_DIRECTORY "${_output_dir}")
     configure_file("${_input_dir}/libfrida-gum.a"
                    "${_output_dir}/libfrida-gum.a" COPYONLY)
@@ -492,7 +493,7 @@ function(_peak_validate_frida_gum_peak_api)
 #error Missing PEAK Gum arm64 private-layout ABI fingerprint
 #endif
 #if !defined(GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION) || \
-    GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION != 5
+    GUM_PEAK_DEFERRED_MODULE_SYNC_API_VERSION != 6
 #error Missing PEAK deferred module-sync lifecycle API
 #endif
 #if !defined(GUM_PEAK_FAST_LISTENER_VERSION) || \
@@ -596,8 +597,8 @@ int main(void)
     (void) sync_available;
     (void) invocation_stack_entry_matches;
     (void) unwind_thread_joined;
-#if !defined(GUM_PEAK_UNWIND_FRAME_API_VERSION) || GUM_PEAK_UNWIND_FRAME_API_VERSION != 4
-#error Missing PEAK unwind frame capability
+#if !defined(GUM_PEAK_UNWIND_FRAME_API_VERSION) || GUM_PEAK_UNWIND_FRAME_API_VERSION != 8
+#error Missing PEAK fork-aware unwind frame revision 8
 #endif
     if (gum_interceptor_peak_unwind_frame_api_version() != GUM_PEAK_UNWIND_FRAME_API_VERSION) return 2;
     (void) gum_interceptor_peak_unwind_reconcile_current_thread;
@@ -606,9 +607,9 @@ int main(void)
     GumInterceptor * interceptor = gum_interceptor_obtain();
     gum_interceptor_ignore_current_thread(interceptor);
     gum_interceptor_unignore_current_thread(interceptor);
-    gum_interceptor_peak_begin_module_mutation();
-    gum_interceptor_peak_end_module_mutation();
     gum_interceptor_peak_quiesce_deferred_module_sync();
+    if (!gum_interceptor_peak_try_begin_module_mutation()) return 4;
+    gum_interceptor_peak_end_module_mutation();
     g_object_unref(interceptor);
     gum_deinit_embedded();
     return 0;
@@ -629,7 +630,7 @@ int main(void)
     if(NOT PEAK_GUM_HAS_PEAK_PC_API)
         message(FATAL_ERROR
             "The selected Frida Gum devkit does not expose a linkable PEAK PC classification API. "
-            "Update the caller-provided patched devkit (including checked entry-range revision 3), or use PEAK_FRIDA_GUM_PROVIDER=auto with FRIDA_GUM_* unset.")
+            "Update the caller-provided patched devkit (including checked entry-range revision 3 and fork-aware unwind frame revision 8), or use PEAK_FRIDA_GUM_PROVIDER=auto with FRIDA_GUM_* unset.")
     endif()
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

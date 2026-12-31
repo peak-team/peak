@@ -84,6 +84,8 @@ __attribute__((noinline, used, externally_visible, visibility("default")))
 PEAK_TEST_TARGET_NOIPA
 uintptr_t peak_fastpath_thread_exit_target(uintptr_t mode);
 
+static char unpublished_slot_key;
+
 static void
 user_destructor_target(void* value)
 {
@@ -94,7 +96,7 @@ user_destructor_target(void* value)
     const char* max_threads = getenv("PEAK_MAX_NUM_THREADS");
     if (pass % 4 == 3 &&
         max_threads != NULL && strcmp(max_threads, "0") != 0 &&
-        !thread_is_tracked(pthread_self())) {
+        !!thread_is_tracked(pthread_self()) != (value != &unpublished_slot_key)) {
         atomic_store_explicit(&destructor_tracking_failed, 1,
                               memory_order_release);
     }
@@ -128,8 +130,7 @@ peak_fastpath_thread_exit_target(uintptr_t mode)
 static void*
 exit_worker(void* arg)
 {
-    (void)arg;
-    (void)pthread_setspecific(user_destructor_key, (void*)1);
+    (void)pthread_setspecific(user_destructor_key, arg != NULL ? arg : (void*)1);
     (void)peak_fastpath_thread_exit_target(0);
     (void)peak_fastpath_thread_exit_target(1);
     return (void*)1;
@@ -979,7 +980,8 @@ main(void)
         fputs("user TLS key create failed\n", stderr);
         return 1;
     }
-    if (getenv("PEAK_TEST_SLOT_PUBLISH_FAILURE") != NULL) {
+    const int inject_publish_failure = getenv("PEAK_TEST_SLOT_PUBLISH_FAILURE") != NULL;
+    if (inject_publish_failure) {
         if (fail_slot_publish == NULL) {
             fputs("missing slot publish failure hook\n", stderr);
             return 1;
@@ -1017,7 +1019,8 @@ main(void)
         pthread_t thread;
         void* result = (void*)1;
 
-        if (pthread_create(&thread, NULL, exit_worker, NULL) != 0 ||
+        void* key = inject_publish_failure && iteration == 0 ? &unpublished_slot_key : NULL;
+        if (pthread_create(&thread, NULL, exit_worker, key) != 0 ||
             pthread_join(thread, &result) != 0 || result != NULL) {
             fputs("pthread_exit worker failed\n", stderr);
             return 1;
@@ -1075,14 +1078,14 @@ main(void)
     }
     if (atomic_load_explicit(&destructor_tracking_failed,
                              memory_order_acquire) != 0) {
-        fputs("fourth-pass user TLS destructor lost listener map visibility\n",
+        fputs("fourth-pass user TLS destructor found unexpected slot mapping\n",
               stderr);
         return 1;
     }
 
     const char* configured_capacity = getenv("PEAK_MAX_NUM_THREADS");
     if (configured_capacity != NULL && strcmp(configured_capacity, "2") == 0 &&
-        getenv("PEAK_TEST_SLOT_PUBLISH_FAILURE") == NULL) {
+        !inject_publish_failure) {
         if (call_count(0) != 777 || thread_count(0) != 131 ||
             dropped_calls() != 0 || dropped_threads() != 0) {
             fprintf(stderr,
@@ -1096,7 +1099,7 @@ main(void)
             return 1;
         }
     }
-    if (getenv("PEAK_TEST_SLOT_PUBLISH_FAILURE") != NULL &&
+    if (inject_publish_failure &&
         (dropped_calls() < 6 || dropped_threads() == 0)) {
         fputs("slot publish failure was silently excluded\n", stderr);
         return 1;

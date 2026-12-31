@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "general_listener.h"
+#include "internal/general_listener/fork_profile.h"
 #include "dlopen_interceptor.h"
 #include "internal/target_resolver.h"
 #include "internal/exec_raw_syscall.h"
@@ -420,6 +421,13 @@ extern unsigned int heartbeat_time;
 static gulong peak_detach_count = G_MAXULONG;
 static gboolean peak_detach_count_overridden = FALSE;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef PEAK_HAVE_FORK_PROFILE
+static double fork_start_time;
+/* The heartbeat publishes under the existing listener lock held at fork.
+ * Only the child sets its debit, before starting its own heartbeat. */
+static double last_heartbeat_cost;
+static double fork_budget_debit;
+#endif
 _Atomic gboolean heartbeat_running = true;
 static pthread_t general_controller_thread;
 static pthread_mutex_t general_controller_wake_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1117,15 +1125,16 @@ peak_general_controller_trace_mutation_detail(size_t hook_id,
                                               unsigned int batch_size,
                                               double stop_window_us,
                                               unsigned int batch_id,
-                                              PeakDetachStatus last_retry_status)
+                                              PeakDetachStatus last_retry_status,
+                                              const char* failure_reason_override)
 {
     const char* path = peak_controller_trace_path;
-    const PeakDetachFailureDetail* failure_detail =
-        peak_detach_controller_last_failure_detail();
-    const char* failure_reason =
-        failure_detail != NULL && failure_detail->reason != NULL
-            ? failure_detail->reason
-            : "none";
+    const PeakDetachFailureDetail* failure_detail = failure_reason_override == NULL
+        ? peak_detach_controller_last_failure_detail() : NULL;
+    const char* failure_reason = failure_reason_override != NULL
+        ? failure_reason_override
+        : (failure_detail != NULL && failure_detail->reason != NULL
+            ? failure_detail->reason : "none");
     PeakHookRequestSource request_source = PEAK_HOOK_REQUEST_SOURCE_NONE;
     gulong request_calls = 0;
     double request_ratio = 0.0;
@@ -1254,7 +1263,8 @@ peak_general_controller_trace_mutation(size_t hook_id,
                                                   hook_id < peak_hook_address_count &&
                                                           peak_hook_last_retry_status != NULL
                                                       ? peak_hook_last_retry_status[hook_id]
-                                                      : PEAK_DETACH_STATUS_SAFE);
+                                                      : PEAK_DETACH_STATUS_SAFE,
+                                                  NULL);
 }
 
 static unsigned int
@@ -1327,9 +1337,9 @@ typedef struct _PeakGeneralInvocationEntry {
     gpointer caller_return_address;
     gpointer stack_address;
     guint gum_stack_depth;
+    gboolean fast_dispatch;
     guint64 start_ns;
     gdouble child_time;
-    gboolean fast_dispatch;
 } PeakGeneralInvocationEntry;
 
 typedef struct _PeakGeneralThreadState {
@@ -1428,37 +1438,56 @@ peak_general_listener_num_calls_slot(PeakGeneralListener* listener,
                      thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
 
-static inline gdouble*
+static inline _Atomic double*
 peak_general_listener_total_time_slot(PeakGeneralListener* listener,
                                       size_t thread_id)
 {
-    return (gdouble*)((guint8*)listener->total_time +
+    return (_Atomic double*)((guint8*)listener->total_time +
                       thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
 
-static inline gdouble*
+static inline _Atomic double*
 peak_general_listener_exclusive_time_slot(PeakGeneralListener* listener,
                                           size_t thread_id)
 {
-    return (gdouble*)((guint8*)listener->exclusive_time +
+    return (_Atomic double*)((guint8*)listener->exclusive_time +
                       thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
 
-static inline gfloat*
+static inline _Atomic float*
 peak_general_listener_max_time_slot(PeakGeneralListener* listener,
                                     size_t thread_id)
 {
-    return (gfloat*)((guint8*)listener->max_time +
+    return (_Atomic float*)((guint8*)listener->max_time +
                      thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
 
-static inline gfloat*
+static inline _Atomic float*
 peak_general_listener_min_time_slot(PeakGeneralListener* listener,
                                     size_t thread_id)
 {
-    return (gfloat*)((guint8*)listener->min_time +
+    return (_Atomic float*)((guint8*)listener->min_time +
                      thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
 }
+
+static inline _Atomic gulong*
+peak_general_listener_timed_calls_slot(PeakGeneralListener* listener,
+                                       size_t thread_id)
+{
+    return (_Atomic gulong*)((guint8*)listener->timed_calls +
+                              thread_id * PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE);
+}
+
+/* Timing and its completion counter fit in the original 64-byte slot. */
+_Static_assert(sizeof(_Atomic double) == 8 && _Alignof(_Atomic double) <= 8,
+               "atomic double must fit the timing slot");
+_Static_assert(sizeof(_Atomic float) == 4 && _Alignof(_Atomic float) <= 4,
+               "atomic float must fit the timing slot");
+_Static_assert(sizeof(_Atomic gulong) <= 8 && _Alignof(_Atomic gulong) <= 8,
+               "atomic completion count must fit the timing slot");
+_Static_assert(__atomic_always_lock_free(8, 0) &&
+                   __atomic_always_lock_free(4, 0),
+               "timing slots must be lock-free");
 
 static inline _Atomic guint*
 peak_general_listener_fast_active_slot(PeakGeneralListener* listener,
@@ -3443,7 +3472,12 @@ peak_general_listener_dynamic_attach_symbol(const char* symbol_name,
         };
         PeakDetachStatus detach_status = PEAK_DETACH_STATUS_ERROR;
 
-        peak_gum_module_mutation_begin();
+        if (!peak_gum_module_mutation_try_begin()) {
+            peak_general_listener_free(PEAKGENERAL_LISTENER(new_listener));
+            g_object_unref(new_listener);
+            pthread_mutex_unlock(&lock);
+            return PEAK_DYNAMIC_ATTACH_RETRY;
+        }
         if (!peak_detach_controller_prepare_hook_mutation(&mutation_request,
                                                           &detach_status)) {
             result = peak_general_controller_status_is_retryable(detach_status) ?
@@ -3614,7 +3648,9 @@ peak_general_controller_prepare_hook_mutation(size_t hook_id,
         request.blocked_pc_size = attach_plan->mutation_guard_size;
     }
     PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
-    peak_gum_module_mutation_begin();
+    /* The runtime caller has already acquired the gate without waiting. */
+    if (operation == PEAK_DETACH_OPERATION_SHUTDOWN)
+        peak_gum_module_mutation_begin();
     gboolean prepared = peak_detach_controller_prepare_hook_mutation(&request, &status);
 
     if (status_out != NULL) {
@@ -3657,7 +3693,8 @@ peak_general_controller_finish_hook_mutation(size_t hook_id,
 static gboolean
 peak_general_controller_handle_prepare_failure_unlocked(size_t hook_id,
                                                         PeakHookState stable_state,
-                                                        PeakDetachStatus status)
+                                                        PeakDetachStatus status,
+                                                        gboolean retry_attempted)
 {
     if (peak_general_controller_status_is_retryable(status)) {
         PeakDetachStatus last_retry_status =
@@ -3665,7 +3702,8 @@ peak_general_controller_handle_prepare_failure_unlocked(size_t hook_id,
                 ? peak_hook_last_retry_status[hook_id]
                 : PEAK_DETACH_STATUS_SAFE;
 
-        peak_general_controller_note_retry_unlocked(hook_id, status);
+        if (retry_attempted)
+            peak_general_controller_note_retry_unlocked(hook_id, status);
         if (!peak_general_controller_retry_budget_exceeded_unlocked(
                 hook_id,
                 peak_second())) {
@@ -3703,7 +3741,8 @@ peak_general_controller_handle_prepare_failure_unlocked(size_t hook_id,
             1,
             0.0,
             0,
-            last_retry_status);
+            last_retry_status,
+            retry_attempted ? NULL : "pending-expired-before-prepare");
         peak_general_controller_reset_retry_unlocked(hook_id);
         peak_general_controller_set_state_unlocked(hook_id, stable_state);
         return FALSE;
@@ -3712,6 +3751,19 @@ peak_general_controller_handle_prepare_failure_unlocked(size_t hook_id,
     peak_general_controller_reset_retry_unlocked(hook_id);
     peak_general_controller_set_state_unlocked(hook_id, stable_state);
     return FALSE;
+}
+
+static gboolean
+peak_general_controller_pending_ready_unlocked(size_t hook_id, double now)
+{
+    /* Gate contention can defer pending work without a prepare failure. */
+    if (peak_general_controller_retry_budget_exceeded_unlocked(hook_id, now)) {
+        PeakHookState stable_state = peak_hook_states[hook_id] == PEAK_HOOK_DETACH_REQUESTED
+            ? PEAK_HOOK_ATTACHED : PEAK_HOOK_DETACHED;
+        return peak_general_controller_handle_prepare_failure_unlocked(
+            hook_id, stable_state, PEAK_DETACH_STATUS_TIMEOUT, FALSE);
+    }
+    return peak_general_controller_retry_ready_unlocked(hook_id, now);
 }
 
 static gboolean peak_general_controller_detach_if_requested_unlocked(
@@ -3731,6 +3783,9 @@ static gboolean peak_general_controller_detach_if_requested_unlocked(
         return FALSE;
     }
 
+    if (!peak_gum_module_mutation_try_begin())
+        return FALSE;
+
     {
         PeakDetachStatus prepare_status = PEAK_DETACH_STATUS_ERROR;
         if (!peak_general_controller_prepare_hook_mutation(hook_id,
@@ -3740,7 +3795,7 @@ static gboolean peak_general_controller_detach_if_requested_unlocked(
                                                            &prepare_status)) {
             peak_general_controller_handle_prepare_failure_unlocked(hook_id,
                                                                     PEAK_HOOK_ATTACHED,
-                                                                    prepare_status);
+                                                                    prepare_status, TRUE);
             return FALSE;
         }
     }
@@ -3871,7 +3926,8 @@ static gboolean peak_general_controller_detach_if_requested_unlocked(
             1,
             peak_detach_controller_last_stop_window_us(),
             0,
-            last_retry_status);
+            last_retry_status,
+            NULL);
     }
     peak_general_controller_reset_retry_unlocked(hook_id);
     return TRUE;
@@ -3894,6 +3950,9 @@ static gboolean peak_general_controller_reattach_if_requested_unlocked(
 
     PeakGumTargetAttachPlan attach_plan;
     peak_gum_target_attach_plan(hook_address[hook_id], &attach_plan);
+    if (!peak_gum_module_mutation_try_begin())
+        return FALSE;
+
     {
         PeakDetachStatus prepare_status = PEAK_DETACH_STATUS_ERROR;
         if (!peak_general_controller_prepare_hook_mutation(hook_id,
@@ -3903,7 +3962,7 @@ static gboolean peak_general_controller_reattach_if_requested_unlocked(
                                                            &prepare_status)) {
             peak_general_controller_handle_prepare_failure_unlocked(hook_id,
                                                                     PEAK_HOOK_DETACHED,
-                                                                    prepare_status);
+                                                                    prepare_status, TRUE);
             return FALSE;
         }
     }
@@ -4037,7 +4096,8 @@ static gboolean peak_general_controller_reattach_if_requested_unlocked(
             1,
             peak_detach_controller_last_stop_window_us(),
             0,
-            last_retry_status);
+            last_retry_status,
+            NULL);
     }
     peak_general_controller_reset_retry_unlocked(hook_id);
     return TRUE;
@@ -4331,7 +4391,7 @@ peak_general_controller_collect_batch_unlocked(
              peak_hook_states[i] != PEAK_HOOK_REATTACH_REQUESTED)) {
             continue;
         }
-        if (!peak_general_controller_retry_ready_unlocked(i, now)) {
+        if (!peak_general_controller_pending_ready_unlocked(i, now)) {
             continue;
         }
         if (!peak_general_hook_is_published_unlocked(i)) {
@@ -4417,7 +4477,7 @@ peak_general_controller_process_pending_batch_unlocked(void)
             requests,
             PEAK_GENERAL_CONTROLLER_MAX_BATCH_CANDIDATES);
 
-    if (candidate_count == 0) {
+    if (candidate_count == 0 || !peak_gum_module_mutation_try_begin()) {
         return FALSE;
     }
     batch_id = peak_general_controller_allocate_batch_id_unlocked();
@@ -4426,7 +4486,6 @@ peak_general_controller_process_pending_batch_unlocked(void)
         attach_status[i] = GUM_ATTACH_OK;
     }
 
-    peak_gum_module_mutation_begin();
     (void)peak_detach_controller_prepare_hook_mutation_batch(requests,
                                                              candidate_count,
                                                              results,
@@ -4516,7 +4575,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
                     (unsigned int)candidate_count,
                     stop_window_us,
                     batch_id,
-                    candidates[i].last_retry_status);
+                    candidates[i].last_retry_status,
+                    NULL);
                 peak_general_controller_reset_retry_unlocked(candidates[i].hook_id);
                 continue;
             }
@@ -4538,7 +4598,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
                     (unsigned int)candidate_count,
                     stop_window_us,
                     batch_id,
-                    candidates[i].last_retry_status);
+                    candidates[i].last_retry_status,
+                    NULL);
                 peak_general_controller_reset_retry_unlocked(candidates[i].hook_id);
                 peak_general_controller_set_state_unlocked(candidates[i].hook_id,
                                                            PEAK_HOOK_DETACHED);
@@ -4563,7 +4624,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
                 (unsigned int)candidate_count,
                 stop_window_us,
                 batch_id,
-                candidates[i].last_retry_status);
+                candidates[i].last_retry_status,
+                NULL);
             peak_general_controller_reset_retry_unlocked(candidates[i].hook_id);
         }
     } else {
@@ -4580,7 +4642,7 @@ peak_general_controller_process_pending_batch_unlocked(void)
         peak_general_controller_handle_prepare_failure_unlocked(
             hook_id,
             candidates[i].stable_state,
-            results[i].status);
+            results[i].status, TRUE);
         peak_general_controller_trace_mutation_detail(
             hook_id,
             candidates[i].operation,
@@ -4594,7 +4656,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
             batch_id,
             peak_hook_last_retry_status != NULL
                 ? peak_hook_last_retry_status[hook_id]
-                : PEAK_DETACH_STATUS_SAFE);
+                : PEAK_DETACH_STATUS_SAFE,
+            NULL);
     }
 
     return prepared_count > 0;
@@ -4697,7 +4760,7 @@ peak_general_controller_process_pending_unlocked(pthread_t controller_tid,
              peak_hook_states[i] != PEAK_HOOK_REATTACH_REQUESTED)) {
             continue;
         }
-        if (!peak_general_controller_retry_ready_unlocked(i, now)) {
+        if (!peak_general_controller_pending_ready_unlocked(i, now)) {
             continue;
         }
 
@@ -4747,6 +4810,30 @@ peak_general_listener_controller_drain(unsigned int timeout_ms)
     if (peak_general_controller_mpi_finalize_requested()) {
         return TRUE;
     }
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (fork_start_time > 0) {
+        /* The fork caller may have a small application stack. Let the new
+         * controller perform mutations on its own stack, including at
+         * child shutdown. The caller only observes completion. */
+        double deadline = peak_second() + ((double)timeout_ms / 1000.0);
+        for (;;) {
+            int locked = pthread_mutex_trylock(&lock);
+            if (locked == 0) {
+                gboolean pending = peak_general_controller_has_pending_unlocked();
+                pthread_mutex_unlock(&lock);
+                if (!pending)
+                    return TRUE;
+            } else if (locked != EBUSY) {
+                return FALSE;
+            }
+            if (peak_second() >= deadline)
+                return FALSE;
+            peak_general_listener_controller_wake();
+            usleep(1000);
+        }
+    }
+#endif
 
     pthread_t controller_tid = pthread_self();
     pthread_t* tid_keys = g_new0(pthread_t, peak_max_num_threads);
@@ -4807,6 +4894,11 @@ peak_general_controller_thread_main(void* arg)
     int* pause_session_ids = g_new0(int, peak_max_num_threads);
     int* pause_status = g_new0(int, peak_max_num_threads);
 
+    /* Queued loader/JIT work belongs to the process that discovered it. */
+    gboolean drain_providers = TRUE;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    drain_providers = fork_start_time == 0;
+#endif
     general_controller_owner_thread = pthread_self();
     atomic_store(&general_controller_owner_known, TRUE);
 
@@ -4824,7 +4916,7 @@ peak_general_controller_thread_main(void* arg)
             double deadline =
                 peak_second() +
                 ((double)peak_general_controller_shutdown_drain_ms() / 1000.0);
-            while (peak_jit_provider_drain_pending()) {
+            while (drain_providers && peak_jit_provider_drain_pending()) {
                 if (peak_second() >= deadline) {
                     (void)peak_jit_provider_drain_pending_force_not_exec_timeout();
                     break;
@@ -4838,6 +4930,12 @@ peak_general_controller_thread_main(void* arg)
             atomic_load_explicit(&general_controller_wake_sequence,
                                  memory_order_acquire);
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+        if (!drain_providers &&
+            (peak_fork_report_immediate_exit() || peak_fork_report_after_thread_exit()))
+            break;
+#endif
+
         (void)pthread_listener_reclaim_detached_slots();
         pthread_mutex_lock(&lock);
         (void)peak_general_controller_process_pending_unlocked(controller_tid,
@@ -4847,8 +4945,10 @@ peak_general_controller_thread_main(void* arg)
                                                                pause_status);
         pthread_mutex_unlock(&lock);
 
-        dlopen_interceptor_drain_dynamic_attach_queue();
-        peak_jit_provider_drain_pending();
+        if (drain_providers) {
+            dlopen_interceptor_drain_dynamic_attach_queue();
+            peak_jit_provider_drain_pending();
+        }
 
         pthread_mutex_lock(&general_controller_wake_mutex);
         should_run = general_controller_running;
@@ -4870,24 +4970,23 @@ peak_general_controller_thread_main(void* arg)
     return NULL;
 }
 
-void
+gboolean
 peak_general_listener_controller_start(void)
 {
     pthread_mutex_lock(&general_controller_wake_mutex);
     if (!general_controller_thread_started) {
         general_controller_running = TRUE;
-        pthread_listener_mark_next_created_thread_helper();
-        if (pthread_create(&general_controller_thread,
-                           NULL,
-                           peak_general_controller_thread_main,
-                           NULL) == 0) {
+        if (pthread_listener_create_helper(&general_controller_thread,
+                                           peak_general_controller_thread_main, NULL) == 0) {
             general_controller_thread_started = TRUE;
         } else {
             general_controller_running = FALSE;
             g_printerr("[peak] failed to start general detach controller thread\n");
         }
     }
+    gboolean started = general_controller_thread_started;
     pthread_mutex_unlock(&general_controller_wake_mutex);
+    return started;
 }
 
 void
@@ -4961,7 +5060,8 @@ peak_general_listener_num_calls_load(const gulong* slot)
 }
 
 static inline gulong
-peak_general_listener_num_calls_increment(gulong* slot)
+peak_general_listener_num_calls_increment(PeakGeneralListener* listener,
+                                           gulong* slot)
 {
     /*
      * Each padded slot has exactly one callback-thread writer.  The
@@ -4971,7 +5071,27 @@ peak_general_listener_num_calls_increment(gulong* slot)
      */
     gulong next = __atomic_load_n(slot, __ATOMIC_RELAXED) + 1;
     __atomic_store_n(slot, next, __ATOMIC_RELAXED);
+    if (G_UNLIKELY(next == 1)) {
+        /* Publish the first live count to the heartbeat. The marker also
+         * covers counts subsequently moved into the retired aggregate. */
+        atomic_store_explicit(&listener->calls_seen, 1, memory_order_release);
+    }
     return next;
+}
+
+static void
+peak_general_listener_reset_timing(PeakGeneralListener* listener, size_t slot)
+{
+    atomic_store_explicit(peak_general_listener_total_time_slot(listener, slot),
+                          0.0, memory_order_relaxed);
+    atomic_store_explicit(peak_general_listener_exclusive_time_slot(listener, slot),
+                          0.0, memory_order_relaxed);
+    atomic_store_explicit(peak_general_listener_max_time_slot(listener, slot),
+                          0.0f, memory_order_relaxed);
+    atomic_store_explicit(peak_general_listener_min_time_slot(listener, slot),
+                          0.0f, memory_order_relaxed);
+    atomic_store_explicit(peak_general_listener_timed_calls_slot(listener, slot),
+                          0, memory_order_relaxed);
 }
 
 static gboolean
@@ -4984,11 +5104,21 @@ peak_general_listener_retire_listener_slot(PeakGeneralListener* listener,
 
     gulong* calls_slot = peak_general_listener_num_calls_slot(listener, slot);
     gulong calls = peak_general_listener_num_calls_load(calls_slot);
-    gdouble total = *peak_general_listener_total_time_slot(listener, slot);
-    gdouble exclusive =
-        *peak_general_listener_exclusive_time_slot(listener, slot);
-    gfloat maximum = *peak_general_listener_max_time_slot(listener, slot);
-    gfloat minimum = *peak_general_listener_min_time_slot(listener, slot);
+    gulong timed_calls = atomic_load_explicit(
+        peak_general_listener_timed_calls_slot(listener, slot),
+        memory_order_relaxed);
+    gdouble total = atomic_load_explicit(
+        peak_general_listener_total_time_slot(listener, slot),
+        memory_order_relaxed);
+    gdouble exclusive = atomic_load_explicit(
+        peak_general_listener_exclusive_time_slot(listener, slot),
+        memory_order_relaxed);
+    gfloat maximum = atomic_load_explicit(
+        peak_general_listener_max_time_slot(listener, slot),
+        memory_order_relaxed);
+    gfloat minimum = atomic_load_explicit(
+        peak_general_listener_min_time_slot(listener, slot),
+        memory_order_relaxed);
 
     /* The exiting thread is this slot's only callback writer.  Publish its
      * completed contribution before clearing the slot for a future thread. */
@@ -5002,29 +5132,32 @@ peak_general_listener_retire_listener_slot(PeakGeneralListener* listener,
         if (listener->retired_thread_count != G_MAXULONG) {
             listener->retired_thread_count++;
         }
+    }
+    listener->retired_timing_partial |= calls != timed_calls;
+    if (timed_calls != 0) {
+        if (listener->retired_timed_thread_count != G_MAXULONG) {
+            listener->retired_timed_thread_count++;
+        }
         listener->retired_total_time += total;
         listener->retired_exclusive_time += exclusive;
         if (total > listener->retired_max_total_time) {
             listener->retired_max_total_time = total;
         }
         if (total < listener->retired_min_total_time ||
-            listener->retired_thread_count == 1) {
+            listener->retired_timed_thread_count == 1) {
             listener->retired_min_total_time = total;
         }
         if (maximum > listener->retired_max_time) {
             listener->retired_max_time = maximum;
         }
         if (minimum < listener->retired_min_time ||
-            listener->retired_thread_count == 1) {
+            listener->retired_timed_thread_count == 1) {
             listener->retired_min_time = minimum;
         }
     }
 
     __atomic_store_n(calls_slot, 0, __ATOMIC_RELAXED);
-    *peak_general_listener_total_time_slot(listener, slot) = 0.0;
-    *peak_general_listener_exclusive_time_slot(listener, slot) = 0.0;
-    *peak_general_listener_max_time_slot(listener, slot) = 0.0f;
-    *peak_general_listener_min_time_slot(listener, slot) = 0.0f;
+    peak_general_listener_reset_timing(listener, slot);
     gboolean checkpoint_reset_safe = TRUE;
     if (listener->checkpoint_shadow != NULL) {
         PeakGeneralListenerCheckpointShadow* shadow =
@@ -5076,20 +5209,17 @@ peak_general_listener_retire_current_thread_slot(size_t slot)
     return reusable;
 }
 
-static gulong
-peak_general_listener_total_calls_prefix(PeakGeneralListener* listener,
-                                         size_t slot_limit)
+/* The caller must exclude slot retirement while summing the transferred
+ * counts and the live slots. Retirement holds both lock and retired_mutex. */
+static inline gulong
+peak_general_listener_total_calls_prefix_unlocked(
+    PeakGeneralListener* listener, size_t slot_limit)
 {
-    gulong calls = 0;
-    if (listener != NULL) {
-        g_mutex_lock(&listener->retired_mutex);
-        calls = listener->retired_num_calls;
-        size_t limit = MIN(slot_limit, listener->fast_stats_capacity);
-        for (size_t index = 0; index < limit; index++) {
-            calls += peak_general_listener_num_calls_load(
-                peak_general_listener_num_calls_slot(listener, index));
-        }
-        g_mutex_unlock(&listener->retired_mutex);
+    gulong calls = listener->retired_num_calls;
+    size_t limit = MIN(slot_limit, listener->fast_stats_capacity);
+    for (size_t index = 0; index < limit; index++) {
+        calls += peak_general_listener_num_calls_load(
+            peak_general_listener_num_calls_slot(listener, index));
     }
     return calls;
 }
@@ -5097,7 +5227,14 @@ peak_general_listener_total_calls_prefix(PeakGeneralListener* listener,
 static gulong
 peak_general_listener_total_calls(PeakGeneralListener* listener)
 {
-    return peak_general_listener_total_calls_prefix(listener, SIZE_MAX);
+    if (listener == NULL)
+        return 0;
+
+    g_mutex_lock(&listener->retired_mutex);
+    gulong calls =
+        peak_general_listener_total_calls_prefix_unlocked(listener, SIZE_MAX);
+    g_mutex_unlock(&listener->retired_mutex);
+    return calls;
 }
 
 #ifdef PEAK_ENABLE_TEST_HOOKS
@@ -5264,10 +5401,17 @@ peak_general_listener_refresh_hook_sample_cache_unlocked(
         return FALSE;
     }
 
-    PeakGeneralListener* pg_listener =
-        PEAKGENERAL_LISTENER(array_listener[hook_id]);
-    gulong total_num_calls =
-        peak_general_listener_total_calls_prefix(pg_listener, slot_limit);
+    /* The caller holds lock, which also serializes slot retirement. */
+    gulong total_num_calls = 0;
+    /* Published slots hold PeakGeneralListener objects. Only the heartbeat
+     * passes a bounded slot limit and may skip an untouched listener. */
+    PeakGeneralListener* pg_listener = (PeakGeneralListener*)array_listener[hook_id];
+    if (slot_limit == SIZE_MAX ||
+        atomic_load_explicit(&pg_listener->calls_seen, memory_order_acquire)) {
+        total_num_calls =
+            peak_general_listener_total_calls_prefix_unlocked(pg_listener,
+                                                              slot_limit);
+    }
 
     double profile_seconds =
         peak_general_listener_profile_seconds_for_calls_unlocked(
@@ -5544,13 +5688,20 @@ void* peak_heartbeat_monitor(void* arg) {
     double last_active_budget = -1.0;
 #endif
     size_t heartbeat_capacity = peak_hook_address_count;
+    unsigned int first_interval = heartbeat_time;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* A waiting parent pays for every child's initial unobserved burst.
+     * Use the shortest allowed first observation, then adapt normally. */
+    if (fork_start_time > 0 && enable_global_heartbeat)
+        first_interval = MIN(first_interval, MAX(hb_min_us, PEAK_HEARTBEAT_MIN_OBSERVATION_US));
+#endif
     double min_detach_observation_time =
-        (double)MAX(MAX(heartbeat_time, hb_min_us),
+        (double)MAX(MAX(first_interval, hb_min_us),
                     PEAK_HEARTBEAT_MIN_OBSERVATION_US) / 1e6;
 
     if (heartbeat_time > 0) {
         unsigned int initial_sleep_us =
-            (unsigned int)clipd((double)heartbeat_time,
+            (unsigned int)clipd((double)first_interval,
                                 (double)hb_min_us,
                                 (double)hb_max_us);
         if (!peak_heartbeat_wait_us(initial_sleep_us, active_sampler)) {
@@ -5787,13 +5938,15 @@ void* peak_heartbeat_monitor(void* arg) {
                 attached_lifetime_sum += ratio;
             }
         }
-        pthread_mutex_unlock(&lock);
-
         peak_general_listener_runtime_accounting_snapshot(&detach_accounting);
         control_pause_wall_ns =
             peak_general_listener_control_wall_ns_since_heartbeat(
                 &detach_accounting);
         control_spent_seconds = (double)control_pause_wall_ns / 1e9;
+#ifdef PEAK_HAVE_FORK_PROFILE
+        last_heartbeat_cost = profile_spent_seconds + control_spent_seconds;
+#endif
+        pthread_mutex_unlock(&lock);
         peak_general_listener_management_cpu_checkpoint(
             &management_cpu_checkpoint_ns,
             &management_cpu_checkpoint_valid);
@@ -6059,6 +6212,13 @@ void* peak_heartbeat_monitor(void* arg) {
             enable_reattach &&
             (scheduled_reattach_check || short_reattach_retry_ready)) {
             last_reattach_check = now;
+#ifdef PEAK_HAVE_FORK_PROFILE
+            /* Reserve inherited overspend only when admitting more work.
+             * A parent's cost alone must never send a cold child target
+             * through an entire detach cooldown. This snapshot is local
+             * to this heartbeat, so the debit is never accumulated twice. */
+            profile_spent_seconds += fork_budget_debit;
+#endif
             double reattach_gate_ratio = 0.0;
             double reattach_spent_seconds = 0.0;
             double reattach_risk_spent_ratio = 0.0;
@@ -6831,6 +6991,7 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
         return;
     }
 
+    PeakGeneralListener* self = PEAKGENERAL_LISTENER(listener);
     peak_general_listener_thread_state_initialize();
     if (G_UNLIKELY(!thread_data.self_mapped_valid)) {
         peak_general_listener_note_dropped_current_thread();
@@ -6838,7 +6999,6 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
         return;
     }
 
-    PeakGeneralListener* self = PEAKGENERAL_LISTENER(listener);
     size_t index = thread_data.self_mapped_id;
     PeakGeneralInvocationEntry* entry =
         peak_general_listener_push_invocation(priv);
@@ -6849,7 +7009,7 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
         peak_general_listener_invocation_stack_address(ic);
     entry->gum_stack_depth = gum_invocation_context_get_depth(ic);
     gulong current_num_calls = peak_general_listener_num_calls_increment(
-        peak_general_listener_num_calls_slot(self, index));
+        self, peak_general_listener_num_calls_slot(self, index));
 #ifdef PEAK_ATTACH_RUNTIME
     if ((GumInvocationListener*)self == peak_calibration_listener)
         peak_calibration_callbacks++;
@@ -6866,6 +7026,47 @@ peak_general_listener_on_enter(GumInvocationListener* listener,
     thread_data.in_callback = FALSE;
 }
 
+/* The slot owner is the only callback writer. Relaxed loads and stores
+ * allow report readers without imposing an atomic read-modify-write. */
+static inline __attribute__((always_inline)) void
+peak_general_listener_record_timing(PeakGeneralListener* listener,
+                                   size_t index,
+                                   gdouble duration,
+                                   gdouble exclusive_duration)
+{
+    _Atomic double* total_time =
+        peak_general_listener_total_time_slot(listener, index);
+    _Atomic double* exclusive_time =
+        peak_general_listener_exclusive_time_slot(listener, index);
+    _Atomic float* max_time =
+        peak_general_listener_max_time_slot(listener, index);
+    _Atomic float* min_time =
+        peak_general_listener_min_time_slot(listener, index);
+
+    _Atomic gulong* timed_calls =
+        peak_general_listener_timed_calls_slot(listener, index);
+    gulong completed = atomic_load_explicit(timed_calls, memory_order_relaxed);
+
+    atomic_store_explicit(
+        total_time,
+        atomic_load_explicit(total_time, memory_order_relaxed) + duration,
+        memory_order_relaxed);
+    if (duration > atomic_load_explicit(max_time, memory_order_relaxed)) {
+        atomic_store_explicit(max_time, duration, memory_order_relaxed);
+    }
+    if (duration < atomic_load_explicit(min_time, memory_order_relaxed) ||
+        completed == 0) {
+        atomic_store_explicit(min_time, duration, memory_order_relaxed);
+    }
+    atomic_store_explicit(
+        exclusive_time,
+        atomic_load_explicit(exclusive_time, memory_order_relaxed) +
+            exclusive_duration,
+        memory_order_relaxed);
+    /* Publish completed timings before a concurrent report reads the slot. */
+    atomic_store_explicit(timed_calls, completed + 1, memory_order_release);
+}
+
 static void
 peak_general_listener_on_leave(GumInvocationListener* listener,
                                GumInvocationContext* ic)
@@ -6876,6 +7077,13 @@ peak_general_listener_on_leave(GumInvocationListener* listener,
         return;
     }
     thread_data.in_callback = TRUE;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (G_UNLIKELY(priv->start_time < fork_start_time)) {
+        peak_general_listener_abandon_current_invocation(priv, FALSE);
+        thread_data.in_callback = FALSE;
+        return;
+    }
+#endif
     if (!listener) {
         if (thread_data.initialized && thread_data.level > 0) {
             thread_data.level--;
@@ -6899,41 +7107,23 @@ peak_general_listener_on_leave(GumInvocationListener* listener,
     double end_time = peak_second();
     PeakGeneralListener* self = PEAKGENERAL_LISTENER(listener);
     size_t index = thread_data.self_mapped_id;
-    gulong* num_calls =
-        peak_general_listener_num_calls_slot(self, index);
-    gdouble* total_time =
-        peak_general_listener_total_time_slot(self, index);
-    gdouble* exclusive_time =
-        peak_general_listener_exclusive_time_slot(self, index);
-    gfloat* max_time =
-        peak_general_listener_max_time_slot(self, index);
-    gfloat* min_time =
-        peak_general_listener_min_time_slot(self, index);
     gdouble child_duration = 0.0;
     end_time -= priv->start_time;
     if (!peak_general_listener_pop_invocation(priv, &child_duration)) {
         thread_data.in_callback = FALSE;
         return;
     }
-    if (end_time > *max_time) {
-        *max_time = end_time;
-    }
-    if (end_time < *min_time ||
-        peak_general_listener_num_calls_load(num_calls) == 1) {
-        *min_time = end_time;
-    }
-    *total_time += end_time;
+    gdouble exclusive_duration =
+        peak_general_listener_exclusive_duration(end_time, child_duration);
+    peak_general_listener_record_timing(self, index, end_time, exclusive_duration);
     if (thread_data.level > 0) {
         thread_data.entries[thread_data.level - 1].child_time += end_time;
     }
-    *exclusive_time +=
-        peak_general_listener_exclusive_duration(end_time, child_duration);
     if (G_UNLIKELY(self->checkpoint_shadow != NULL)) {
         peak_general_listener_checkpoint_shadow_update(
             &self->checkpoint_shadow[index],
             end_time,
-            peak_general_listener_exclusive_duration(end_time,
-                                                     child_duration));
+            exclusive_duration);
     }
     thread_data.in_callback = FALSE;
 }
@@ -7043,7 +7233,7 @@ peak_general_listener_fast_on_enter(gpointer user_data,
     entry->fast_dispatch = TRUE;
 
     gulong current_num_calls = peak_general_listener_num_calls_increment(
-        peak_general_listener_num_calls_slot(self, index));
+        self, peak_general_listener_num_calls_slot(self, index));
 #ifdef PEAK_ATTACH_RUNTIME
     if ((GumInvocationListener*)self == peak_calibration_listener)
         peak_calibration_callbacks++;
@@ -7134,31 +7324,19 @@ peak_general_listener_fast_on_leave(gpointer user_data,
         !atomic_load_explicit(&peak_general_callbacks_suspended,
                               memory_order_acquire)) {
         guint64 end_ns = peak_general_listener_monotonic_ns();
+#ifdef PEAK_HAVE_FORK_PROFILE
+        if (G_UNLIKELY(entry.start_ns == 0)) {
+            /* A frame entered before fork retains its return address only. */
+            goto release_frame;
+        }
+#endif
         gdouble duration =
             (gdouble)(end_ns - entry.start_ns) * 1e-9;
         gdouble exclusive_duration =
             peak_general_listener_exclusive_duration(duration,
                                                      entry.child_time);
-        gulong* num_calls =
-            peak_general_listener_num_calls_slot(self, index);
-        gdouble* total_time =
-            peak_general_listener_total_time_slot(self, index);
-        gdouble* exclusive_time =
-            peak_general_listener_exclusive_time_slot(self, index);
-        gfloat* max_time =
-            peak_general_listener_max_time_slot(self, index);
-        gfloat* min_time =
-            peak_general_listener_min_time_slot(self, index);
-
-        if (duration > *max_time) {
-            *max_time = duration;
-        }
-        if (duration < *min_time ||
-            peak_general_listener_num_calls_load(num_calls) == 1) {
-            *min_time = duration;
-        }
-        *total_time += duration;
-        *exclusive_time += exclusive_duration;
+        peak_general_listener_record_timing(
+            self, index, duration, exclusive_duration);
         if (thread_data.level > 0) {
             thread_data.entries[thread_data.level - 1].child_time += duration;
         }
@@ -7172,6 +7350,9 @@ peak_general_listener_fast_on_leave(gpointer user_data,
         }
     }
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+release_frame:
+#endif
 #if defined(__aarch64__)
     caller_return_address =
         gum_sign_code_pointer(caller_return_address);
@@ -7607,13 +7788,15 @@ peak_general_listener_is_ready(const PeakGeneralListener* self)
                    PEAK_GENERAL_LISTENER_CACHE_LINE_SIZE &&
            self->num_calls == (gulong*)((guint8*)self->fast_active + 8) &&
            self->total_time ==
-               (gdouble*)((guint8*)self->fast_active + 16) &&
+               (_Atomic double*)((guint8*)self->fast_active + 16) &&
            self->exclusive_time ==
-               (gdouble*)((guint8*)self->fast_active + 24) &&
+               (_Atomic double*)((guint8*)self->fast_active + 24) &&
            self->max_time ==
-               (gfloat*)((guint8*)self->fast_active + 32) &&
+               (_Atomic float*)((guint8*)self->fast_active + 32) &&
            self->min_time ==
-               (gfloat*)((guint8*)self->fast_active + 36);
+               (_Atomic float*)((guint8*)self->fast_active + 36) &&
+           self->timed_calls ==
+               (_Atomic gulong*)((guint8*)self->fast_active + 40);
 }
 
 static void
@@ -7622,6 +7805,7 @@ peak_general_listener_init(PeakGeneralListener* self)
     size_t total_count = peak_max_num_threads;
     g_mutex_init(&self->retired_mutex);
     self->retired_mutex_initialized = TRUE;
+    atomic_init(&self->calls_seen, 0);
     atomic_init(&self->callback_hook_control, PEAK_HOOK_UNRESOLVED);
     atomic_init(&self->fast_lifetime_closing, 0);
     atomic_init(&self->fast_lifetime_abandoners, 0);
@@ -7672,13 +7856,23 @@ peak_general_listener_init(PeakGeneralListener* self)
         self->fast_stats_capacity = total_count;
         guint8* fast_stats = (guint8*)self->fast_active;
         self->num_calls = (gulong*)(fast_stats + 8);
-        self->total_time = (gdouble*)(fast_stats + 16);
-        self->exclusive_time = (gdouble*)(fast_stats + 24);
-        self->max_time = (gfloat*)(fast_stats + 32);
-        self->min_time = (gfloat*)(fast_stats + 36);
+        self->total_time = (_Atomic double*)(fast_stats + 16);
+        self->exclusive_time = (_Atomic double*)(fast_stats + 24);
+        self->max_time = (_Atomic float*)(fast_stats + 32);
+        self->min_time = (_Atomic float*)(fast_stats + 36);
+        self->timed_calls = (_Atomic gulong*)(fast_stats + 40);
         for (size_t index = 0; index < self->fast_stats_capacity; index++) {
             atomic_init(peak_general_listener_fast_active_slot(self, index),
                         0);
+            atomic_init(peak_general_listener_total_time_slot(self, index),
+                        0.0);
+            atomic_init(peak_general_listener_exclusive_time_slot(self, index),
+                        0.0);
+            atomic_init(peak_general_listener_max_time_slot(self, index),
+                        0.0f);
+            atomic_init(peak_general_listener_min_time_slot(self, index),
+                        0.0f);
+            atomic_init(peak_general_listener_timed_calls_slot(self, index), 0);
         }
     } else {
         self->fast_stats_errno = errno;
@@ -7687,6 +7881,7 @@ peak_general_listener_init(PeakGeneralListener* self)
         self->exclusive_time = NULL;
         self->max_time = NULL;
         self->min_time = NULL;
+        self->timed_calls = NULL;
         self->checkpoint_shadow = NULL;
         self->checkpoint_shadow_mapping_size = 0;
         return;
@@ -7728,6 +7923,7 @@ peak_general_listener_free(PeakGeneralListener* self)
     self->exclusive_time = NULL;
     self->max_time = NULL;
     self->min_time = NULL;
+    self->timed_calls = NULL;
     if (self->checkpoint_shadow != NULL &&
         self->checkpoint_shadow_mapping_size != 0) {
         (void)munmap(self->checkpoint_shadow,
@@ -8718,6 +8914,110 @@ peak_general_listener_attach()
     g_free(startup_direct);
 }
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+/* Freeze publication and patch transactions together. Callback counters
+ * remain live in the parent and are never imported into the child's report. */
+bool peak_general_listener_prepare_fork(void)
+{
+    /* An internal helper can be forked by the caller draining requests
+     * while it already owns the listener lock. */
+    if (thread_data.fast_ignore_level != 0)
+        return false;
+    pthread_mutex_lock(&lock);
+    return true;
+}
+
+void peak_general_listener_parent_after_fork(void)
+{
+    pthread_mutex_unlock(&lock);
+}
+
+bool peak_general_listener_after_fork(double parent_elapsed)
+{
+    lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    general_controller_wake_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    detach_trace_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    heartbeat_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    heartbeat_cond = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
+    general_controller_thread_started = general_controller_running = FALSE;
+    atomic_store(&general_controller_owner_known, FALSE);
+    atomic_store(&general_controller_wake_sequence, 0);
+    atomic_store(&peak_general_listener_dropped_calls, 0);
+    atomic_store(&peak_general_listener_dropped_threads, 0);
+    general_controller_thread = (pthread_t)0;
+    peak_general_controller_batch_cursor = 0;
+    peak_general_controller_next_batch_id = 1;
+    fork_start_time = peak_main_time;
+    fork_budget_debit = enable_global_heartbeat
+        ? peak_fork_budget_reserve(fork_budget_debit + last_heartbeat_cost,
+                                   parent_elapsed, global_target_ratio, heartbeat_time / 1e6)
+        : 0.0;
+    last_heartbeat_cost = 0.0;
+    bool detached = false;
+    for (size_t i = 0; i < peak_hook_address_count; i++) {
+        PeakGeneralListener* listener = (PeakGeneralListener*)array_listener[i];
+        if (listener == NULL)
+            continue;
+        /* The anonymous private mapping can be reset without copying its
+         * pages in the child. Fall back to resetting each field in place. */
+        if (listener->fast_active != NULL &&
+            madvise(listener->fast_active, listener->fast_stats_mapping_size, MADV_DONTNEED) != 0) {
+            for (size_t slot = 0; slot < listener->fast_stats_capacity; slot++) {
+                atomic_store_explicit(
+                    peak_general_listener_fast_active_slot(listener, slot),
+                    0, memory_order_relaxed);
+                __atomic_store_n(
+                    peak_general_listener_num_calls_slot(listener, slot),
+                    0, __ATOMIC_RELAXED);
+                peak_general_listener_reset_timing(listener, slot);
+            }
+        }
+        if (listener->checkpoint_shadow != NULL &&
+            madvise(listener->checkpoint_shadow, listener->checkpoint_shadow_mapping_size, MADV_DONTNEED) != 0)
+            memset(listener->checkpoint_shadow, 0, listener->checkpoint_shadow_mapping_size);
+        atomic_store_explicit(&listener->calls_seen, 0, memory_order_relaxed);
+        atomic_store_explicit(&listener->fast_lifetime_abandoners, 0, memory_order_relaxed);
+        listener->retired_num_calls = listener->retired_thread_count = 0;
+        listener->retired_timed_thread_count = 0;
+        listener->retired_timing_partial = FALSE;
+        listener->retired_total_time = listener->retired_exclusive_time = 0;
+        listener->retired_max_total_time = listener->retired_min_total_time = 0;
+        listener->retired_max_time = listener->retired_min_time = 0;
+        array_listener_detached[i] = array_listener_reattached[i] = array_listener_revisited[i] = FALSE;
+        peak_hook_last_detach_time[i] = peak_hook_detach_profile_seconds[i] = 0;
+        peak_hook_cached_sample_valid[i] = peak_hook_reattach_request_calls_valid[i] = FALSE;
+        peak_general_controller_reset_retry_unlocked(i);
+        PeakHookState state = peak_hook_states[i];
+        if (state == PEAK_HOOK_DETACH_REQUESTED) state = PEAK_HOOK_ATTACHED;
+        if (state == PEAK_HOOK_REATTACH_REQUESTED) state = PEAK_HOOK_DETACHED;
+        peak_general_controller_set_state_unlocked(i, state);
+        if (state == PEAK_HOOK_DETACHED) {
+            detached |= peak_general_listener_request_reattach_unlocked(i);
+        }
+    }
+    /* Only this stack survives fork. Preserve its return trampoline leases
+     * but exclude intervals that started in a different process. */
+    if (thread_data.initialized) {
+        thread_data.self_mapped_valid = pthread_listener_current_thread_slot(&thread_data.self_mapped_id);
+        thread_data.dropped_thread_noted = FALSE;
+        for (gulong i = 0; i < thread_data.level; i++) {
+            PeakGeneralInvocationEntry* entry = &thread_data.entries[i];
+            if (entry->fast_dispatch && thread_data.self_mapped_valid) {
+                peak_general_listener_fast_active_add(entry->listener, thread_data.self_mapped_id);
+                entry->start_ns = 0;
+            }
+        }
+    }
+    return detached;
+}
+
+void peak_general_listener_child_trace(void)
+{
+    if (peak_controller_trace_enabled)
+        peak_controller_trace_path = g_strdup_printf("%s.%ld", g_getenv("PEAK_DETACH_TRACE_PATH"), (long)getpid());
+}
+#endif
+
 /* Checkpoint and report snapshot capture. */
 #ifdef PEAK_ENABLE_TEST_HOOKS
 PEAK_API int
@@ -9314,7 +9614,10 @@ peak_general_listener_build_report_snapshot(
         &peak_general_listener_dropped_calls, memory_order_relaxed);
     snapshot->dropped_threads = atomic_load_explicit(
         &peak_general_listener_dropped_threads, memory_order_relaxed);
-    peak_jit_provider_get_diagnostics(&snapshot->jit);
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (fork_start_time == 0)
+#endif
+        peak_jit_provider_get_diagnostics(&snapshot->jit);
     snapshot->rank_count = rank_count;
     if (report_overhead != NULL) {
         snapshot->overhead = *report_overhead;
@@ -9817,6 +10120,7 @@ peak_general_listener_print_with_mpi_job_policy(
     gboolean write_succeeded = FALSE;
     gboolean report_capture_ready;
     gboolean skip_report_output = FALSE;
+    gboolean timing_partial = FALSE;
     PeakReportSnapshot* local_snapshot = NULL;
 
     if (report_write_succeeded != NULL) {
@@ -9877,43 +10181,72 @@ peak_general_listener_print_with_mpi_job_policy(
             sum_max_time[i] = pg_listener->retired_max_time;
             sum_min_time[i] = pg_listener->retired_min_time;
             thread_count[i] = pg_listener->retired_thread_count;
+            gulong timed_threads = pg_listener->retired_timed_thread_count;
+            timing_partial |= pg_listener->retired_timing_partial;
             for (size_t j = 0; j < pg_listener->fast_stats_capacity; j++) {
+                _Atomic gulong* timed =
+                    peak_general_listener_timed_calls_slot(pg_listener, j);
+                gulong completed = atomic_load_explicit(timed, memory_order_acquire);
                 gulong calls = peak_general_listener_num_calls_load(
                     peak_general_listener_num_calls_slot(pg_listener, j));
-                gdouble total_time =
-                    *peak_general_listener_total_time_slot(pg_listener, j);
-                gdouble exclusive_time =
-                    *peak_general_listener_exclusive_time_slot(pg_listener, j);
-                gfloat max_time =
-                    *peak_general_listener_max_time_slot(pg_listener, j);
-                gfloat min_time =
-                    *peak_general_listener_min_time_slot(pg_listener, j);
-
                 sum_num_calls[i] += calls;
+                if (calls == 0)
+                    continue;
+                thread_count[i]++;
+                gdouble total_time, exclusive_time;
+                gfloat max_time, min_time;
+                /* One return may already have passed the suspension check.
+                 * If it publishes during capture, reread once. Never wait
+                 * for a worker interrupted inside a target or callback. */
+                for (unsigned attempt = 0; ; attempt++) {
+                    max_time = atomic_load_explicit(
+                        peak_general_listener_max_time_slot(pg_listener, j),
+                        memory_order_relaxed);
+                    min_time = atomic_load_explicit(
+                        peak_general_listener_min_time_slot(pg_listener, j),
+                        memory_order_relaxed);
+                    exclusive_time = atomic_load_explicit(
+                        peak_general_listener_exclusive_time_slot(pg_listener, j),
+                        memory_order_relaxed);
+                    total_time = atomic_load_explicit(
+                        peak_general_listener_total_time_slot(pg_listener, j),
+                        memory_order_relaxed);
+                    if (completed == calls || attempt != 0)
+                        break;
+                    gulong latest = atomic_load_explicit(timed, memory_order_acquire);
+                    if (latest == completed)
+                        break;
+                    completed = latest;
+                }
+                timing_partial |= calls != completed;
+                if (completed == 0)
+                    continue;
+
+                timed_threads++;
                 sum_total_time[i] += total_time;
                 sum_exclusive_time[i] += exclusive_time;
-                if (calls != 0) {
-                    thread_count[i]++;
-                    if (total_time > max_total_time[i]) {
-                        max_total_time[i] = total_time;
-                    }
-                    if (total_time < min_total_time[i] ||
-                        thread_count[i] == 1) {
-                        min_total_time[i] = total_time;
-                    }
-                    if (max_time > sum_max_time[i]) {
-                        sum_max_time[i] = max_time;
-                    }
-                    if (min_time < sum_min_time[i] ||
-                        thread_count[i] == 1) {
-                        sum_min_time[i] = min_time;
-                    }
+                if (total_time > max_total_time[i]) {
+                    max_total_time[i] = total_time;
+                }
+                if (total_time < min_total_time[i] ||
+                    timed_threads == 1) {
+                    min_total_time[i] = total_time;
+                }
+                if (max_time > sum_max_time[i]) {
+                    sum_max_time[i] = max_time;
+                }
+                if (min_time < sum_min_time[i] ||
+                    timed_threads == 1) {
+                    sum_min_time[i] = min_time;
                 }
             }
             g_mutex_unlock(&pg_listener->retired_mutex);
             if (thread_count[i] == 0) {
                 min_total_time[i] = DBL_MAX;
                 sum_min_time[i] = FLT_MAX;
+            } else if (timed_threads == 0) {
+                min_total_time[i] = 0.0;
+                sum_min_time[i] = 0.0f;
             }
         }
     }
@@ -9943,6 +10276,29 @@ peak_general_listener_print_with_mpi_job_policy(
             peak_report_snapshot_degraded_mask();
         local_snapshot->capabilities =
             peak_report_capability_manifest();
+#ifdef PEAK_HAVE_FORK_PROFILE
+        if (fork_start_time > 0) {
+            /* The build capabilities still describe this binary, but the
+             * child starts only CPU control and writes a local report. */
+            const uint32_t child_capabilities = PEAK_CAPABILITY_CPU_TARGET |
+                PEAK_CAPABILITY_STRICT_MUTATION | PEAK_CAPABILITY_LOCAL_REPORT;
+            PeakProfilerCapabilityManifest* manifest = &local_snapshot->capabilities;
+            manifest->requested &= child_capabilities;
+            manifest->active &= child_capabilities;
+            manifest->partial &= child_capabilities;
+            if (timing_partial)
+                manifest->partial |= PEAK_CAPABILITY_CPU_TARGET;
+            manifest->retained &= child_capabilities;
+            manifest->failed &= child_capabilities;
+            manifest->cuda_found_apis = 0;
+            manifest->cuda_installed_apis = 0;
+            manifest->cuda_failed_apis = 0;
+            local_snapshot->degraded_mask &=
+                ~(PEAK_PROFILER_DEGRADED_MEMORY_TRACKING |
+                  PEAK_PROFILER_DEGRADED_CUDA | PEAK_PROFILER_DEGRADED_JIT |
+                  PEAK_PROFILER_DEGRADED_DYNAMIC_DSO);
+        }
+#endif
     }
 
 #ifdef HAVE_MPI
@@ -10158,6 +10514,15 @@ peak_general_listener_print(PeakOutputAggregationMode aggregation_mode,
         FALSE,
         report_write_succeeded);
 }
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+void
+peak_general_listener_print_fork_child(void)
+{
+    (void)peak_general_listener_print_with_mpi_job_policy(
+        PEAK_OUTPUT_AGGREGATION_LOCAL, FALSE, NULL);
+}
+#endif
 
 gboolean peak_general_listener_dettach()
 {

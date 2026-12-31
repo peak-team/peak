@@ -108,15 +108,19 @@ struct _PeakGeneralListener {
     int fast_stats_errno;
     gboolean fast_dispatch_enabled;
     gulong* num_calls;
-    gdouble* total_time;
-    gdouble* exclusive_time;
-    gfloat* max_time;
-    gfloat* min_time;
+    _Atomic double* total_time;
+    _Atomic double* exclusive_time;
+    _Atomic float* max_time;
+    _Atomic float* min_time;
+    _Atomic gulong* timed_calls;
     /* Exit-only aggregate for logical threads whose reusable slot was reset. */
     GMutex retired_mutex;
     gboolean retired_mutex_initialized;
+    _Atomic guint calls_seen;
     gulong retired_num_calls;
     gulong retired_thread_count;
+    gulong retired_timed_thread_count;
+    gboolean retired_timing_partial;
     gdouble retired_total_time;
     gdouble retired_exclusive_time;
     gdouble retired_max_total_time;

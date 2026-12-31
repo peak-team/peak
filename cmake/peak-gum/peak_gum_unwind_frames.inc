@@ -51,13 +51,51 @@ struct PeakUwThread {
 };
 /* Keep the unwind state on the same TLS model as the Gum stack cache. */
 static _Thread_local PeakUwThread *peak_uw_thread PEAK_GUM_TLS_MODEL;
-static _Thread_local guint peak_uw_internal PEAK_GUM_TLS_MODEL;
 static pthread_key_t peak_uw_key;
 static pthread_once_t peak_uw_once = PTHREAD_ONCE_INIT;
 static gboolean peak_uw_key_ready;
 static GMutex peak_uw_owners_lock;
 static PeakUwThread *peak_uw_owners;
 static guint64 peak_uw_next_cookie;
+static gboolean peak_uw_forked_child;
+#ifndef PEAK_GUM_DYNAMIC_TLS
+/* Only the forking thread survives in the child. Its inherited TLS and live
+ * return trampolines remain valid, but its old kernel TID does not exist in
+ * the child's task directory. Publish the new identity before another thread
+ * can reap that owner; do not discard frames on the inherited call stack. */
+static void peak_uw_fork_prepare(void) {
+  int saved_errno = errno;
+  peak_uw_internal |= PEAK_GUM_FORK_GUARD;
+  g_mutex_lock(&peak_uw_owners_lock);
+  peak_gum_fork_lock();
+  errno = saved_errno;
+}
+static void peak_uw_fork_parent(void) {
+  if (!peak_gum_fork_guard_active())
+    return;
+  int saved_errno = errno;
+  peak_gum_fork_unlock();
+  g_mutex_unlock(&peak_uw_owners_lock);
+  peak_uw_internal &= ~PEAK_GUM_FORK_GUARD;
+  errno = saved_errno;
+}
+static void peak_uw_fork_child(void) {
+  if (!peak_gum_fork_guard_active())
+    return;
+  int saved_errno = errno;
+  peak_uw_forked_child = TRUE;
+  peak_gum_fork_reset_gc();
+  peak_gum_fork_unlock();
+  if (peak_uw_thread != NULL) {
+    peak_uw_thread->tid = getpid();
+    peak_uw_thread->thread = pthread_self();
+    g_atomic_int_set(&peak_uw_thread->retired, 0);
+  }
+  g_mutex_unlock(&peak_uw_owners_lock);
+  peak_uw_internal &= ~PEAK_GUM_FORK_GUARD;
+  errno = saved_errno;
+}
+#endif
 static void peak_uw_gum_context_destroy(gpointer data) {
   int saved_errno = errno;
 
@@ -85,6 +123,11 @@ gboolean gum_interceptor_peak_unwind_lifecycle_init(void) {
   if (peak_gum_interceptor_context_private.notify !=
       peak_gum_release_interceptor_thread_context_original)
     return FALSE;
+#ifndef PEAK_GUM_DYNAMIC_TLS
+  if (peak_gum_register_fork_callbacks(peak_uw_fork_prepare, peak_uw_fork_parent,
+                     peak_uw_fork_child) != 0)
+    return FALSE;
+#endif
   peak_gum_interceptor_context_private.notify = peak_uw_gum_context_destroy;
   return TRUE;
 }
@@ -108,7 +151,13 @@ static gboolean peak_uw_tid_is_dead(pid_t tid) {
   if (n <= 0 || (gsize)n >= sizeof(path))
     return FALSE;
   errno = 0;
-  return stat(path, &st) != 0 && errno == ENOENT;
+  if (stat(path, &st) == 0 || errno != ENOENT)
+    return FALSE;
+  /* ENOENT proves thread exit only while this process's task view works.
+   * A fork child may chroot or lose procfs before its next reap. */
+  n = g_snprintf(path, sizeof(path), "/proc/self/task/%ld",
+                 (long)syscall(SYS_gettid));
+  return n > 0 && (gsize)n < sizeof(path) && stat(path, &st) == 0;
 }
 static void peak_uw_b(guint8 **p, guint8 v) { *(*p)++ = v; }
 static void peak_uw_u32(guint8 **p, guint32 v) {
@@ -218,8 +267,20 @@ static void peak_uw_owner_free(PeakUwThread *owner) {
   PeakUwBlock *b = owner->blocks;
   while (b) {
     PeakUwBlock *next = b->next;
+#ifndef PEAK_GUM_DYNAMIC_TLS
+    /* Atfork takes the owners mutex before cloning the process. Libgcc
+     * releases registration objects through free, which may be selected
+     * as a PEAK target. Suppress nested dispatch while holding the mutex. */
+    guint previous_internal = peak_uw_internal;
+    peak_uw_internal |= PEAK_GUM_FORK_GUARD;
+    g_mutex_lock(&peak_uw_owners_lock);
+#endif
     for (guint i = 0; i < PEAK_UW_SLOTS; i++)
       __deregister_frame(b->frames[i].eh);
+#ifndef PEAK_GUM_DYNAMIC_TLS
+    g_mutex_unlock(&peak_uw_owners_lock);
+    peak_uw_internal = previous_internal;
+#endif
     munmap(b, b->bytes);
     b = next;
   }
@@ -307,8 +368,11 @@ static gboolean peak_uw_reap_dead_threads(void) {
 }
 gboolean gum_interceptor_peak_unwind_reap_threads(void) {
   /* Only external reclaimers may run deferred GLib cleanup: interception can
-   * begin while the caller already holds allocator or GLib cleanup locks. */
-  (void)_frida_g_thread_garbage_collect();
+   * begin while the caller already holds allocator or GLib cleanup locks.
+   * In a fork child, GLib's own thread creation drains its deferred records.
+   * Controller polling during child thread teardown can race that cleanup. */
+  if (!peak_uw_forked_child)
+    (void)_frida_g_thread_garbage_collect();
   return peak_uw_reap_dead_threads();
 }
 void gum_interceptor_peak_unwind_diagnostics(guint64 *owners, guint64 *blocks,
@@ -503,10 +567,16 @@ static gboolean peak_uw_grow(void) {
     munmap(b, bytes);
     return FALSE;
   }
-  /* Cancellation is disabled by prepare until every FDE has an owner. */
+  /* Cancellation is disabled by prepare until every FDE has an owner.
+   * Keep libgcc registration inside the fork snapshot's lock. */
+#ifndef PEAK_GUM_DYNAMIC_TLS
+  g_mutex_lock(&peak_uw_owners_lock);
+#endif
   for (guint i = 0; i < PEAK_UW_SLOTS; i++)
     __register_frame(b->frames[i].eh);
+#ifdef PEAK_GUM_DYNAMIC_TLS
   g_mutex_lock(&peak_uw_owners_lock);
+#endif
   b->next = peak_uw_thread->blocks;
   peak_uw_thread->blocks = b;
   g_mutex_unlock(&peak_uw_owners_lock);
@@ -637,7 +707,43 @@ static gboolean peak_uw_leave(gpointer context, gpointer stack,
   return FALSE;
 }
 #else
-gboolean gum_interceptor_peak_unwind_lifecycle_init(void) { return TRUE; }
+#ifndef PEAK_GUM_DYNAMIC_TLS
+static pthread_once_t peak_gum_fork_once = PTHREAD_ONCE_INIT;
+static gboolean peak_gum_fork_ready;
+
+static void peak_gum_fork_prepare(void) {
+  int saved_errno = errno;
+  peak_uw_internal |= PEAK_GUM_FORK_GUARD;
+  peak_gum_fork_lock();
+  errno = saved_errno;
+}
+
+static void peak_gum_fork_finish(void) {
+  if (!peak_gum_fork_guard_active())
+    return;
+  peak_gum_fork_unlock();
+  peak_uw_internal &= ~PEAK_GUM_FORK_GUARD;
+}
+
+static void peak_gum_fork_child(void) {
+  peak_gum_fork_reset_gc();
+  peak_gum_fork_finish();
+}
+
+static void peak_gum_register_fork_handlers(void) {
+  peak_gum_fork_ready = peak_gum_register_fork_callbacks(peak_gum_fork_prepare, peak_gum_fork_finish,
+                                      peak_gum_fork_child) == 0;
+}
+#endif
+
+gboolean gum_interceptor_peak_unwind_lifecycle_init(void) {
+#ifndef PEAK_GUM_DYNAMIC_TLS
+  return pthread_once(&peak_gum_fork_once, peak_gum_register_fork_handlers) == 0
+      && peak_gum_fork_ready;
+#else
+  return TRUE;
+#endif
+}
 gboolean gum_interceptor_peak_unwind_frame_is_live(gpointer identity,
                                                    gpointer slot) {
   (void)identity;
@@ -648,7 +754,6 @@ gboolean gum_interceptor_peak_unwind_reconcile_current_thread(void) {
   return TRUE;
 }
 typedef void PeakUwFrame;
-static guint peak_uw_internal;
 static PeakUwFrame *peak_uw_prepare(gpointer interceptor) { (void)interceptor; return NULL; }
 static void peak_uw_bind_gum_context(gpointer interceptor) { (void)interceptor; }
 static void peak_uw_cancel(PeakUwFrame *f) { (void)f; }

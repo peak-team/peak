@@ -163,6 +163,17 @@ set_tests_properties(test_detach_controller_signal_reserve_helper_auto
     ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict;PEAK_DETACH_BACKEND=helper;PEAK_DETACH_SIGNAL=auto;PEAK_DETACH_HELPER=/no/such/peak_detach_helper"
 )
 
+if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
+  target_link_options(test_detach_controller PRIVATE
+    "LINKER:--wrap=pthread_mutex_lock" "LINKER:--wrap=opendir")
+  add_test(NAME test_detach_controller_signal_reserve_fork_child
+    COMMAND test_detach_controller signal-reserve-fork-child)
+  set_tests_properties(test_detach_controller_signal_reserve_fork_child
+    PROPERTIES
+      TIMEOUT 15
+      ENVIRONMENT "PEAK_TARGET=peak_probe;PEAK_DETACH_SIGNAL=auto;PEAK_SIGNAL_RESERVE_EARLY=always")
+endif()
+
 add_test(NAME test_detach_controller_require_env
   COMMAND test_detach_controller strict
 )
@@ -196,9 +207,16 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND TARGET peak_detach_helper)
   )
   set_tests_properties(test_detach_controller_strict_helper_default_lookup
     PROPERTIES
-      ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict"
+      ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict;PEAK_DETACH_BACKEND=helper;PEAK_DETACH_HELPER="
       SKIP_RETURN_CODE 77
   )
+
+  add_test(NAME test_detach_controller_auto_unavailable_signal_explicit_helper
+    COMMAND test_detach_controller strict-helper-empty)
+  set_tests_properties(test_detach_controller_auto_unavailable_signal_explicit_helper
+    PROPERTIES
+      ENVIRONMENT "PEAK_DETACH_BACKEND=auto;PEAK_DETACH_HELPER=$<TARGET_FILE:peak_detach_helper>;PEAK_DETACH_SIGNAL=invalid;PEAK_TEST_PTRACE_SCOPE=0"
+      SKIP_RETURN_CODE 77)
 
   add_test(NAME test_detach_controller_strict_helper_stale_caller
     COMMAND test_detach_controller strict-helper-stale-caller
@@ -391,6 +409,19 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
       PASS_REGULAR_EXPRESSION "auto safe detach using signal backend because MPI runtime is present"
       SKIP_RETURN_CODE 77)
 
+  function(add_fork_backend_test test_case backend scenario)
+    add_test(NAME test_detach_controller_fork_backend_${test_case}
+      COMMAND test_detach_controller fork-backend-${scenario})
+    set_tests_properties(test_detach_controller_fork_backend_${test_case}
+      PROPERTIES
+        ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict;PEAK_DETACH_BACKEND=${backend};PEAK_TEST_PTRACE_SCOPE=0;PEAK_DETACH_HELPER=$<TARGET_FILE:test_detach_fake_helper>;FAKE_DETACH_HELPER_SCENARIO=success-zero"
+        TIMEOUT 15)
+  endfunction()
+  add_fork_backend_test(auto_mpi auto mpi-signal)
+  add_fork_backend_test(signal_mpi signal mpi-signal)
+  add_fork_backend_test(helper_mpi helper mpi-helper)
+  add_fork_backend_test(auto_non_mpi auto non-mpi-helper)
+
   foreach(_fake_scenario IN ITEMS stop-permission stop-timeout stop-timeout-delayed bad-snapshot duplicate-snapshot blocked-pc)
     add_test(NAME test_detach_controller_fake_helper_${_fake_scenario}
       COMMAND test_detach_controller fake-helper-fail-closed)
@@ -545,6 +576,11 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
       ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict;PEAK_DETACH_BACKEND=helper;PEAK_DETACH_HELPER=$<TARGET_FILE:test_detach_fake_helper>;FAKE_DETACH_HELPER_SCENARIO=shutdown-missing-response"
       PASS_REGULAR_EXPRESSION "general-listener-idle-shutdown-io-fail-closed-ok")
 
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+     CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64|ARM64)$")
+    add_test(NAME test_fork_budget_reserve COMMAND test_detach_listener_shutdown fork-budget)
+  endif()
+
   add_test(NAME test_detach_controller_general_listener_final_freeze_after_controller_stop
     COMMAND test_detach_listener_shutdown general-listener-final-freeze-after-controller-stop)
   set_tests_properties(test_detach_controller_general_listener_final_freeze_after_controller_stop
@@ -626,8 +662,9 @@ set_tests_properties(test_detach_controller_invalid_request
 if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
    PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
   target_link_options(test_detach_controller PRIVATE
-    -Wl,--wrap=peak_signal_policy_send_thread_signal)
-  foreach(preflight_case scalar batch clean_scalar clean_batch)
+    -Wl,--wrap=peak_signal_policy_send_thread_signal
+    -Wl,--wrap=fopen,--wrap=snprintf,--wrap=malloc,--wrap=calloc,--wrap=free)
+  foreach(preflight_case scalar batch clean_scalar clean_batch clean_migration clean_recycled_signal clean_parked_scalar clean_parked_batch)
     set(preflight_env
       "PEAK_TARGET=strict_helper_target;PEAK_SAFE_DETACH_MODE=signal;PEAK_DETACH_BACKEND=signal;PEAK_DETACH_HELPER=/no/such/peak_detach_helper")
     if(preflight_case MATCHES "batch")
@@ -635,6 +672,14 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
     endif()
     if(preflight_case MATCHES "clean")
       list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_CLEAN=1")
+    endif()
+    if(preflight_case MATCHES "parked")
+      list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_PARKED_ALLOC=1")
+    endif()
+    if(preflight_case STREQUAL "clean_migration")
+      list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_MIGRATION=1")
+    elseif(preflight_case STREQUAL "clean_recycled_signal")
+      list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_RECYCLED_SIGNAL=1")
     endif()
     add_test(NAME test_detach_controller_signal_preflight_${preflight_case}
       COMMAND test_detach_controller signal-preflight-contamination)

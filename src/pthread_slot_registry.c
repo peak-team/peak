@@ -131,7 +131,7 @@ peak_pthread_slot_registry_find_unlocked(PeakPthreadSlotRegistry* registry,
     for (size_t index = 0; index < registry->capacity; index++) {
         PeakPthreadSlotRegistryEntry* entry = &registry->entries[index];
 
-        if (entry->occupied &&
+        if (entry->occupied && !entry->tid_reused &&
             peak_pthread_slot_registry_tid_equal(entry->tid, tid)) {
             return entry;
         }
@@ -229,6 +229,48 @@ peak_pthread_slot_registry_destroy(PeakPthreadSlotRegistry* registry)
     (void)pthread_mutex_destroy(&registry->mutex);
 }
 
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+bool
+peak_pthread_slot_registry_after_fork(
+    PeakPthreadSlotRegistry* registry, size_t capacity, pthread_t caller,
+    const PeakPthreadSlotToken* inherited_token, pid_t kernel_tid)
+{
+    if (capacity == 0 ||
+        (inherited_token != NULL && inherited_token->slot >= capacity) ||
+        !peak_pthread_slot_registry_init(registry, capacity)) {
+        return false;
+    }
+
+    /* No other thread survived. The child cannot destroy, unlock, or wait
+     * on either synchronization object inherited from other threads. */
+    peak_pthread_start_gate_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    memset(&peak_pthread_start_gate_cond, 0, sizeof(peak_pthread_start_gate_cond));
+    peak_pthread_start_gate_once = (pthread_once_t)PTHREAD_ONCE_INIT;
+    atomic_store_explicit(&peak_pthread_start_gate_ready, 0, memory_order_relaxed);
+#ifdef PEAK_ENABLE_TEST_HOOKS
+    peak_pthread_start_test_waiters = 0;
+#endif
+
+    if (inherited_token != NULL) {
+        size_t slot = inherited_token->slot;
+        registry->entries[slot] = (PeakPthreadSlotRegistryEntry) {
+            .tid = caller,
+            .token = *inherited_token,
+            .kernel_tid = kernel_tid,
+            .occupied = true,
+        };
+        registry->next_generation = inherited_token->generation;
+        registry->next_slot = slot + 1;
+        /* Leave the caller's slot and token stable for active Gum frames.
+         * Every smaller slot belonged to a thread absent from the child. */
+        for (size_t i = 0; i < slot; ++i)
+            registry->reusable[i] = i;
+        registry->reusable_count = slot;
+    }
+    return true;
+}
+#endif
+
 bool
 peak_pthread_slot_registry_reserve_insert(PeakPthreadSlotRegistry* registry,
                                           pthread_t tid,
@@ -243,6 +285,13 @@ peak_pthread_slot_registry_reserve_insert(PeakPthreadSlotRegistry* registry,
 
     (void)pthread_mutex_lock(&registry->mutex);
     old_entry = peak_pthread_slot_registry_find_unlocked(registry, tid);
+    /* libc may reuse a pthread_t between the real join returning and
+     * PEAK retiring its captured generation. Hide that identity without
+     * invalidating the old token or losing its physical slot. */
+    if (old_entry != NULL && old_entry->final_destructor_pass) {
+        old_entry->tid_reused = true;
+        old_entry = NULL;
+    }
     if (registry->reusable_count != 0) {
         slot = registry->reusable[registry->reusable_head];
         registry->reusable_head =
@@ -453,40 +502,6 @@ peak_pthread_slot_registry_mark_kernel_tid(
 bool
 peak_pthread_slot_registry_mark_detached(
     PeakPthreadSlotRegistry* registry,
-    pthread_t tid,
-    uint64_t generation,
-    bool* became_exit_pending)
-{
-    PeakPthreadSlotRegistryEntry* entry;
-    bool became_pending = false;
-
-    if (became_exit_pending != NULL) {
-        *became_exit_pending = false;
-    }
-    if (registry == NULL || !registry->initialized) {
-        return false;
-    }
-
-    (void)pthread_mutex_lock(&registry->mutex);
-    entry = peak_pthread_slot_registry_find_unlocked(registry, tid);
-    if (entry != NULL && entry->token.generation == generation) {
-        entry->detached = true;
-        became_pending =
-            peak_pthread_slot_registry_update_exit_pending_unlocked(
-                registry, entry);
-    } else {
-        entry = NULL;
-    }
-    (void)pthread_mutex_unlock(&registry->mutex);
-    if (became_exit_pending != NULL) {
-        *became_exit_pending = became_pending;
-    }
-    return entry != NULL;
-}
-
-bool
-peak_pthread_slot_registry_mark_final_destructor(
-    PeakPthreadSlotRegistry* registry,
     PeakPthreadSlotToken token,
     bool* became_exit_pending)
 {
@@ -503,7 +518,56 @@ peak_pthread_slot_registry_mark_final_destructor(
     (void)pthread_mutex_lock(&registry->mutex);
     entry = peak_pthread_slot_registry_find_token_unlocked(registry, token);
     if (entry != NULL) {
+        entry->detached = true;
+        became_pending =
+            peak_pthread_slot_registry_update_exit_pending_unlocked(
+                registry, entry);
+    }
+    (void)pthread_mutex_unlock(&registry->mutex);
+    if (became_exit_pending != NULL) {
+        *became_exit_pending = became_pending;
+    }
+    return entry != NULL;
+}
+
+bool
+peak_pthread_slot_registry_mark_final_destructor(
+    PeakPthreadSlotRegistry* registry,
+    PeakPthreadSlotToken token,
+    bool* became_exit_pending,
+    bool* last_application_thread)
+{
+    PeakPthreadSlotRegistryEntry* entry;
+    bool became_pending = false;
+
+    if (last_application_thread != NULL)
+        *last_application_thread = false;
+    if (became_exit_pending != NULL) {
+        *became_exit_pending = false;
+    }
+    if (registry == NULL || !registry->initialized) {
+        return false;
+    }
+
+    (void)pthread_mutex_lock(&registry->mutex);
+    entry = peak_pthread_slot_registry_find_token_unlocked(registry, token);
+    if (entry != NULL) {
         entry->final_destructor_pass = true;
+        /* The child registers only application threads. Test under the
+         * registration lock so concurrent exits elect a single finalizer. */
+        if (last_application_thread != NULL) {
+            *last_application_thread = true;
+            for (size_t i = 0; i < registry->next_slot; ++i) {
+                const PeakPthreadSlotRegistryEntry* peer = &registry->entries[i];
+                /* A reservation can fail to publish and never get a TLS
+                 * destructor. The controller verifies actual kernel tasks. */
+                if (peer->occupied && peer->kernel_tid > 0 &&
+                    !peer->final_destructor_pass) {
+                    *last_application_thread = false;
+                    break;
+                }
+            }
+        }
         became_pending =
             peak_pthread_slot_registry_update_exit_pending_unlocked(
                 registry, entry);
@@ -629,7 +693,7 @@ peak_pthread_slot_registry_snapshot(PeakPthreadSlotRegistry* registry,
     for (size_t index = 0; index < registry->capacity; index++) {
         PeakPthreadSlotRegistryEntry* entry = &registry->entries[index];
 
-        if (!entry->occupied) {
+        if (!entry->occupied || entry->tid_reused) {
             continue;
         }
         if (tids == NULL || slots == NULL || count == capacity) {

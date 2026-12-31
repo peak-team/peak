@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -27,6 +28,7 @@
 #if defined(__linux__)
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #endif
 
 static int failures = 0;
@@ -3363,14 +3365,131 @@ static int preflight_inject;
 static int preflight_unexpected_before;
 static int preflight_injection_rc;
 static int preflight_seen_epoch;
+static int test_expected_stop_signum;
+static void test_migration_at_stop_preflight(void);
+static int start_stop_migration_test(pthread_t* migrator, const int* signum);
+static void finish_stop_migration_test(pthread_t migrator);
+static void test_recycle_signal_before_stop(int signum);
+static void test_native_trap_after_stop(void);
+
+/* The test uses a real STOP with a peer created after mask preflight.
+ * Invoke no stdio in the audit failure path while peers may be parked. */
+static _Thread_local bool audit_parked_allocations;
+static _Thread_local bool audit_stop_sent;
+static pthread_t audit_late_thread;
+static bool audit_alloc_churn;
+static atomic_int audit_late_tid;
+static atomic_bool audit_late_sent;
+static atomic_bool audit_late_finished;
+
+extern gboolean peak_detach_controller_test_signal_peers_can_be_parked(void);
+
+static void
+audit_parked_call(const char* message, size_t length)
+{
+    if (audit_parked_allocations && audit_stop_sent &&
+        peak_detach_controller_test_signal_peers_can_be_parked()) {
+        (void)write(STDERR_FILENO, message, length);
+        _exit(EXIT_FAILURE);
+    }
+}
+
+#define AUDIT_PARKED_CALL(name) do { \
+    static const char message[] = "call while peers may be parked: " #name "\n"; \
+    audit_parked_call(message, sizeof(message) - 1); \
+} while (0)
+
+FILE* __real_fopen(const char* path, const char* mode);
+FILE*
+__wrap_fopen(const char* path, const char* mode)
+{
+    AUDIT_PARKED_CALL(fopen);
+    return __real_fopen(path, mode);
+}
+
+int
+__wrap_snprintf(char* output, size_t size, const char* format, ...)
+{
+    AUDIT_PARKED_CALL(snprintf);
+    va_list args;
+    va_start(args, format);
+    int result = vsnprintf(output, size, format, args);
+    va_end(args);
+    return result;
+}
+
+void* __real_malloc(size_t size);
+void*
+__wrap_malloc(size_t size)
+{
+    AUDIT_PARKED_CALL(malloc);
+    return __real_malloc(size);
+}
+
+void* __real_calloc(size_t count, size_t size);
+void*
+__wrap_calloc(size_t count, size_t size)
+{
+    AUDIT_PARKED_CALL(calloc);
+    return __real_calloc(count, size);
+}
+
+void __real_free(void* ptr);
+void
+__wrap_free(void* ptr)
+{
+    if (ptr != NULL)
+        AUDIT_PARKED_CALL(free);
+    __real_free(ptr);
+}
+
+static void*
+audit_late_peer(void* unused)
+{
+    (void)unused;
+    atomic_store(&audit_late_tid, (int)syscall(SYS_gettid));
+    while (!atomic_load(&audit_late_finished)) {
+        if (audit_alloc_churn) {
+            /* Above the malloc tcache limit. Let the local stress run force
+             * a shared glibc arena without adding noise to the regression. */
+            char* buffer = malloc(8192);
+            if (buffer == NULL)
+                _exit(EXIT_FAILURE);
+            *(volatile char*)buffer = 1;
+            free(buffer);
+        } else {
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
+static void
+audit_start_late_peer(void)
+{
+    if (!audit_parked_allocations || atomic_load(&audit_late_tid) != 0)
+        return;
+    if (pthread_create(&audit_late_thread, NULL, audit_late_peer, NULL) != 0)
+        _exit(EXIT_FAILURE);
+    for (unsigned int i = 0; i < 2000 && atomic_load(&audit_late_tid) == 0; i++)
+        usleep(1000);
+    if (atomic_load(&audit_late_tid) == 0)
+        _exit(EXIT_FAILURE);
+}
 
 extern int __real_peak_signal_policy_send_thread_signal(pid_t, int, unsigned long);
 int
 __wrap_peak_signal_policy_send_thread_signal(pid_t tid, int signo,
                                             unsigned long cookie)
 {
-    if (atomic_load(&preflight_tracking))
+    if (atomic_load(&preflight_tracking)) {
         atomic_fetch_add(&preflight_normal_sends, 1);
+        if (test_expected_stop_signum != 0 && signo != test_expected_stop_signum) {
+            check_int("STOP packet uses the committed replacement",
+                      signo, test_expected_stop_signum);
+            _exit(EXIT_FAILURE);
+        }
+    }
     if (atomic_exchange(&receipt_fail_next_send, 0)) {
         receipt_failed_tid = (int)tid;
         receipt_failed_signum = signo;
@@ -3380,6 +3499,11 @@ __wrap_peak_signal_policy_send_thread_signal(pid_t tid, int signo,
     }
     int rc = __real_peak_signal_policy_send_thread_signal(tid, signo, cookie);
     int saved_errno = errno;
+    if (audit_parked_allocations && rc == 0) {
+        audit_stop_sent = true;
+        if (tid == atomic_load(&audit_late_tid))
+            atomic_store(&audit_late_sent, true);
+    }
     supported_observe_send(tid, signo, cookie, rc, saved_errno);
     slot_reuse_observe_send(tid, signo, cookie, rc);
     errno = saved_errno;
@@ -3399,6 +3523,8 @@ peak_test_after_signal_mask_preflight(int epoch)
 {
     supported_after_preflight(epoch);
     receipt_control_after_preflight(epoch);
+    test_migration_at_stop_preflight();
+    audit_start_late_peer();
     if (!preflight_inject)
         return;
     preflight_seen_epoch = epoch;
@@ -3590,13 +3716,24 @@ run_signal_preflight_contamination(int batch, int inject)
         .interceptor = interceptor, .listener = listener,
         .operation = PEAK_DETACH_OPERATION_DETACH
     };
+    pthread_t migrator;
+    int migration_fixture = 0;
+    if (getenv("PEAK_TEST_PREFLIGHT_MIGRATION") != NULL)
+        migration_fixture = start_stop_migration_test(&migrator, &signo);
+    bool recycled_signal = getenv("PEAK_TEST_PREFLIGHT_RECYCLED_SIGNAL") != NULL;
+    if (recycled_signal)
+        test_recycle_signal_before_stop(signo);
     preflight_inject = inject;
+    audit_parked_allocations = getenv("PEAK_TEST_PREFLIGHT_PARKED_ALLOC") != NULL;
+    audit_alloc_churn = getenv("PEAK_TEST_PREFLIGHT_ALLOC_CHURN") != NULL;
     for (int operation = 0; operation < (inject ? 1 : 2); operation++) {
         PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
         PeakDetachBatchResult result = {0};
         size_t count = SIZE_MAX;
         atomic_store(&preflight_normal_sends, 0);
         atomic_store(&preflight_tracking, 1);
+        audit_stop_sent = false;
+        atomic_store(&audit_late_sent, false);
         gboolean prepared = batch
             ? peak_detach_controller_prepare_hook_mutation_batch(
                 &request, 1, &result, &count, &status)
@@ -3605,10 +3742,32 @@ run_signal_preflight_contamination(int batch, int inject)
         preflight_inject = 0;
         gboolean held = peak_detach_controller_threads_are_held();
         gboolean physical = peak_detach_controller_current_mutation_uses_physical_patch();
-        const PeakDetachFailureDetail* detail = peak_detach_controller_last_failure_detail();
-        const char* reason = detail != NULL && detail->reason != NULL
-            ? detail->reason : "<none>";
+        const PeakDetachFailureDetail* last_detail = peak_detach_controller_last_failure_detail();
+        PeakDetachFailureDetail detail = last_detail != NULL
+            ? *last_detail : (PeakDetachFailureDetail){0};
+        const char* reason = detail.reason != NULL ? detail.reason : "<none>";
         memcpy(after, (void*)strict_helper_target, length);
+        bool nested_rejected = true;
+        if (prepared && audit_parked_allocations) {
+            PeakDetachBatchResult nested_result = {0};
+            PeakDetachStatus nested_status;
+            size_t nested_count = SIZE_MAX;
+            nested_rejected = !peak_detach_controller_prepare_hook_mutation_batch(
+                &request, 1, &nested_result, &nested_count, &nested_status) &&
+                nested_count == 0 && nested_status == PEAK_DETACH_STATUS_ERROR &&
+                !nested_result.prepared && peak_detach_controller_threads_are_held();
+        }
+        if (prepared) {
+            PeakDetachStatus finish_status;
+            check_true("preflight successful prepare finish",
+                       batch ? peak_detach_controller_finish_hook_mutation_batch(&finish_status)
+                             : peak_detach_controller_finish_hook_mutation(&request, &finish_status));
+        }
+        if (audit_parked_allocations) {
+            check_true("nested batch refused while the first STOP is still held", nested_rejected);
+            check_true("late peer received a real owned STOP in this operation",
+                       atomic_load(&audit_late_sent));
+        }
         preflight_dump_bytes("original", original, length);
         preflight_dump_bytes("active-before", active, length);
         preflight_dump_bytes(operation == 0 ? "after-detach-prepare" :
@@ -3625,13 +3784,12 @@ run_signal_preflight_contamination(int batch, int inject)
                 memcmp(after, active, length) == 0);
         if (inject) {
             fprintf(stderr, "preflight-detail tid=%ld pc=%" PRIuPTR " aux=%" PRIuPTR "\n",
-                    detail != NULL ? detail->tid : -1,
-                    detail != NULL ? detail->pc : 0,
-                    detail != NULL ? detail->aux : 0);
+                    last_detail != NULL ? detail.tid : -1,
+                    detail.pc, detail.aux);
             check_true("contaminated preflight precise failure detail",
-                       detail != NULL && detail->tid == 0 &&
-                       detail->pc == (uintptr_t)signo &&
-                       detail->aux == (uintptr_t)(preflight_unexpected_before + 1));
+                       last_detail != NULL && detail.tid == 0 &&
+                       detail.pc == (uintptr_t)signo &&
+                       detail.aux == (uintptr_t)(preflight_unexpected_before + 1));
             check_true("preflight injection delivered and handler returned",
                        preflight_seen_epoch > 0 && preflight_injection_rc == 0 &&
                        atomic_load(&preflight_handler_returned) &&
@@ -3660,12 +3818,6 @@ run_signal_preflight_contamination(int batch, int inject)
             check_true("clean physical entry bytes",
                        memcmp(after, operation == 0 ? original : active, length) == 0);
         }
-        /* Baseline may already have changed entry bytes and stopped workers.
-         * Always finish before callbacks, diagnostics or ordinary cleanup. */
-        if (prepared)
-            check_true("preflight successful prepare finish",
-                       batch ? peak_detach_controller_finish_hook_mutation_batch(&status)
-                             : peak_detach_controller_finish_hook_mutation(&request, &status));
         memset(&after_diag, 0, sizeof(after_diag));
         check_true("preflight post-prepare Gum diagnostics",
                    gum_interceptor_peak_get_pc_diagnostics(interceptor,
@@ -3685,6 +3837,15 @@ run_signal_preflight_contamination(int batch, int inject)
                   peak_detach_controller_test_thread_creation_gate_epoch(), 0);
         request.operation = PEAK_DETACH_OPERATION_REATTACH;
     }
+    if (audit_parked_allocations) {
+        audit_parked_allocations = false;
+        if (atomic_load(&audit_late_tid) > 0) {
+            atomic_store(&audit_late_finished, true);
+            check_int("join the late peer", pthread_join(audit_late_thread, NULL), 0);
+        }
+    }
+    if (recycled_signal)
+        test_native_trap_after_stop();
     /* The original target remains alive through every prepare and assertion. */
     check_int("preflight target still alive",
               (int)syscall(SYS_tgkill, getpid(), atomic_load(&preflight_worker_tid), 0), 0);
@@ -3716,6 +3877,8 @@ run_signal_preflight_contamination(int batch, int inject)
     fprintf(stderr, "preflight-application-sigaction signum=%d rc=%d errno=%d\n",
             signo, action_rc, errno);
     check_int("ordinary application sigaction remains accepted", action_rc, 0);
+    if (migration_fixture)
+        finish_stop_migration_test(migrator);
     atomic_store(&preflight_worker_running, 0);
     check_int("preflight worker pthread_join", pthread_join(worker, NULL), 0);
 cleanup_gum:
@@ -5355,6 +5518,92 @@ run_fake_helper_auto_mpi(void)
     return run_fake_helper_auto_fallback_with_mpi(TRUE, FALSE);
 }
 
+#ifdef PEAK_HAVE_GUM_PEAK_PC_API
+static void
+check_fork_backend_level(PeakDetachRequest request,
+                         gboolean expect_helper,
+                         unsigned int depth)
+{
+    request.operation = PEAK_DETACH_OPERATION_DETACH;
+    check_prepare("fork backend detach", &request, TRUE, PEAK_DETACH_STATUS_SAFE);
+    check_true("fork backend physical detach",
+               peak_detach_controller_current_mutation_uses_physical_patch());
+    check_finish("fork backend detach finish", &request, PEAK_DETACH_STATUS_SAFE);
+
+    request.operation = PEAK_DETACH_OPERATION_REATTACH;
+    check_prepare("fork backend reattach", &request, TRUE, PEAK_DETACH_STATUS_SAFE);
+    check_true("fork backend physical reattach",
+               peak_detach_controller_current_mutation_uses_physical_patch());
+    check_finish("fork backend reattach finish", &request, PEAK_DETACH_STATUS_SAFE);
+
+    pid_t child = fork();
+    if (child == 0) {
+        if (depth > 0) {
+            peak_detach_controller_configure_mpi_process(FALSE);
+            check_fork_backend_level(request, expect_helper, depth - 1);
+        }
+        _exit(failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    check_true("fork backend application fork", child > 0);
+    if (child > 0) {
+        int status;
+        pid_t reaped;
+        do {
+            reaped = waitpid(child, &status, 0);
+        } while (reaped < 0 && errno == EINTR);
+        check_true("fork backend application child exited successfully",
+                   reaped == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+
+    errno = 0;
+    pid_t remaining = waitpid(-1, NULL, WNOHANG);
+    int wait_error = errno;
+    if (expect_helper) {
+        check_int("helper-first backend retains a live helper", (int)remaining, 0);
+    } else {
+        check_true("signal backend waitpid(-1) returns ECHILD after application child",
+                   remaining == -1 && wait_error == ECHILD);
+    }
+
+    PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
+    check_true("fork backend helper cleanup",
+               peak_detach_controller_shutdown_helper(&status));
+    check_status("fork backend helper cleanup status", status, PEAK_DETACH_STATUS_SAFE);
+}
+
+static int
+run_fork_backend(gboolean mpi_parent, gboolean expect_helper)
+{
+    peak_detach_controller_configure_mpi_process(mpi_parent);
+    gum_init_embedded();
+    GumInterceptor* interceptor = gum_interceptor_obtain();
+    GumInvocationListener* listener =
+        gum_make_call_listener(strict_helper_on_enter, NULL, NULL, NULL);
+    check_true("fork backend fixture attach",
+               gum_interceptor_attach(interceptor, (gpointer)strict_helper_target,
+                                      listener, NULL) == GUM_ATTACH_OK);
+    gum_interceptor_flush(interceptor);
+
+    PeakDetachRequest request = {
+        .hook_id = 130,
+        .symbol_name = "strict_helper_target",
+        .function_address = (gpointer)strict_helper_target,
+        .interceptor = interceptor,
+        .listener = listener,
+        .operation = PEAK_DETACH_OPERATION_DETACH,
+    };
+    /* Exercise the parent, child and grandchild before reaping each child. */
+    check_fork_backend_level(request, expect_helper, 2);
+
+    gum_interceptor_detach(interceptor, listener);
+    gum_interceptor_flush(interceptor);
+    g_object_unref(listener);
+    g_object_unref(interceptor);
+    gum_deinit_embedded();
+    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+#endif
+
 static int
 run_cached_auto_backend_configuration(void)
 {
@@ -5384,6 +5633,320 @@ run_signal_reserve_helper_auto(void)
               0);
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
+
+#if defined(PEAK_ENABLE_TEST_HOOKS) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
+static volatile sig_atomic_t fork_signal_delivered;
+
+static void
+fork_signal_handler(int signum)
+{
+    fork_signal_delivered = signum;
+}
+
+static void
+check_fork_signal_delivery(int reserved)
+{
+    struct sigaction action = { .sa_handler = fork_signal_handler };
+    sigemptyset(&action.sa_mask);
+    int migrations = peak_signal_policy_migration_count();
+
+    int result = sigaction(reserved, &action, NULL);
+    check_int("application sigaction on reserved signal", result, 0);
+    if (result == 0) {
+        check_int("raise application's signal", raise(reserved), 0);
+        check_int("application handler received signal", fork_signal_delivered,
+                  reserved);
+        check_int("PEAK migrated its reservation",
+                  peak_signal_policy_migration_count(), migrations + 1);
+    }
+}
+
+/* Pause a migration after it publishes a candidate, then release it when
+ * fork prepare requests the same mutex. Only the fixture thread participates. */
+static _Thread_local volatile bool fork_migrator;
+static _Thread_local volatile bool fork_mask_peer;
+static pthread_mutex_t* fork_migration_mutex;
+static atomic_bool fork_candidate_ready;
+static atomic_bool fork_migration_requested;
+static bool fork_test_mask;
+static atomic_bool fork_start_mask;
+static atomic_bool fork_mask_locked;
+static atomic_bool fork_release_mask;
+static atomic_bool stop_migration_returned;
+static atomic_bool stop_migration_release;
+static int stop_migration_signum;
+static atomic_int stop_migration_status;
+static bool stop_migration_checked;
+
+static bool
+wait_for_fork_test_flag(const atomic_bool* flag)
+{
+    for (unsigned i = 0; i < 2000 && !atomic_load(flag); ++i)
+        usleep(1000);
+    return atomic_load(flag);
+}
+
+int __real_pthread_mutex_lock(pthread_mutex_t* mutex);
+int
+__wrap_pthread_mutex_lock(pthread_mutex_t* mutex)
+{
+    if (atomic_load(&fork_candidate_ready) && mutex == fork_migration_mutex)
+        atomic_store(&fork_migration_requested, true);
+    int rc = __real_pthread_mutex_lock(mutex);
+    if (fork_migrator && fork_migration_mutex == NULL)
+        fork_migration_mutex = mutex;
+    if (fork_mask_peer && rc == 0 && mutex == fork_migration_mutex) {
+        atomic_store(&fork_mask_locked, true);
+        (void)wait_for_fork_test_flag(&fork_release_mask);
+    }
+    return rc;
+}
+
+DIR* __real_opendir(const char* path);
+DIR*
+__wrap_opendir(const char* path)
+{
+    AUDIT_PARKED_CALL(opendir);
+    if (fork_migrator && strcmp(path, "/proc/self/task") == 0) {
+        atomic_store(&fork_candidate_ready, true);
+        (void)wait_for_fork_test_flag(&fork_migration_requested);
+    }
+    return __real_opendir(path);
+}
+
+static void*
+fork_signal_migrator(void* argument)
+{
+    struct sigaction action = { .sa_handler = fork_signal_handler };
+    sigemptyset(&action.sa_mask);
+    fork_migrator = true;
+    int rc = sigaction(*(const int*)argument, &action, NULL);
+    fork_migrator = false;
+    if (stop_migration_signum != 0) {
+        atomic_store(&stop_migration_status, rc);
+        atomic_store(&stop_migration_returned, true);
+        (void)wait_for_fork_test_flag(&stop_migration_release);
+    }
+    pthread_testcancel();
+    return (void*)(intptr_t)rc;
+}
+
+static void
+check_fork_during_signal_migration(bool cancel_worker)
+{
+    atomic_store(&fork_candidate_ready, false);
+    atomic_store(&fork_migration_requested, false);
+    fork_migration_mutex = NULL;
+    int reserved = peak_signal_policy_reserved_signal();
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, fork_signal_migrator, &reserved) != 0) {
+        check_true("start signal migration worker", false);
+        return;
+    }
+    if (!wait_for_fork_test_flag(&fork_candidate_ready)) {
+        atomic_store(&fork_migration_requested, true);
+        pthread_join(worker, NULL);
+        check_true("worker reached candidate selection", false);
+        return;
+    }
+
+    if (cancel_worker)
+        check_int("cancel migrating worker", pthread_cancel(worker), 0);
+    pid_t child = fork();
+    if (child == 0) {
+        alarm(2);
+        int replacement = peak_signal_policy_reserved_signal();
+        check_true("child received a committed replacement",
+                   replacement > 0 && replacement != reserved);
+        check_fork_signal_delivery(replacement);
+        _exit(failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+
+    /* Let the worker exit on failure too. In the fixed build, prepare has
+     * already released it and acquired the migration mutex in turn. */
+    atomic_store(&fork_migration_requested, true);
+    void* result = NULL;
+    check_int("join migration worker", pthread_join(worker, &result), 0);
+    check_true("parent migration worker returned the expected status",
+               result == (cancel_worker ? PTHREAD_CANCELED : NULL));
+    check_true("parent committed its replacement",
+               peak_signal_policy_reserved_signal() != reserved);
+    int status;
+    check_true("child migrated the inherited replacement",
+               child > 0 && waitpid(child, &status, 0) == child &&
+               WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
+}
+
+static int
+start_stop_migration_test(pthread_t* migrator, const int* signum)
+{
+    stop_migration_signum = *signum;
+    if (pthread_create(migrator, NULL, fork_signal_migrator, (void*)signum) != 0) {
+        check_true("start STOP migration worker", false);
+        return 0;
+    }
+    check_true("migration is scanning candidates before STOP",
+               wait_for_fork_test_flag(&fork_candidate_ready));
+    return 1;
+}
+
+static void
+test_migration_at_stop_preflight(void)
+{
+    if (stop_migration_signum == 0 || stop_migration_checked)
+        return;
+
+    stop_migration_checked = true;
+    check_true("STOP drained migration before mask preflight",
+               atomic_load(&fork_migration_requested));
+    /* On the old path STOP never requested the mutex. Let the migration
+     * finish here to expose the stale preflight signal without sending it. */
+    atomic_store(&fork_migration_requested, true);
+    check_true("migration returned by STOP mask preflight",
+               wait_for_fork_test_flag(&stop_migration_returned));
+    check_int("migration completed before STOP", atomic_load(&stop_migration_status), 0);
+    int replacement = peak_signal_policy_reserved_signal();
+    check_true("STOP selected the committed replacement",
+               replacement > 0 && replacement != stop_migration_signum);
+    test_expected_stop_signum = replacement;
+    if (failures)
+        _exit(EXIT_FAILURE);
+}
+
+static void
+finish_stop_migration_test(pthread_t migrator)
+{
+    atomic_store(&fork_migration_requested, true);
+    atomic_store(&stop_migration_release, true);
+    check_int("join STOP migration worker", pthread_join(migrator, NULL), 0);
+    check_true("STOP reached the migration test hook", stop_migration_checked);
+}
+
+static void
+test_recycle_signal_before_stop(int signum)
+{
+    struct sigaction action = { .sa_handler = fork_signal_handler };
+    sigemptyset(&action.sa_mask);
+    check_int("install native trap handler", sigaction(SIGTRAP, &action, NULL), 0);
+    check_int("move reservation off first signal", sigaction(signum, &action, NULL), 0);
+    int replacement = peak_signal_policy_reserved_signal();
+    check_true("reservation moved to another signal", replacement != signum);
+    struct sigaction restore = { .sa_handler = SIG_DFL };
+    sigemptyset(&restore.sa_mask);
+    check_int("make first signal available again", sigaction(signum, &restore, NULL), 0);
+    check_int("move reservation back to first signal", sigaction(replacement, &action, NULL), 0);
+    check_int("reservation returned to first signal",
+              peak_signal_policy_reserved_signal(), signum);
+}
+
+static void
+test_native_trap_after_stop(void)
+{
+    struct sigaction current;
+    int rc = sigaction(SIGTRAP, NULL, &current);
+    bool preserved = rc == 0 && current.sa_handler == fork_signal_handler;
+    check_true("signal reconfiguration preserves the native trap handler", preserved);
+    if (preserved) {
+        fork_signal_delivered = 0;
+        check_int("raise application trap after physical reattach", raise(SIGTRAP), 0);
+        check_int("application receives its trap", fork_signal_delivered, SIGTRAP);
+    }
+}
+
+/* Registered before the controller so prepare runs after its barrier. */
+static void
+start_mask_call_in_fork_prepare(void)
+{
+    if (!fork_test_mask)
+        return;
+    atomic_store(&fork_start_mask, true);
+    check_true("peer acquired its mask lock before clone",
+               wait_for_fork_test_flag(&fork_mask_locked));
+}
+
+static void*
+fork_mask_worker(void* unused)
+{
+    (void)unused;
+    if (!wait_for_fork_test_flag(&fork_start_mask))
+        return (void*)1;
+    sigset_t mask;
+    sigemptyset(&mask);
+    fork_mask_peer = true;
+    int rc = pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    fork_mask_peer = false;
+    return (void*)(intptr_t)rc;
+}
+
+static void
+check_fork_during_mask_call(void)
+{
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, fork_mask_worker, NULL) != 0) {
+        check_true("start signal mask worker", false);
+        return;
+    }
+    fork_test_mask = true;
+    pid_t child = fork();
+    fork_test_mask = false;
+    if (child == 0) {
+        alarm(2);
+        sigset_t mask;
+        sigemptyset(&mask);
+        check_int("child sets a mask with a fresh reservation mutex",
+                  pthread_sigmask(SIG_SETMASK, &mask, NULL), 0);
+        _exit(failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    atomic_store(&fork_release_mask, true);
+    void* result = NULL;
+    check_int("join signal mask worker", pthread_join(worker, &result), 0);
+    check_true("parent completed mask call", result == NULL);
+    int status;
+    check_true("child completed mask call",
+               child > 0 && waitpid(child, &status, 0) == child &&
+               WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
+}
+
+static int
+run_signal_reserve_fork_child(void)
+{
+    int reserved = peak_signal_policy_reserved_signal();
+    if (reserved < SIGRTMIN || reserved > SIGRTMAX) {
+        fprintf(stderr, "expected an automatically reserved realtime signal\n");
+        return EXIT_FAILURE;
+    }
+
+    /* Configuration registers fork callbacks before warmup or mutation.
+     * Model a parent transaction's hold in addition to the atfork guard. */
+    peak_signal_policy_push_migration_disabled();
+    pid_t child = fork();
+    if (child == 0) {
+        check_fork_signal_delivery(reserved);
+        _exit(failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    peak_signal_policy_pop_migration_disabled();
+    if (child < 0) {
+        perror("fork");
+        return EXIT_FAILURE;
+    }
+
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    check_true("child used the inherited reservation",
+               waited == child && WIFEXITED(status) &&
+               WEXITSTATUS(status) == EXIT_SUCCESS);
+    check_int("parent still owns its original reservation",
+              peak_signal_policy_reserved_signal(), reserved);
+    check_fork_signal_delivery(reserved);
+    check_fork_during_signal_migration(false);
+    check_fork_during_signal_migration(true);
+    check_fork_during_mask_call();
+    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+#endif
 
 static int
 run_accounting_snapshot_contention(void)
@@ -5584,11 +6147,18 @@ main(int argc, char** argv)
 {
     if (argc != 2) {
         fprintf(stderr,
-                "usage: %s strict|strict-helper-empty|cached-helper-configuration|strict-helper-stale-caller|fake-helper-trace-disabled-stop-window|fake-helper-shutdown-sequence|fake-helper-batch-attach|fake-helper-arm64-attach-plan|fake-helper-batch-detach|fake-helper-batch-abort-rollback|fake-helper-batch-mixed|fake-helper-batch-missing-gum-snapshot|fake-helper-listener-canonical-address|fake-helper-listener-ambiguous-address|fake-helper-batch-canonical-duplicate|fake-helper-batch-reattach|batch-guards|invalid|fake-helper-gum-pc-corridor|fake-helper-reattach-patch-entry|fake-helper-fail-closed|fake-helper-auto-fallback|fake-helper-auto-mpi|cached-auto-backend-configuration|signal-event-futex|signal-backend-blocked-thread|signal-backend-missing-thread-gate|helper-backend-missing-thread-gate|signal-reserve-early-never|signal-reserve-helper-auto|accounting-snapshot-contention|accounting-snapshot-concurrent\n",
+                "usage: %s strict|strict-helper-empty|cached-helper-configuration|strict-helper-stale-caller|fake-helper-trace-disabled-stop-window|fake-helper-shutdown-sequence|fake-helper-batch-attach|fake-helper-arm64-attach-plan|fake-helper-batch-detach|fake-helper-batch-abort-rollback|fake-helper-batch-mixed|fake-helper-batch-missing-gum-snapshot|fake-helper-listener-canonical-address|fake-helper-listener-ambiguous-address|fake-helper-batch-canonical-duplicate|fake-helper-batch-reattach|batch-guards|invalid|fake-helper-gum-pc-corridor|fake-helper-reattach-patch-entry|fake-helper-fail-closed|fake-helper-auto-fallback|fake-helper-auto-mpi|fork-backend-mpi-signal|fork-backend-mpi-helper|fork-backend-non-mpi-helper|cached-auto-backend-configuration|signal-event-futex|signal-backend-blocked-thread|signal-backend-missing-thread-gate|helper-backend-missing-thread-gate|signal-reserve-early-never|signal-reserve-helper-auto|signal-reserve-fork-child|accounting-snapshot-contention|accounting-snapshot-concurrent\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
 
+#if defined(PEAK_ENABLE_TEST_HOOKS) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
+    if (strcmp(argv[1], "signal-reserve-fork-child") == 0 &&
+        pthread_atfork(start_mask_call_in_fork_prepare, NULL, NULL) != 0) {
+        perror("pthread_atfork");
+        return EXIT_FAILURE;
+    }
+#endif
     peak_detach_controller_configure_mpi_process(FALSE);
 
     if (strcmp(argv[1], "strict") != 0) {
@@ -5664,6 +6234,17 @@ main(int argc, char** argv)
     if (strcmp(argv[1], "fake-helper-auto-mpi") == 0) {
         return run_fake_helper_auto_mpi();
     }
+#ifdef PEAK_HAVE_GUM_PEAK_PC_API
+    if (strcmp(argv[1], "fork-backend-mpi-signal") == 0) {
+        return run_fork_backend(TRUE, FALSE);
+    }
+    if (strcmp(argv[1], "fork-backend-mpi-helper") == 0) {
+        return run_fork_backend(TRUE, TRUE);
+    }
+    if (strcmp(argv[1], "fork-backend-non-mpi-helper") == 0) {
+        return run_fork_backend(FALSE, TRUE);
+    }
+#endif
     if (strcmp(argv[1], "cached-auto-backend-configuration") == 0) {
         return run_cached_auto_backend_configuration();
     }
@@ -5699,6 +6280,11 @@ main(int argc, char** argv)
     if (strcmp(argv[1], "signal-reserve-helper-auto") == 0) {
         return run_signal_reserve_helper_auto();
     }
+#if defined(PEAK_ENABLE_TEST_HOOKS) && defined(PEAK_HAVE_GUM_PEAK_PC_API)
+    if (strcmp(argv[1], "signal-reserve-fork-child") == 0) {
+        return run_signal_reserve_fork_child();
+    }
+#endif
     if (strcmp(argv[1], "accounting-snapshot-contention") == 0) {
         return run_accounting_snapshot_contention();
     }

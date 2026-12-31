@@ -26,6 +26,13 @@ peak_signal_policy_clear_reserved_signal(void)
 }
 
 int
+peak_signal_policy_is_protective_handler(const struct sigaction* action)
+{
+    (void)action;
+    return 0;
+}
+
+int
 peak_signal_policy_reserved_signal(void)
 {
     return 0;
@@ -96,6 +103,21 @@ peak_signal_policy_push_migration_disabled(void)
 
 void
 peak_signal_policy_pop_migration_disabled(void)
+{
+}
+
+void
+peak_signal_policy_controller_prepare_fork(void)
+{
+}
+
+void
+peak_signal_policy_controller_after_fork_parent(void)
+{
+}
+
+void
+peak_signal_policy_controller_after_fork_child(void)
 {
 }
 

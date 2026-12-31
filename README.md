@@ -197,10 +197,15 @@ PEAK on Arm64 and runs real `DYLD_INSERT_LIBRARIES` profiling plus startup
 rejection, redirect-attribution rejection, and single- and multithreaded
 physical detach/reattach lifecycle tests with MPI, CUDA, and OTF2 disabled.
 
-On Linux x86_64 and Arm64, the detach helper is built and installed at the
-configured `${CMAKE_INSTALL_BINDIR}/peak_detach_helper` path (by default,
-`bin/peak_detach_helper`). Set `PEAK_DETACH_HELPER` when a package layout
-requires a different helper path.
+On Linux x86_64 and Arm64, preloading PEAK defaults to the in-process
+signal backend. If initial signal setup fails, automatic mode refuses guarded
+physical mutation without creating an implicit helper child. Set
+`PEAK_DETACH_BACKEND=helper` to select the external helper explicitly. It stays
+alive until PEAK shuts down, so waiting for every child can block indefinitely
+when using that backend. Live attach still requires the helper. It is installed
+at `${CMAKE_INSTALL_BINDIR}/peak_detach_helper` (normally
+`bin/peak_detach_helper`). A nonempty `PEAK_DETACH_HELPER` also requests
+helper-first selection in automatic mode when MPI and system policy permit it.
 
 Installed CMake consumers can use `find_package(PEAK 1 CONFIG REQUIRED)` and
 resolve the production DSO as `$<TARGET_FILE:PEAK::peak>` for
@@ -528,6 +533,7 @@ For runtime behavior, accounting, and tuning, see
 
 | Variable | Purpose |
 | --- | --- |
+| Forked CPU workers | Linux glibc x86-64/Arm64 preload children with patched Gum continue with configured CPU profiling and overhead-control policies, including independent heartbeat-driven physical detach and reattach. Each child writes a standard-format report linked from the parent report. See [CPU workers that continue after fork](docs/exec-chain.md#cpu-workers-that-continue-after-fork). |
 | `PEAK_EXEC_CHAIN` | Explicit startup opt-in to keep PEAK available across eligible exec and spawn children. Default: disabled. |
 | `PEAK_EXEC_CHECKPOINT` | Explicit startup opt-in to write a best-effort checkpoint before direct exec calls. Default: disabled. |
 | `PEAK_EXEC_PROPAGATE_PEAK_ENV` | Copy missing parent `PEAK_*` settings into a child environment. Default: enabled. |
@@ -556,7 +562,7 @@ child-environment precedence, fork safety, and limitations.
 | --- | --- |
 | `PEAK_SAFE_DETACH_MODE` | Select strict automatic, helper, or signal behavior. |
 | `PEAK_DETACH_BACKEND` | Override strict backend selection with `helper` or `signal`. |
-| `PEAK_DETACH_HELPER` | Path to an executable `peak_detach_helper`. |
+| `PEAK_DETACH_HELPER` | Custom executable path. In automatic mode this opts into the external helper when available outside MPI. |
 | `PEAK_DETACH_SIGNAL` | Reserve `auto`, a real-time signal number, `SIGRTMIN+n`, or `SIGRTMAX-n` for the signal backend. |
 | `PEAK_SIGNAL_RESERVE_EARLY` | Constructor-time signal reservation policy: `auto`, `always`, `forced-only`, or `never`. |
 | `PEAK_CONTROLLER_MAX_PENDING_AGE_MS` | Maximum retry age for a pending transition. Default: `30000`; `0` disables this bound. |

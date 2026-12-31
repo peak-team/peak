@@ -362,11 +362,13 @@ not cover:
 - `dlmopen()` namespaces;
 - exact IFUNC resolver or wrapper attribution beyond the audited entry forms;
 - a callback bypassed by `pthread_exit()` or a non-local jump;
-- continued profiling in a multithreaded `fork()` child that does not `exec`.
+- DSO discovery in a multithreaded `fork()` child that does not `exec`.
 
 A fresh child callback is rejected by a PID guard before it touches PEAK-owned
 mutexes or allocations. An inherited `dlclose` guard also checks its install
 PID before touching PEAK locks and passes through the child's private original
-trampoline. This is fail-open protection for the application; it does not make
-Gum, the loader, or PEAK generally fork-safe. Forking from inside an
-already-entered `dlopen` callback is also outside the supported contract.
+trampoline. CPU target profiling in a fork child is described in
+[Exec-chain profiling](exec-chain.md#cpu-workers-that-continue-after-fork).
+This DSO discovery contract does not make Gum or the loader generally
+fork-safe. Forking from inside an already-entered `dlopen` callback is also
+outside the supported contract.

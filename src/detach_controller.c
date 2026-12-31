@@ -78,6 +78,7 @@ static gboolean warned_missing_gum_api = FALSE;
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 
@@ -87,9 +88,12 @@ typedef enum {
     PEAK_DETACH_REQUESTED_BACKEND_SIGNAL
 } PeakDetachRequestedBackend;
 
+static gboolean peak_detach_controller_signal_backend_supported(void);
+
 static pthread_once_t backend_configuration_initialized = PTHREAD_ONCE_INIT;
 static PeakDetachRequestedBackend configured_requested_backend =
     PEAK_DETACH_REQUESTED_BACKEND_AUTO;
+static gboolean configured_auto_signal_only = FALSE;
 static gboolean configured_auto_ptrace_requires_signal = FALSE;
 static long configured_auto_ptrace_scope = -1;
 
@@ -110,6 +114,8 @@ typedef struct {
     PeakDetachHoldBackend backend;
     PeakDetachHelperInstruction instructions[PEAK_DETACH_HELPER_MAX_INSTRUCTIONS];
     uint32_t instruction_count;
+    void* batch_workspace;
+    void* patch_snapshot;
 } PeakDetachHeldMutation;
 
 typedef struct {
@@ -215,7 +221,6 @@ static gboolean helper_warmup_active = FALSE;
 static gboolean helper_warmup_failed = FALSE;
 static PeakDetachStatus helper_warmup_status = PEAK_DETACH_STATUS_SAFE;
 static gboolean warned_helper_unavailable = FALSE;
-static gboolean warned_helper_resume_failed = FALSE;
 static gboolean warned_helper_fatal = FALSE;
 static gboolean warned_auto_helper_ptrace_scope = FALSE;
 static gboolean warned_auto_mpi_signal_backend = FALSE;
@@ -240,8 +245,6 @@ typedef struct {
 } PeakAttachStage;
 static PeakAttachStage attach_stages[PEAK_DETACH_CONTROLLER_MAX_BATCH_REQUESTS];
 static size_t attach_stage_count;
-static void* attach_deferred_candidates;
-static void* attach_deferred_snapshot;
 
 static void
 peak_attach_finish_stages(gboolean committed)
@@ -253,9 +256,6 @@ peak_attach_finish_stages(gboolean committed)
             *stage->original_output = NULL;
         memset(stage, 0, sizeof(*stage));
     }
-    free(attach_deferred_candidates);
-    free(attach_deferred_snapshot);
-    attach_deferred_candidates = attach_deferred_snapshot = NULL;
 }
 
 static gboolean
@@ -306,6 +306,16 @@ peak_detach_controller_clear_held_mutation(void)
     held_mutation.operation = PEAK_DETACH_OPERATION_ATTACH;
     held_mutation.backend = PEAK_DETACH_HOLD_BACKEND_NONE;
     held_mutation.instruction_count = 0;
+}
+
+static void
+peak_detach_controller_dispose_held_buffers(void)
+{
+    if (held_mutation.batch_workspace != NULL) {
+        free(held_mutation.patch_snapshot);
+        free(held_mutation.batch_workspace);
+        held_mutation.patch_snapshot = held_mutation.batch_workspace = NULL;
+    }
 }
 
 static PeakDetachPhysicalPatchRecord physical_patch_records[PEAK_DETACH_MAX_PHYSICAL_PATCH_RECORDS];
@@ -628,6 +638,14 @@ peak_detach_controller_test_gate_waiter_count(void)
     return count;
 }
 
+gboolean
+peak_detach_controller_test_signal_peers_can_be_parked(void)
+{
+    int epoch = atomic_load_explicit(&signal_hold_epoch, memory_order_acquire);
+    return epoch != 0 &&
+           atomic_load_explicit(&signal_release_epoch, memory_order_acquire) != epoch;
+}
+
 int
 peak_detach_controller_test_signal_backend_signum(void)
 {
@@ -650,12 +668,14 @@ static void
 peak_detach_controller_atfork_prepare(void)
 {
     peak_detach_controller_lock_mutation_guard();
+    peak_signal_policy_controller_prepare_fork();
     atfork_calling_tid = (pid_t)peak_exec_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
 }
 
 static void
 peak_detach_controller_atfork_parent(void)
 {
+    peak_signal_policy_controller_after_fork_parent();
     peak_detach_controller_unlock_mutation_guard();
 }
 
@@ -673,16 +693,41 @@ peak_detach_controller_atfork_child(void)
     /* The child abandons the parent's mutation transaction. Receipt and tagged
      * frame cleanup below still preserve the surviving caller's reader debt. */
     signal_forward_effect_started = FALSE;
-    memset(physical_patch_records, 0, sizeof(physical_patch_records));
+    /* The child inherits the actual entry bytes and their restoration
+     * recipes together. Only process-specific stop costs start anew. */
+    last_stop_window_us = 0.0;
+    atomic_store_explicit(&peak_detach_accounting_sequence, 0, memory_order_relaxed);
+    atomic_store_explicit(&peak_detach_accounting_completed_stop_window_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&peak_detach_accounting_failed_stop_window_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&peak_detach_accounting_stop_window_wall_ns, 0, memory_order_relaxed);
+    /* Keep AUTO's MPI signal policy for descendants that clear MPI identity. */
+    if (configured_requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
+        atomic_load_explicit(&peak_detach_mpi_process, memory_order_acquire) != 0) {
+        configured_auto_signal_only = TRUE;
+    }
+    atomic_store_explicit(&peak_detach_mpi_process, 0, memory_order_relaxed);
     peak_detach_controller_signal_receipts_after_fork_child();
     peak_detach_controller_signal_slots_after_fork_child();
     peak_detach_controller_init_mutation_guard();
+    /* The parent mutation transaction and fork guard both end in the child. */
+    peak_signal_policy_controller_after_fork_child();
     peak_filesystem_stat_guard_controller_after_fork_child();
 }
 
 static void
 peak_detach_controller_register_atfork(void)
 {
+#if defined(__GLIBC__) && !defined(PEAK_ATTACH_RUNTIME)
+    /* Preload orders the listener lock before this mutation guard. */
+    extern void peak_register_controller_fork(void (*)(void), void (*)(void), void (*)(void))
+        __attribute__((weak, visibility("hidden")));
+    if (peak_register_controller_fork != NULL) {
+        peak_register_controller_fork(peak_detach_controller_atfork_prepare,
+                                      peak_detach_controller_atfork_parent,
+                                      peak_detach_controller_atfork_child);
+        return;
+    }
+#endif
     (void)pthread_atfork(peak_detach_controller_atfork_prepare,
                          peak_detach_controller_atfork_parent,
                          peak_detach_controller_atfork_child);
@@ -783,6 +828,18 @@ peak_detach_controller_init_backend_configuration_once(void)
         }
     }
 
+#if !defined(PEAK_ATTACH_RUNTIME) && defined(__linux__) && \
+    (defined(__x86_64__) || defined(__amd64__) || defined(__aarch64__))
+    if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO) {
+        const char* helper_path = g_getenv("PEAK_DETACH_HELPER");
+
+        /* A persistent helper would keep the application's wait-all loop open. */
+        if (helper_path == NULL || helper_path[0] == '\0') {
+            configured_auto_signal_only = TRUE;
+        }
+    }
+#endif
+
 #ifdef __linux__
     if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO) {
         const char* override = g_getenv("PEAK_TEST_PTRACE_SCOPE");
@@ -862,7 +919,10 @@ peak_detach_controller_auto_should_use_signal_backend(void)
         return TRUE;
     }
 
-    return FALSE;
+    /* An implicit helper would change the application's waitpid(-1) behavior,
+     * even if the signal backend could not initialize. The caller checks
+     * signal availability before opening a stop window. */
+    return configured_auto_signal_only;
 }
 
 static gboolean
@@ -883,6 +943,11 @@ peak_detach_controller_configure_mpi_process(gboolean is_mpi_process)
                           is_mpi_process ? 1 : 0,
                           memory_order_release);
 #ifdef PEAK_HAVE_GUM_PEAK_PC_API
+#if defined(__GLIBC__) && !defined(PEAK_ATTACH_RUNTIME)
+    /* Preload children need a clean reservation even if no mutation has
+     * happened yet or MPI activation is deferred. */
+    peak_detach_controller_init_atfork_once();
+#endif
     peak_detach_controller_init_strict_gate_wait_timeout();
     peak_detach_controller_cache_backend_configuration();
     peak_detach_controller_cache_helper_configuration();
@@ -1146,27 +1211,29 @@ static void __attribute__((noreturn))
 peak_detach_controller_mark_helper_fatal(const char* reason,
                                          PeakDetachStatus status)
 {
-    char message[256];
-    int length;
-
-    length = snprintf(message,
-                      sizeof(message),
-                      "[peak] fatal safe-detach helper failure (%s: %s); terminating to avoid running with unknown stopped-thread state\n",
-                      reason != NULL ? reason : "unknown",
-                      peak_detach_controller_status_string(status));
+    /* Failure can leave a peer parked while it owns libc's stdio or heap
+     * locks. Use a raw, nonblocking diagnostic before exiting the process. */
+    static const char prefix[] = "[peak] fatal safe-detach helper failure (";
+    static const char separator[] = ": ";
+    static const char suffix[] = "); terminating to avoid running with unknown stopped-thread state\n";
+    const char* label = reason != NULL ? reason : "unknown";
+    const char* description = peak_detach_controller_status_string(status);
+    const struct iovec message[] = {
+        { (void*)prefix, sizeof(prefix) - 1 },
+        { (void*)label, strlen(label) },
+        { (void*)separator, sizeof(separator) - 1 },
+        { (void*)description, strlen(description) },
+        { (void*)suffix, sizeof(suffix) - 1 }
+    };
 
     helper_state_fatal = TRUE;
     warned_helper_fatal = TRUE;
-    if (length > 0) {
-        size_t size = (size_t)length;
-        if (size >= sizeof(message)) {
-            size = sizeof(message) - 1;
-        }
-        int flags = fcntl(STDERR_FILENO, F_GETFL);
-        if (flags >= 0) {
-            (void)fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK);
-        }
-        (void)write(STDERR_FILENO, message, size);
+    long flags = peak_exec_raw_syscall6(SYS_fcntl, STDERR_FILENO, F_GETFL, 0, 0, 0, 0);
+    if (flags >= 0 &&
+        peak_exec_raw_syscall6(SYS_fcntl, STDERR_FILENO, F_SETFL,
+                               flags | O_NONBLOCK, 0, 0, 0) >= 0) {
+        (void)peak_exec_raw_syscall6(SYS_writev, STDERR_FILENO,
+            (long)(uintptr_t)message, G_N_ELEMENTS(message), 0, 0, 0);
     }
     _exit(128);
 }
@@ -2001,21 +2068,21 @@ peak_detach_controller_signal_instruction_range_contains(uint64_t address,
 }
 
 static gboolean
-peak_detach_controller_signal_handler_is_installed(void)
+peak_detach_controller_signal_handler_is_installed(int signum,
+                                                   gboolean* protective)
 {
-    int signum = peak_detach_controller_signal_backend_signum_load();
-    if (signum <= 0) {
-        return FALSE;
-    }
-
     struct sigaction current;
     memset(&current, 0, sizeof(current));
     peak_signal_policy_enter_internal();
     int rc = sigaction(signum, NULL, &current);
     peak_signal_policy_leave_internal();
-    return rc == 0 &&
-           (current.sa_flags & SA_SIGINFO) != 0 &&
-           current.sa_sigaction == peak_detach_controller_signal_handler;
+    gboolean installed = rc == 0 &&
+        (current.sa_flags & SA_SIGINFO) != 0 &&
+        current.sa_sigaction == peak_detach_controller_signal_handler;
+    if (protective != NULL)
+        *protective = !installed && rc == 0 &&
+            peak_signal_policy_is_protective_handler(&current);
+    return installed;
 }
 
 static gboolean
@@ -2056,47 +2123,115 @@ peak_detach_controller_signal_tid_is_gone(pid_t tid)
     return syscall(SYS_tgkill, getpid(), tid, 0) != 0 && errno == ESRCH;
 }
 
+/* These procfs reads also run after STOP has parked application threads.
+ * Avoid stdio and directory streams, which can acquire the libc heap lock. */
+static int
+peak_detach_controller_open_proc(const char* path, int flags)
+{
+    int fd;
+    do {
+        fd = (int)peak_exec_raw_syscall6(SYS_openat, AT_FDCWD,
+            (long)(uintptr_t)path, O_RDONLY | O_CLOEXEC | flags, 0, 0, 0);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static long
+peak_detach_controller_read_proc(long syscall_number, int fd, void* buffer, size_t size)
+{
+    long count;
+    do {
+        count = peak_exec_raw_syscall6(syscall_number, fd,
+            (long)(uintptr_t)buffer, size, 0, 0, 0);
+    } while (count < 0 && errno == EINTR);
+    return count;
+}
+
+static int
+peak_detach_controller_parse_blocked_mask(const char* line, size_t length,
+                                          int signum)
+{
+    size_t i = 7; /* Skip "SigBlk:". */
+    while (i < length && (line[i] == ' ' || line[i] == '\t'))
+        i++;
+
+    uint64_t mask = 0;
+    size_t digits = length - i;
+    if (digits == 0 || digits > 16)
+        return -1;
+    for (; i < length; i++) {
+        unsigned char c = line[i];
+        unsigned int digit;
+        if (c >= '0' && c <= '9')
+            digit = c - '0';
+        else if (c >= 'a' && c <= 'f')
+            digit = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F')
+            digit = c - 'A' + 10;
+        else
+            return -1;
+        mask = (mask << 4) | digit;
+    }
+    return (mask & (UINT64_C(1) << (signum - 1))) != 0;
+}
+
 static int
 peak_detach_controller_signal_tid_blocks_reserved_once(pid_t tid)
 {
     int signum = peak_detach_controller_signal_backend_signum_load();
-    if (signum <= 0) {
+    if (signum <= 0 || signum > 64 || tid <= 0)
         return -1;
-    }
 
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/self/task/%ld/status", (long)tid);
-    FILE* fp = fopen(path, "r");
-    if (fp == NULL) {
-        return errno == ENOENT || errno == ESRCH ||
-               peak_detach_controller_signal_tid_is_gone(tid) ? 0 : -1;
-    }
+    /* A Linux TID fits in ten decimal digits. Build the path without stdio
+     * because this function also runs during late thread admission. */
+    char path[sizeof("/proc/self/task/") + 10 + sizeof("/status") - 1] =
+        "/proc/self/task/";
+    char digits[10];
+    size_t count_digits = 0;
+    for (unsigned int value = (unsigned int)tid; value != 0; value /= 10)
+        digits[count_digits++] = '0' + value % 10;
+    char* next = path + sizeof("/proc/self/task/") - 1;
+    while (count_digits != 0)
+        *next++ = digits[--count_digits];
+    memcpy(next, "/status", sizeof("/status"));
+    int fd = peak_detach_controller_open_proc(path, 0);
+    if (fd < 0)
+        return peak_detach_controller_signal_tid_is_gone(tid) ? 0 : -1;
 
-    char line[256];
+    char buffer[1024];
+    char line[64];
+    size_t length = 0;
+    gboolean truncated = FALSE;
     int blocked = -1;
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        if (strncmp(line, "SigBlk:", 7) != 0) {
-            continue;
+    long count;
+    while ((count = peak_detach_controller_read_proc(SYS_read, fd,
+                                                    buffer, sizeof(buffer))) > 0) {
+        const char* cursor = buffer;
+        const char* end = buffer + count;
+        while (cursor < end) {
+            const char* newline = memchr(cursor, '\n', end - cursor);
+            size_t part = (newline != NULL ? newline : end) - cursor;
+            /* Keep only the prefix of unrelated long lines (e.g. Groups). */
+            size_t copied = MIN(part, sizeof(line) - length);
+            memcpy(line + length, cursor, copied);
+            length += copied;
+            truncated |= part != copied;
+            if (newline == NULL)
+                break;
+            if (length >= 7 && memcmp(line, "SigBlk:", 7) == 0) {
+                if (!truncated)
+                    blocked = peak_detach_controller_parse_blocked_mask(line, length, signum);
+                goto done;
+            }
+            length = 0;
+            truncated = FALSE;
+            cursor = newline + 1;
         }
-        char* value = line + 7;
-        while (*value == ' ' || *value == '\t') {
-            value++;
-        }
-        errno = 0;
-        unsigned long long mask = strtoull(value, NULL, 16);
-        if (errno != 0 || signum <= 0 || signum > 64) {
-            blocked = -1;
-        } else {
-            unsigned long long bit =
-                1ull << (unsigned int)(signum - 1);
-            blocked = (mask & bit) != 0 ? 1 : 0;
-        }
-        break;
     }
-    fclose(fp);
-    if (blocked < 0 && peak_detach_controller_signal_tid_is_gone(tid)) {
+done:
+    (void)peak_exec_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (blocked < 0 && peak_detach_controller_signal_tid_is_gone(tid))
         return 0;
-    }
     return blocked;
 }
 
@@ -3012,6 +3147,12 @@ static gboolean
 peak_detach_controller_install_signal_trap_handler(int candidate)
 {
     signal_breakpoint_supported = FALSE;
+    /* A signal migration may refresh the trap mask, but the application
+     * can replace our SIGTRAP handler between mutation transactions. */
+    if (signal_trap_handler_installed &&
+        !peak_detach_controller_signal_trap_handler_is_installed()) {
+        return FALSE;
+    }
     if (!signal_trap_handler_installed) {
         memset(&previous_trap_action, 0, sizeof(previous_trap_action));
         peak_signal_policy_enter_internal();
@@ -3063,28 +3204,22 @@ peak_detach_controller_ensure_signal_backend(PeakDetachStatus* status_out)
         }
         return FALSE;
     }
-    if (reserved_signum != backend_signum) {
-        if (!peak_detach_controller_install_signal_backend_handler(reserved_signum)) {
-            peak_detach_controller_note_failure_detail(
-                "signal-handler-not-installed",
-                0,
-                (uintptr_t)reserved_signum,
-                0);
-            if (status_out != NULL) {
-                *status_out = PEAK_DETACH_STATUS_UNSUPPORTED;
-            }
-            return FALSE;
-        }
+    gboolean protective;
+    gboolean handler_installed =
+        peak_detach_controller_signal_handler_is_installed(reserved_signum, &protective);
+    /* A migration can return to the cached signal number. The protective
+     * handler identifies a PEAK reservation that still needs our handler. */
+    if (protective &&
+        peak_detach_controller_install_signal_backend_handler(reserved_signum)) {
         (void)peak_detach_controller_install_signal_trap_handler(reserved_signum);
         peak_detach_controller_signal_backend_signum_store(reserved_signum);
         backend_signum = reserved_signum;
+        handler_installed =
+            peak_detach_controller_signal_handler_is_installed(reserved_signum, NULL);
     }
-
-    gboolean handler_installed =
-        peak_detach_controller_signal_handler_is_installed();
     int unexpected_deliveries =
         peak_signal_policy_unexpected_delivery_count();
-    if (!handler_installed || unexpected_deliveries != 0) {
+    if (!handler_installed || reserved_signum != backend_signum || unexpected_deliveries != 0) {
         peak_detach_controller_note_failure_detail(
             unexpected_deliveries != 0 ? "signal-unexpected-delivery" :
                                          "signal-handler-not-installed",
@@ -3249,6 +3384,69 @@ peak_detach_controller_signal_admit_thread(pid_t tid,
     }
 }
 
+typedef struct {
+    uint64_t inode;
+    int64_t offset;
+    uint16_t record_length;
+    uint8_t type;
+    char name[];
+} PeakProcDirent;
+
+_Static_assert(offsetof(PeakProcDirent, record_length) == 16 &&
+               offsetof(PeakProcDirent, name) == 19, "Linux getdents64 ABI");
+
+typedef struct {
+    unsigned char buffer[4096];
+    size_t used;
+    size_t next;
+} PeakProcTaskReader;
+
+/* Return 1 for a TID, 0 at end of file, and -1 on malformed input or I/O error. */
+static int
+peak_detach_controller_next_proc_tid(int fd, PeakProcTaskReader* reader, pid_t* tid)
+{
+    for (;;) {
+        if (reader->next == reader->used) {
+            long count = peak_detach_controller_read_proc(SYS_getdents64, fd,
+                reader->buffer, sizeof(reader->buffer));
+            if (count <= 0)
+                return (int)count;
+            reader->next = 0;
+            reader->used = (size_t)count;
+        }
+
+        size_t remaining = reader->used - reader->next;
+        const size_t name_offset = offsetof(PeakProcDirent, name);
+        if (remaining <= name_offset)
+            return -1;
+        const unsigned char* record = reader->buffer + reader->next;
+        uint16_t length;
+        memcpy(&length, record + offsetof(PeakProcDirent, record_length), sizeof(length));
+        if (length <= name_offset || length > remaining)
+            return -1;
+        reader->next += length;
+        const char* name = (const char*)record + name_offset;
+        const char* end = memchr(name, '\0', length - name_offset);
+        if (end == NULL)
+            return -1;
+        if ((end - name == 1 && name[0] == '.') ||
+            (end - name == 2 && name[0] == '.' && name[1] == '.'))
+            continue;
+
+        int value = 0;
+        for (; name < end; name++) {
+            int digit = *name - '0';
+            if (digit < 0 || digit > 9 || value > (INT_MAX - digit) / 10)
+                return -1;
+            value = value * 10 + digit;
+        }
+        if (value == 0)
+            return -1;
+        *tid = (pid_t)value;
+        return 1;
+    }
+}
+
 static gboolean
 peak_detach_controller_signal_verify_no_unheld_threads(pid_t controller_tid,
                                                        int epoch,
@@ -3264,29 +3462,18 @@ peak_detach_controller_signal_verify_no_unheld_threads(pid_t controller_tid,
         pid_t waiting_tid = 0;
         int gate_epoch = atomic_load_explicit(&strict_mutation_thread_gate,
                                               memory_order_acquire);
-        DIR* dir = opendir("/proc/self/task");
-        if (dir == NULL) {
-            if (status_out != NULL) {
+        int fd = peak_detach_controller_open_proc("/proc/self/task", O_DIRECTORY);
+        if (fd < 0) {
+            if (status_out != NULL)
                 *status_out = peak_detach_controller_errno_status();
-            }
             return FALSE;
         }
 
-        for (;;) {
-            errno = 0;
-            struct dirent* entry = readdir(dir);
-            if (entry == NULL) {
-                break;
-            }
-            if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
-                continue;
-            }
-            char* end = NULL;
-            long value = strtol(entry->d_name, &end, 10);
-            if (end == entry->d_name || *end != '\0' || value <= 0) {
-                continue;
-            }
-            pid_t tid = (pid_t)value;
+        PeakProcTaskReader reader;
+        reader.used = reader.next = 0;
+        pid_t tid = 0;
+        int result;
+        while ((result = peak_detach_controller_next_proc_tid(fd, &reader, &tid)) > 0) {
             if (tid == controller_tid) {
                 continue;
             }
@@ -3300,7 +3487,7 @@ peak_detach_controller_signal_verify_no_unheld_threads(pid_t controller_tid,
                     (long)tid,
                     0,
                     (uintptr_t)epoch);
-                closedir(dir);
+                (void)peak_exec_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
                 if (status_out != NULL) {
                     *status_out = PEAK_DETACH_STATUS_CLASSIFY_FAILED;
                 }
@@ -3316,15 +3503,14 @@ peak_detach_controller_signal_verify_no_unheld_threads(pid_t controller_tid,
                                                             epoch,
                                                             deadline,
                                                             status_out)) {
-                closedir(dir);
+                (void)peak_exec_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
                 return FALSE;
             }
             admitted = TRUE;
         }
 
-        gboolean ok = errno == 0;
-        closedir(dir);
-        if (!ok) {
+        (void)peak_exec_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+        if (result < 0) {
             if (status_out != NULL) {
                 *status_out = PEAK_DETACH_STATUS_ERROR;
             }
@@ -5213,6 +5399,9 @@ peak_detach_controller_prepare_hook_mutation_internal(const PeakDetachRequest* r
         peak_detach_controller_unlock_mutation_guard();
         return FALSE;
     }
+    /* A fork child can inherit buffers from an abandoned transaction.
+     * Dispose of them outside atfork and before stopping its own peers. */
+    peak_detach_controller_dispose_held_buffers();
     held_mutation_started_at = 0.0;
 
     if (helper_state_fatal) {
@@ -5506,9 +5695,12 @@ peak_detach_controller_warmup_backend(void)
     if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_SIGNAL) {
         return;
     }
-    if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
-        peak_detach_controller_auto_should_use_signal_backend()) {
-        return;
+    if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO) {
+        peak_detach_controller_lock_mutation_guard();
+        gboolean use_signal = peak_detach_controller_auto_should_use_signal_backend();
+        peak_detach_controller_unlock_mutation_guard();
+        if (use_signal)
+            return;
     }
 
     peak_detach_controller_init_atfork_once();
@@ -5605,9 +5797,6 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
     gboolean attach_only = TRUE;
     gboolean ambiguous_batch = FALSE;
     gboolean creation_gate_active = FALSE;
-    gboolean auto_use_signal_backend =
-        requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
-        peak_detach_controller_auto_should_use_signal_backend();
 
     if (usable_count > PEAK_DETACH_CONTROLLER_MAX_BATCH_REQUESTS) {
         usable_count = PEAK_DETACH_CONTROLLER_MAX_BATCH_REQUESTS;
@@ -5616,28 +5805,31 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
         }
     }
 
+    peak_detach_controller_lock_mutation_guard();
+
+    /* A reentrant request can arrive while the current transaction has
+     * parked peers. Reject it before entering the allocator. */
+    if (held_mutation.active || helper_state_fatal) {
+        if (status_out != NULL)
+            *status_out = PEAK_DETACH_STATUS_ERROR;
+        peak_detach_controller_unlock_mutation_guard();
+        return FALSE;
+    }
+    /* A fork child can inherit buffers from an abandoned transaction.
+     * Dispose of them outside atfork and before stopping its own peers. */
+    peak_detach_controller_dispose_held_buffers();
+    held_mutation_started_at = 0.0;
+
     workspace = calloc(1, sizeof(*workspace) +
                           usable_count * sizeof(*workspace->candidates));
     if (workspace == NULL) {
-        if (status_out != NULL) {
+        if (status_out != NULL)
             *status_out = PEAK_DETACH_STATUS_ERROR;
-        }
+        peak_detach_controller_unlock_mutation_guard();
         return FALSE;
     }
 
     PeakDetachBatchCandidate* candidates = workspace->candidates;
-
-    peak_detach_controller_lock_mutation_guard();
-
-    if (held_mutation.active) {
-        status = PEAK_DETACH_STATUS_ERROR;
-        goto fail_all_locked;
-    }
-    held_mutation_started_at = 0.0;
-    if (helper_state_fatal) {
-        status = PEAK_DETACH_STATUS_ERROR;
-        goto fail_all_locked;
-    }
 
     for (size_t i = 0; i < usable_count; i++) {
         PeakDetachStatus request_status = PEAK_DETACH_STATUS_ERROR;
@@ -5763,6 +5955,10 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
                                                            usable_count);
         goto fail_without_stop_locked;
     }
+
+    gboolean auto_use_signal_backend =
+        requested_backend == PEAK_DETACH_REQUESTED_BACKEND_AUTO &&
+        peak_detach_controller_auto_should_use_signal_backend();
 
     if (requested_backend == PEAK_DETACH_REQUESTED_BACKEND_SIGNAL ||
         auto_use_signal_backend) {
@@ -5990,14 +6186,11 @@ peak_detach_controller_prepare_hook_mutation_batch_internal(
     if (status_out != NULL) {
         *status_out = PEAK_DETACH_STATUS_SAFE;
     }
+    /* The stopped cohort can still own a libc allocator lock. Transfer
+     * ownership of the buffers to the mutation until its release. */
+    held_mutation.patch_snapshot = physical_patch_snapshot;
+    held_mutation.batch_workspace = workspace;
     peak_detach_controller_unlock_mutation_guard();
-#ifdef PEAK_ATTACH_RUNTIME
-    attach_deferred_snapshot = physical_patch_snapshot;
-    attach_deferred_candidates = workspace;
-#else
-    free(physical_patch_snapshot);
-    free(workspace);
-#endif
     return TRUE;
 
 fail_all_locked:
@@ -6308,17 +6501,7 @@ peak_detach_controller_finish_hook_mutation(const PeakDetachRequest* request,
 
         if (!released) {
             peak_detach_controller_note_stop_window_failed();
-            if (!warned_helper_resume_failed) {
-                warned_helper_resume_failed = TRUE;
-                g_printerr("[peak] detach helper failed to resume stopped threads after Gum mutation: %s\n",
-                           peak_detach_controller_status_string(status));
-            }
             peak_detach_controller_mark_helper_fatal("finish", status);
-            if (status_out != NULL) {
-                *status_out = status;
-            }
-            peak_detach_controller_unlock_mutation_guard();
-            return FALSE;
         }
 
         peak_detach_controller_note_stop_window_finished();
@@ -6326,6 +6509,7 @@ peak_detach_controller_finish_hook_mutation(const PeakDetachRequest* request,
 #ifdef PEAK_ATTACH_RUNTIME
         peak_attach_finish_stages(TRUE);
 #endif
+        peak_detach_controller_dispose_held_buffers();
         peak_detach_controller_clear_held_mutation();
         peak_signal_policy_pop_migration_disabled();
     }

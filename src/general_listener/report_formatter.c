@@ -7,9 +7,11 @@
 
 #include "logging.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
@@ -17,6 +19,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -414,7 +417,8 @@ peak_report_formatter_csv_destination(bool rank_local,
         return false;
     }
     *destination = (PeakReportCsvDestination){.dirfd = -1};
-    if (rank_local) {
+    bool fork_child = peak_output_identity_is_fork_child();
+    if (rank_local && !fork_child) {
         bool have_pair = peak_general_listener_mpi_env_rank_size(
             &world_rank,
             &world_size);
@@ -422,27 +426,37 @@ peak_report_formatter_csv_destination(bool rank_local,
             world_rank = -1;
         }
     }
-    if (!peak_output_identity_path(path,
-                                   sizeof(path),
-                                   base,
-                                   template_value,
-                                   ".csv",
-                                   world_rank)) {
-        errno = EINVAL;
-        return false;
-    }
-    if (template_value != NULL && template_value[0] != '\0' &&
-        !peak_output_identity_make_parent(path)) {
-        if (errno == 0) errno = EINVAL;
-        return false;
+    if (fork_child) {
+        if (!peak_output_identity_fork_path(path, sizeof(path)))
+            return false;
+        const char* family = peak_output_identity_fork_directory();
+        if (mkdir(family, 0700) != 0 && errno != EEXIST)
+            return false;
+    } else {
+        if (!peak_output_identity_path(path, sizeof(path), base,
+                                       template_value, ".csv", world_rank)) {
+            errno = EINVAL;
+            return false;
+        }
+        if (template_value != NULL && template_value[0] != '\0' &&
+            !peak_output_identity_make_parent(path)) {
+            if (errno == 0) errno = EINVAL;
+            return false;
+        }
     }
     basename = strrchr(path, '/');
-    directory = basename == NULL ? strdup(".") :
-        strndup(path, (size_t)(basename - path) + 1);
+    directory = fork_child ? strdup(peak_output_identity_fork_directory()) :
+        (basename == NULL ? strdup(".") :
+         strndup(path, (size_t)(basename - path) + 1));
     if (directory == NULL) {
         return false;
     }
-    destination->dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#if defined(__linux__)
+    if (fork_child)
+        flags |= O_NOFOLLOW;
+#endif
+    destination->dirfd = open(directory, flags);
     free(directory);
     if (destination->dirfd < 0) {
         return false;
@@ -461,7 +475,7 @@ peak_report_formatter_csv_destination(bool rank_local,
         errno = ENAMETOOLONG;
         return false;
     }
-    destination->final_name = require_host_suffix ?
+    destination->final_name = require_host_suffix && !fork_child ?
         peak_report_formatter_strict_rank_local_name(path,
                                                      world_rank,
                                                      destination->name_max) :
@@ -611,6 +625,72 @@ peak_report_formatter_has_csv_output(const PeakReportSnapshot* snapshot)
         }
     }
     return false;
+}
+
+static const char*
+peak_report_formatter_fork_report_directory(void)
+{
+    return peak_output_identity_has_fork_children()
+        ? peak_output_identity_fork_directory() : NULL;
+}
+
+static bool
+peak_report_formatter_write_fork_metadata(FILE* csv, const char* name)
+{
+    return peak_report_formatter_write_csv_name(csv, name) &&
+           fputs(",0,0,0,0,0,0,0,0,0,0,0,0,"
+                 "0,0,0,0,0,0,0,0,0,0,0,0,"
+                 "0,0,0,0,0,0,0,0\n", csv) != EOF;
+}
+
+static bool
+peak_report_formatter_list_fork_reports(FILE* csv, const char* directory)
+{
+    char owner[32];
+    const uint64_t owner_started_ns = peak_output_identity_process_started_ns();
+    (void)snprintf(owner, sizeof(owner), "%ld", (long)getpid());
+    DIR* reports = opendir(directory);
+    if (reports == NULL)
+        return true;
+
+    bool success = true;
+    struct dirent* entry;
+    while (success && (entry = readdir(reports)) != NULL) {
+        const char* name = entry->d_name;
+        char parent[11], pid[11], started[21];
+        int length = 0;
+        if (sscanf(name, "fork-%10[0-9]-%10[0-9]-%20[0-9].csv%n",
+                   parent, pid, started, &length) != 3 || length == 0 ||
+            name[length] != '\0' || strcmp(parent, owner) != 0)
+            continue;
+
+        const int parse_saved_errno = errno;
+        errno = 0;
+        const uintmax_t child_started_ns = strtoumax(started, NULL, 10);
+        const bool valid_start = errno == 0 && child_started_ns <= UINT64_MAX;
+        errno = parse_saved_errno;
+        if (!valid_start || child_started_ns < owner_started_ns)
+            continue;
+
+        struct stat info;
+        if (fstatat(dirfd(reports), name, &info, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(info.st_mode))
+            continue;
+
+        if (csv != NULL) {
+            char row[sizeof("PEAK_FORK_CHILD_REPORT=") + PATH_MAX + NAME_MAX + 1];
+            (void)snprintf(row, sizeof(row), "PEAK_FORK_CHILD_REPORT=%s/%s",
+                           directory, name);
+            success = peak_report_formatter_write_fork_metadata(csv, row);
+        } else {
+            peak_log_report("  PID %s (parent PID %s)  %s/%s\n",
+                            pid, parent, directory, name);
+        }
+    }
+    int saved_errno = errno;
+    closedir(reports);
+    errno = saved_errno;
+    return success;
 }
 
 static char*
@@ -796,11 +876,14 @@ peak_report_formatter_write_csv_scoped(const PeakReportSnapshot* snapshot,
     int csv_fd;
     int failure_errno = 0;
     int rank_count;
+    const char* fork_directory;
 
     if (snapshot == NULL) {
         return false;
     }
-    if (!peak_report_formatter_has_csv_output(snapshot)) {
+    fork_directory = peak_report_formatter_fork_report_directory();
+    if (!peak_report_formatter_has_csv_output(snapshot) &&
+        fork_directory == NULL) {
         return true;
     }
 
@@ -958,6 +1041,13 @@ peak_report_formatter_write_csv_scoped(const PeakReportSnapshot* snapshot,
                           "0,0,0,0,%u,0,0,0,0,0,0,0,0,0\n",
                           snapshot->degraded_mask) >= 0;
     }
+    if (success && fork_directory != NULL) {
+        char row_name[sizeof("PEAK_FORK_REPORT_DIRECTORY=") + PATH_MAX];
+        (void)snprintf(row_name, sizeof(row_name),
+                       "PEAK_FORK_REPORT_DIRECTORY=%s", fork_directory);
+        success = peak_report_formatter_write_fork_metadata(csv, row_name) &&
+                  peak_report_formatter_list_fork_reports(csv, fork_directory);
+    }
     if (!success || ferror(csv)) {
         success = false;
         failure_errno = errno;
@@ -1080,13 +1170,16 @@ peak_report_formatter_write_text(
     char row_separator[PEAK_TEXT_REPORT_ROW_WIDTH + 1];
     char report_separator[PEAK_TEXT_REPORT_ROW_WIDTH + 1];
     int rank_count;
+    const char* fork_directory;
 
     if (snapshot == NULL || options == NULL) {
         return false;
     }
     overhead = &snapshot->overhead;
     summary = peak_report_formatter_summarize(snapshot);
-    if (!summary.have_output || !options->print_text) {
+    fork_directory = peak_report_formatter_fork_report_directory();
+    if ((!summary.have_output && fork_directory == NULL) ||
+        !options->print_text) {
         return true;
     }
 
@@ -1120,6 +1213,10 @@ peak_report_formatter_write_text(
         peak_log_report("Report scope: aggregate (%d MPI ranks)\n", rank_count);
     } else {
         peak_log_report("Report scope: local (1 process)\n");
+    }
+    if (fork_directory != NULL) {
+        peak_log_report("Fork child reports: %s\n", fork_directory);
+        (void)peak_report_formatter_list_fork_reports(NULL, fork_directory);
     }
     peak_log_report("Instrumented targets: %zu\n",
                     summary.instrumented_targets);

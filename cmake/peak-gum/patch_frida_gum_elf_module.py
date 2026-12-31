@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 import struct
@@ -178,6 +179,58 @@ def route_redirect_resolver_through_overlay(
 
     replace_archive_member(ar, library, extracted)
     print(f"patched {object_name}: routed exact-entry attach resolver dispatch")
+
+
+def expose_fork_allocator_state(library, members, ar, nm, objcopy, work_dir, machine):
+    # The fork handler uses the lock layouts of these exact devkit objects.
+    mspace_fingerprints = {
+        62: "628cddec21443edbc9fb396114536407be962372e8cd385a35da106eb772b0ba",
+        183: "18f7529efcda313b2dc003a437e9d1f116ce1883b70fea2f87702064b36b1c85",
+    }
+    slice_fingerprints = {
+        62: "d4378aa00366da0be238b833916bf87b65d219a6f8433f59fd705e36244571f5",
+        183: "530ed5b8f0a86fe7351ffbf50b1dbee98c0a96b53b0b9470e852eaf723312de2",
+    }
+    slice_init_mutex_names = {62: "init_mutex.13644", 183: "init_mutex.15064"}
+    expose_fork_state(library, members, ar, nm, objcopy, work_dir,
+                      "gummemory.c.o", {
+                          "gum_mspace_main": "peak_gum_mspace_main",
+                          "gum_mspace_internal": "peak_gum_mspace_internal",
+                      }, mspace_fingerprints)
+    expose_fork_state(library, members, ar, nm, objcopy, work_dir,
+                      "gthread.c.o", {
+                          "g__g_thread_gc_lock": "peak_g__g_thread_gc_lock",
+                          "g_thread_gc_pending": "peak_g_thread_gc_pending",
+                      })
+    expose_fork_state(library, members, ar, nm, objcopy, work_dir,
+                      "gslice.c.o", {
+                          "allocator": "peak_allocator",
+                          slice_init_mutex_names[machine]: "peak_gslice_init_mutex",
+                      }, slice_fingerprints)
+
+
+def expose_fork_state(library, members, ar, nm, objcopy, work_dir, name, symbols, fingerprints=None):
+    obj = work_dir / name
+    if members.count(name) != 1 or run(
+            [ar, "x", str(library), name], cwd=work_dir).returncode != 0:
+        fail(f"could not extract unique {name} from {library}")
+
+    kinds = symbol_kinds(nm, obj)
+    if all(("B", exported) in kinds for exported in symbols.values()):
+        # This invocation already processed the pinned member.
+        return
+    if fingerprints and fingerprints.get(elf_machine(obj)) != hashlib.sha256(obj.read_bytes()).hexdigest():
+        fail(f"unsupported Gum allocator layout in {obj}")
+    if not all(("b", original) in kinds for original in symbols):
+        fail(f"missing Gum fork state in {obj}")
+    for original, exported in symbols.items():
+        result = run([objcopy, "--redefine-sym", f"{original}={exported}", str(obj)])
+        if result.returncode != 0:
+            fail(f"could not rename {original} in {obj}: {result.stderr}")
+    result = run([objcopy, *(f"--globalize-symbol={exported}" for exported in symbols.values()), str(obj)])
+    if result.returncode != 0:
+        fail(f"could not expose Gum fork state in {obj}: {result.stderr}")
+    replace_archive_member(ar, library, obj)
 
 
 def route_invocation_dispatch_through_overlay(
@@ -1370,6 +1423,10 @@ def main() -> int:
         args.objcopy,
         work_dir,
     )
+
+    if machine in (62, 183):
+        expose_fork_allocator_state(library, members, args.ar, args.nm,
+                                    args.objcopy, work_dir, machine)
 
     if machine == 62:
         route_x86_unwind_metadata(library,members,args.ar,args.nm,args.objcopy,work_dir)

@@ -476,7 +476,8 @@ int main(void) {
                               if symbol.split('!', 1)[1] in selected_names}
             assert {symbol.split('!', 1)[1] for symbol in thread_symbols} == selected_names
             thread_targets = root/'thread-targets.txt'
-            thread_targets.write_text('\n'.join(sorted(thread_symbols))+'\n')
+            # PEAK calls clock_gettime before publishing a new thread slot.
+            thread_targets.write_text('\n'.join(sorted(thread_symbols | {'clock_gettime'}))+'\n')
             thread_env = env.copy()
             thread_env['PEAK_TARGET_FILE'] = str(thread_targets)
             report = run([threaded], env=thread_env, combined=True)

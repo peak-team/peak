@@ -23,6 +23,14 @@
 #endif
 
 #include "general_listener.h"
+#include "internal/general_listener/fork_profile.h"
+#ifdef PEAK_HAVE_FORK_PROFILE
+#include "internal/exec_raw_syscall.h"
+#include <fcntl.h>
+#include <unistd.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include "detach_controller.h"
 #include "exec_interceptor.h"
 #include "internal/exec_interceptor_internal.h"
@@ -1302,6 +1310,51 @@ peak_attach_capture_cpu_startup(void)
 }
 #endif
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+static void peak_fork_profile_child(void);
+static void peak_fork_profile_early_child(void);
+static pid_t profile_pid;
+#endif
+
+static void
+peak_start_heartbeat(void)
+{
+    pthread_mutex_lock(&heartbeat_mutex);
+    atomic_store(&heartbeat_running, true);
+    pthread_mutex_unlock(&heartbeat_mutex);
+    int heartbeat_create_result;
+#ifdef PEAK_ENABLE_TEST_HOOKS
+    if (atomic_exchange_explicit(&peak_test_fail_heartbeat_create,
+                                 0,
+                                 memory_order_acq_rel) != 0 ||
+        (getenv("PEAK_TEST_FAIL_HEARTBEAT_CREATE") != NULL &&
+         getenv("PEAK_TEST_FAIL_HEARTBEAT_CREATE")[0] != '\0')) {
+        heartbeat_create_result = EAGAIN;
+    } else
+#endif
+    {
+        heartbeat_create_result = pthread_listener_create_helper(
+            &heartbeat_thread, peak_heartbeat_monitor, args);
+    }
+    if (heartbeat_create_result != 0) {
+        peak_report_snapshot_note_degraded(
+            PEAK_PROFILER_DEGRADED_HEARTBEAT,
+            "heartbeat thread creation failed");
+        g_free(args);
+        args = NULL;
+        g_free(heartbeat_overhead);
+        heartbeat_overhead = NULL;
+        heartbeat_time = 0;
+        pthread_mutex_lock(&heartbeat_mutex);
+        atomic_store(&heartbeat_running, false);
+        pthread_mutex_unlock(&heartbeat_mutex);
+    } else {
+        atomic_store_explicit(&peak_heartbeat_started,
+                              1,
+                              memory_order_release);
+    }
+}
+
 static void
 peak_activate_runtime(void)
 {
@@ -1361,6 +1414,14 @@ peak_activate_runtime(void)
         peak_runtime_activation_publish(PEAK_RUNTIME_ACTIVATION_REJECTED);
         return;
     }
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* Use the embedded Gum heap for GLib slices too. A thread creating its
+     * first Gum context after fork cannot use a magazine cache locked by
+     * a vanished thread. This only configures the devkit's private GLib. */
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    g_slice_set_config(G_SLICE_CONFIG_ALWAYS_MALLOC, TRUE);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+#endif
     gum_init_embedded();
 #endif
 
@@ -1570,47 +1631,16 @@ peak_activate_runtime(void)
         peak_report_capability_note_active(PEAK_CAPABILITY_DYNAMIC_DSO);
     }
 #endif
-    if (peak_requested_work.cpu && strict_mutation_active &&
-        heartbeat_time != 0) {
-        pthread_mutex_lock(&heartbeat_mutex);
-        atomic_store(&heartbeat_running, true);
-        pthread_mutex_unlock(&heartbeat_mutex);
-        int heartbeat_create_result;
-#ifdef PEAK_ENABLE_TEST_HOOKS
-        if (atomic_exchange_explicit(&peak_test_fail_heartbeat_create,
-                                     0,
-                                     memory_order_acq_rel) != 0 ||
-            (getenv("PEAK_TEST_FAIL_HEARTBEAT_CREATE") != NULL &&
-             getenv("PEAK_TEST_FAIL_HEARTBEAT_CREATE")[0] != '\0')) {
-            heartbeat_create_result = EAGAIN;
-        } else
-#endif
-        {
-            pthread_listener_mark_next_created_thread_helper();
-            heartbeat_create_result = pthread_create(&heartbeat_thread,
-                                                      NULL,
-                                                      peak_heartbeat_monitor,
-                                                      args);
-        }
-        if (heartbeat_create_result != 0) {
-            peak_report_snapshot_note_degraded(
-                PEAK_PROFILER_DEGRADED_HEARTBEAT,
-                "heartbeat thread creation failed");
-            g_free(args);
-            args = NULL;
-            g_free(heartbeat_overhead);
-            heartbeat_overhead = NULL;
-            heartbeat_time = 0;
-            pthread_mutex_lock(&heartbeat_mutex);
-            atomic_store(&heartbeat_running, false);
-            pthread_mutex_unlock(&heartbeat_mutex);
-        } else {
-            atomic_store_explicit(&peak_heartbeat_started,
-                                  1,
-                                  memory_order_release);
-        }
-    }
+    if (peak_requested_work.cpu && strict_mutation_active && heartbeat_time != 0)
+        peak_start_heartbeat();
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (peak_requested_work.cpu) {
+        profile_pid = atomic_load(&peak_runtime_owner_pid);
+        if (pthread_atfork(NULL, NULL, peak_fork_profile_child) != 0)
+            peak_log_warn("[peak] could not register fork child startup\n");
+    }
+#endif
     atomic_store_explicit(&peak_runtime_active, 1, memory_order_release);
     peak_runtime_activation_publish(PEAK_RUNTIME_ACTIVATION_ACTIVE);
 }
@@ -1906,8 +1936,16 @@ peak_mpi_runtime_allows_collectives(void)
 #endif
 
 static void
-peak_fini_impl(void)
+peak_fini_impl(bool on_controller_thread)
 {
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* Finalization has claimed peak_fini_state. Wait for any fork snapshot
+     * admitted before that claim before releasing its runtime resources. */
+    if (peak_requested_work.cpu) {
+        peak_general_listener_controller_lock();
+        peak_general_listener_controller_unlock();
+    }
+#endif
     double peak_runtime_start_time = peak_main_time;
 
 #if defined(HAVE_MPI) && !defined(PEAK_ATTACH_RUNTIME)
@@ -1941,7 +1979,8 @@ peak_fini_impl(void)
     gum_interceptor_peak_quiesce_deferred_module_sync();
 #endif
 
-    peak_general_listener_controller_stop();
+    if (!on_controller_thread)
+        peak_general_listener_controller_stop();
     if (peak_runtime_start_time > 0.0) {
         peak_main_time = peak_second() - peak_runtime_start_time;
     }
@@ -1950,6 +1989,15 @@ peak_fini_impl(void)
         g_free(heartbeat_overhead);
         heartbeat_overhead = NULL;
     }
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* A forked worker has its own CPU profile, but cannot finalize the
+     * parent's MPI communicator, module loader or other process services. */
+    if (peak_output_identity_is_fork_child()) {
+        peak_general_listener_suspend_callbacks();
+        peak_general_listener_print_fork_child();
+        return;
+    }
+#endif
     if (peak_requested_work.jit) {
         peak_jit_provider_disable();
     }
@@ -2413,7 +2461,7 @@ void peak_fini()
             peak_fini_cancellation_restore(saved_cancel_state);
             return;
         }
-        peak_fini_impl();
+        peak_fini_impl(false);
         peak_fini_publish_done();
         peak_fini_cancellation_restore(saved_cancel_state);
         return;
@@ -2502,6 +2550,9 @@ peak_should_wrap_main(int argc, char** argv)
 
 /* Original function pointer for exit(). */
 static void (*original_exit)(int) = NULL;
+#ifdef PEAK_HAVE_FORK_PROFILE
+static void (*original_immediate_exit)(int);
+#endif
 static _Atomic int peak_exit_interposer_unavailable = 0;
 
 static void
@@ -2597,6 +2648,333 @@ exit(int status)
     __builtin_unreachable();
 }
 
+#ifdef PEAK_HAVE_FORK_PROFILE
+static bool fork_has_detached_targets;
+static _Atomic bool fork_child_started;
+static _Atomic bool fork_child_watch_thread_exit;
+enum {
+    PEAK_CHILD_EXIT_IDLE,
+    PEAK_CHILD_EXIT_REPORT_DONE,
+    PEAK_CHILD_EXIT_REPORT_REQUESTED,
+};
+static _Atomic int peak_child_exit_report;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && sizeof(_Atomic int) == 4 &&
+               _Alignof(_Atomic int) >= 4,
+               "immediate exit reporting requires an always lock-free futex word");
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2,
+               "immediate exit reporting requires lock-free child startup state");
+
+static void
+peak_fork_request_immediate_exit_report(void)
+{
+    if (!atomic_load_explicit(&fork_child_started, memory_order_acquire) ||
+        profile_pid != (pid_t)peak_exec_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0) ||
+        pthread_listener_current_thread_excluded() ||
+        atomic_load_explicit(&peak_fini_state, memory_order_acquire) != PEAK_FINI_NOT_STARTED)
+        return;
+
+    /* A signal may have interrupted a lock owner. Leave that state alone
+     * and bound the reporting attempt even if the controller is stuck. */
+    const struct timespec timeout = { .tv_nsec = 100000000L };
+    int expected = PEAK_CHILD_EXIT_IDLE;
+    if (!atomic_compare_exchange_strong_explicit(
+            &peak_child_exit_report, &expected, PEAK_CHILD_EXIT_REPORT_REQUESTED,
+            memory_order_release, memory_order_relaxed))
+        return;
+    peak_general_listener_controller_wake();
+
+    (void)peak_exec_raw_syscall6(
+        SYS_futex, (long)&peak_child_exit_report,
+        FUTEX_WAIT_PRIVATE, PEAK_CHILD_EXIT_REPORT_REQUESTED,
+        (long)&timeout, 0, 0);
+}
+
+/* Immediate exit may be called by an application signal handler. */
+PEAK_API void
+_exit(int status)
+{
+    peak_fork_request_immediate_exit_report();
+    if (original_immediate_exit != NULL)
+        original_immediate_exit(status);
+    for (;;)
+        peak_exec_raw_syscall6(SYS_exit_group, status, 0, 0, 0, 0, 0);
+}
+
+PEAK_API void
+_Exit(int status)
+{
+    _exit(status);
+}
+
+static void
+peak_fork_profile_early_child(void)
+{
+    int saved_errno = errno;
+    pid_t parent = profile_pid;
+    profile_pid = (pid_t)peak_exec_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    fork_child_started = false;
+    atomic_store(&fork_child_watch_thread_exit, false);
+    atomic_store(&peak_child_exit_report, PEAK_CHILD_EXIT_IDLE);
+    atomic_store(&peak_heartbeat_started, 0);
+    atomic_store(&peak_fini_state, PEAK_FINI_NOT_STARTED);
+    double parent_start = peak_main_time;
+    peak_main_time = peak_second();
+    peak_output_identity_after_fork(parent, profile_pid, (uint64_t)(peak_main_time * 1e9));
+#ifdef HAVE_MPI
+    found_MPI = 0;
+#endif
+    if (pthread_listener_after_fork()) {
+        fork_has_detached_targets = peak_general_listener_after_fork(peak_main_time - parent_start);
+        peak_general_listener_note_runtime_start(peak_main_time);
+    } else {
+        profile_pid = 0;
+        peak_general_listener_suspend_callbacks();
+        atomic_store(&peak_runtime_active, 0);
+    }
+    errno = saved_errno;
+}
+
+/* Run after the inherited Gum and controller callbacks have finished.
+ * No child checks are needed on the target entry path. */
+static void
+peak_fork_profile_child(void)
+{
+    if (fork_child_started || !peak_output_identity_is_fork_child() ||
+        profile_pid != (pid_t)peak_exec_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0))
+        return;
+    int saved_errno = errno;
+    peak_general_listener_child_trace();
+    gboolean controller_started = peak_general_listener_controller_start();
+    if (fork_has_detached_targets &&
+        (!controller_started || !peak_general_listener_controller_drain(1000)))
+        peak_log_warn("[peak] child started with pending target reattach requests\n");
+    if (controller_started && args != NULL && heartbeat_time != 0)
+        peak_start_heartbeat();
+    fork_child_started = true;
+    errno = saved_errno;
+}
+
+bool
+peak_fork_report_immediate_exit(void)
+{
+    if (atomic_load_explicit(&peak_child_exit_report, memory_order_acquire) !=
+        PEAK_CHILD_EXIT_REPORT_REQUESTED)
+        return false;
+    int expected = PEAK_FINI_NOT_STARTED;
+    if (atomic_compare_exchange_strong(&peak_fini_state, &expected, PEAK_FINI_IN_PROGRESS)) {
+        peak_fini_impl(true);
+        atomic_store(&peak_fini_state, PEAK_FINI_DONE);
+    }
+
+    atomic_store_explicit(&peak_child_exit_report, PEAK_CHILD_EXIT_REPORT_DONE,
+                          memory_order_release);
+    (void)peak_exec_raw_syscall6(SYS_futex, (long)&peak_child_exit_report,
+                                 FUTEX_WAKE_PRIVATE, INT_MAX, 0, 0, 0);
+    return true;
+}
+
+void
+peak_fork_watch_thread_exit(void)
+{
+    atomic_store_explicit(&fork_child_watch_thread_exit, true, memory_order_relaxed);
+}
+
+/* Linux keeps the thread-group leader as a zombie after pthread_exit().
+ * The thread count includes that leader until the remaining threads exit. */
+static int
+peak_fork_application_threads_exited(void)
+{
+    int fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    char record[1024];
+    ssize_t length;
+    do {
+        length = read(fd, record, sizeof(record) - 1);
+    } while (length < 0 && errno == EINTR);
+    close(fd);
+    if (length <= 0)
+        return -1;
+    record[length] = '\0';
+
+    /* comm (field 2) can contain spaces and parentheses. */
+    const char* state = strrchr(record, ')');
+    if (state == NULL || state[1] != ' ' || state[2] == '\0' || state[3] != ' ')
+        return -1;
+    state += 2;
+    if (*state != 'Z' && *state != 'X')
+        return 0;
+    const char* count = state;
+    for (unsigned int field = 3; field < 20; ++field) {
+        count = strchr(count, ' ');
+        if (count == NULL)
+            return -1;
+        ++count;
+    }
+    char* end;
+    unsigned long threads = strtoul(count, &end, 10);
+    if (end == count || *end != ' ')
+        return -1;
+    const unsigned long helpers = 1 +
+        atomic_load_explicit(&peak_heartbeat_started, memory_order_acquire);
+    return threads == helpers + 1;
+}
+
+bool
+peak_fork_report_after_thread_exit(void)
+{
+    if (!atomic_load_explicit(&fork_child_watch_thread_exit, memory_order_relaxed) ||
+        !atomic_load_explicit(&fork_child_started, memory_order_acquire))
+        return false;
+    int exited = peak_fork_application_threads_exited();
+    if (exited == 0)
+        return false;
+
+    int expected = PEAK_FINI_NOT_STARTED;
+    if (atomic_compare_exchange_strong(&peak_fini_state, &expected, PEAK_FINI_IN_PROGRESS)) {
+        /* If procfs became unavailable, stop the helpers so they cannot
+         * keep the process alive. */
+        peak_fini_impl(true);
+        atomic_store(&peak_fini_state, PEAK_FINI_DONE);
+    }
+    return true;
+}
+
+__attribute__((destructor)) static void
+peak_fork_profile_finish(void)
+{
+    if (!peak_output_identity_is_fork_child() ||
+        profile_pid != (pid_t)peak_exec_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0))
+        return;
+    int expected = PEAK_FINI_NOT_STARTED;
+    if (!atomic_compare_exchange_strong(&peak_fini_state, &expected, PEAK_FINI_IN_PROGRESS))
+        return;
+    if (fork_child_started)
+        peak_fini_impl(false);
+    atomic_store(&peak_fini_state, PEAK_FINI_DONE);
+}
+#endif
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+/* Register before forwarding the first application handler. Prepare runs
+ * in reverse registration order, so Gum takes its locks after that handler. */
+typedef void (*PeakAtforkCallback)(void);
+typedef int (*PeakRegisterAtfork)(PeakAtforkCallback, PeakAtforkCallback,
+                                   PeakAtforkCallback, void*);
+extern void *__dso_handle;
+
+static pthread_once_t peak_preload_atfork_once = PTHREAD_ONCE_INIT;
+static PeakRegisterAtfork peak_real_register_atfork;
+static int peak_preload_atfork_result = ENOSYS;
+static void peak_preload_register_atfork_once(void);
+static _Atomic(PeakAtforkCallback) peak_gum_atfork_prepare;
+static PeakAtforkCallback peak_gum_atfork_parent;
+static PeakAtforkCallback peak_gum_atfork_child;
+
+static _Atomic(PeakAtforkCallback) controller_prepare;
+static PeakAtforkCallback controller_parent, controller_child;
+static _Thread_local bool fork_controller_locked;
+static _Thread_local bool fork_listener_locked;
+
+__attribute__((visibility("hidden"))) void
+peak_register_controller_fork(PeakAtforkCallback prepare, PeakAtforkCallback parent,
+                              PeakAtforkCallback child)
+{
+    pthread_once(&peak_preload_atfork_once, peak_preload_register_atfork_once);
+    controller_parent = parent;
+    controller_child = child;
+    atomic_store_explicit(&controller_prepare, prepare, memory_order_release);
+}
+
+static void
+peak_preload_prepare_fork(void)
+{
+    PeakAtforkCallback prepare =
+        atomic_load_explicit(&peak_gum_atfork_prepare, memory_order_acquire);
+    fork_listener_locked = atomic_load_explicit(&peak_runtime_active, memory_order_acquire) &&
+        peak_requested_work.cpu && !pthread_listener_current_thread_excluded() &&
+        atomic_load(&peak_fini_state) == PEAK_FINI_NOT_STARTED;
+    if (fork_listener_locked) {
+        fork_listener_locked = peak_general_listener_prepare_fork();
+        if (fork_listener_locked && atomic_load(&peak_fini_state) != PEAK_FINI_NOT_STARTED) {
+            peak_general_listener_parent_after_fork();
+            fork_listener_locked = false;
+        }
+    }
+    PeakAtforkCallback controller =
+        atomic_load_explicit(&controller_prepare, memory_order_acquire);
+    fork_controller_locked = controller != NULL;
+    if (controller != NULL)
+        controller();
+    if (prepare != NULL)
+        prepare();
+}
+
+static void
+peak_preload_parent_after_fork(void)
+{
+    if (atomic_load_explicit(&peak_gum_atfork_prepare, memory_order_acquire) != NULL)
+        peak_gum_atfork_parent();
+    if (fork_controller_locked)
+        controller_parent();
+    if (fork_listener_locked) {
+        peak_output_identity_note_fork_parent();
+        peak_general_listener_parent_after_fork();
+        fork_listener_locked = false;
+    }
+}
+
+static void
+peak_preload_child_after_fork(void)
+{
+    /* Switch inherited malloc hooks to forwarding before child callbacks
+     * or runtime setup can touch the parent's shared event mapping. */
+    malloc_interceptor_child_forward_only();
+    if (atomic_load_explicit(&peak_gum_atfork_prepare, memory_order_acquire) != NULL) {
+        peak_gum_atfork_child();
+    }
+    if (fork_controller_locked)
+        controller_child();
+    if (fork_listener_locked) {
+        peak_fork_profile_early_child();
+        fork_listener_locked = false;
+    }
+}
+
+static void
+peak_preload_register_atfork_once(void)
+{
+    peak_real_register_atfork = (PeakRegisterAtfork)dlsym(RTLD_NEXT, "__register_atfork");
+    if (peak_real_register_atfork != NULL)
+        peak_preload_atfork_result = peak_real_register_atfork(
+            peak_preload_prepare_fork, peak_preload_parent_after_fork,
+            peak_preload_child_after_fork, __dso_handle);
+}
+
+PEAK_API int
+__register_atfork(PeakAtforkCallback prepare, PeakAtforkCallback parent,
+                  PeakAtforkCallback child, void* dso_handle)
+{
+    pthread_once(&peak_preload_atfork_once, peak_preload_register_atfork_once);
+    if (peak_real_register_atfork == NULL)
+        return ENOSYS;
+    return peak_real_register_atfork(prepare, parent, child, dso_handle);
+}
+
+__attribute__((visibility("hidden"))) int
+peak_gum_register_preload_atfork(PeakAtforkCallback prepare, PeakAtforkCallback parent,
+                                PeakAtforkCallback child)
+{
+    pthread_once(&peak_preload_atfork_once, peak_preload_register_atfork_once);
+    if (peak_preload_atfork_result == 0) {
+        peak_gum_atfork_parent = parent;
+        peak_gum_atfork_child = child;
+        atomic_store_explicit(&peak_gum_atfork_prepare, prepare, memory_order_release);
+    }
+    return peak_preload_atfork_result;
+}
+#endif
+
 static int main_wrapper(int argc, char** argv, char** envp) {
     /* Initialize PEAK immediately before the application main(). */
     peak_init();
@@ -2629,6 +3007,9 @@ int __libc_start_main(main_fn main, int argc, char** argv,
         }
     }
     peak_resolve_real_exit();
+#ifdef PEAK_HAVE_FORK_PROFILE
+    original_immediate_exit = (void (*)(int))dlsym(RTLD_NEXT, "_exit");
+#endif
 
     /* Retain the application entry point for main_wrapper(). */
     real_main = main;

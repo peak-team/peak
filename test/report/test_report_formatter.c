@@ -1176,6 +1176,45 @@ check_output_identity_metadata(void)
     assert(unsetenv("PMIX_RANK") == 0);
 }
 
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+static void
+check_fork_report_start_time(const char* csv_path, uint64_t parent_start)
+{
+    const char* directory = peak_output_identity_fork_directory();
+    const uint64_t starts[] = {parent_start - 1, parent_start, parent_start + 1};
+    char paths[3][PATH_MAX];
+    PeakReportSnapshot* snapshot = create_fixture("fork-parent");
+
+    assert(directory != NULL);
+    assert(mkdir(directory, 0700) == 0);
+    peak_output_identity_note_fork_parent();
+    for (size_t i = 0; i < 3; i++) {
+        const int length = snprintf(paths[i], sizeof(paths[i]),
+                                    "%s/fork-%ld-123-%llu.csv",
+                                    directory, (long)getpid(),
+                                    (unsigned long long)starts[i]);
+        assert(length > 0 && (size_t)length < sizeof(paths[i]));
+        FILE* child = fopen(paths[i], "w");
+        assert(child != NULL);
+        assert(fclose(child) == 0);
+    }
+
+    peak_report_snapshot_prepare_for_render(snapshot);
+    assert(peak_report_formatter_write_csv(snapshot));
+    char* contents = read_file(csv_path);
+    assert(strstr(contents, paths[0]) == NULL);
+    assert(strstr(contents, paths[1]) != NULL);
+    assert(strstr(contents, paths[2]) != NULL);
+    free(contents);
+
+    assert(unlink(csv_path) == 0);
+    for (size_t i = 0; i < 3; i++)
+        assert(unlink(paths[i]) == 0);
+    assert(rmdir(directory) == 0);
+    peak_report_snapshot_destroy(snapshot);
+}
+#endif
+
 int
 main(void)
 {
@@ -1184,8 +1223,6 @@ main(void)
     char csv_path[768];
 
     assert(mkdtemp(temp_directory) != NULL);
-    check_output_identity_metadata();
-    clear_launcher_environment();
     assert(snprintf(stats_base,
                     sizeof(stats_base),
                     "%s/stats",
@@ -1198,6 +1235,8 @@ main(void)
     assert(setenv("PEAK_STATSLOG_PATH", stats_base, 1) == 0);
     assert(setenv("PEAK_STATSLOG_TEMPLATE", csv_path, 1) == 0);
 
+    check_output_identity_metadata();
+    clear_launcher_environment();
     check_csv_golden(csv_path);
     check_csv_transition_history(csv_path);
     check_csv_quoted_name(csv_path);
@@ -1218,6 +1257,19 @@ main(void)
     check_strict_rank_local_bounded_names();
     check_near_path_max_destination(temp_directory);
 
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+    assert(setenv("PEAK_STATSLOG_TEMPLATE", csv_path, 1) == 0);
+    uint64_t root_start = peak_output_identity_process_started_ns();
+    assert(root_start > 0);
+    check_fork_report_start_time(csv_path, root_start);
+
+    /* Simulate a nested parent whose PID was previously used in this session. */
+    const uint64_t nested_start = 100;
+    char nested_csv_path[PATH_MAX];
+    peak_output_identity_after_fork(getppid(), getpid(), nested_start);
+    assert(peak_output_identity_fork_path(nested_csv_path, sizeof(nested_csv_path)));
+    check_fork_report_start_time(nested_csv_path, nested_start);
+#endif
     assert(unsetenv("PEAK_STATSLOG_PATH") == 0);
     assert(unsetenv("PEAK_STATSLOG_TEMPLATE") == 0);
     assert(rmdir(temp_directory) == 0);

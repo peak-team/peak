@@ -557,6 +557,12 @@ gum_interceptor_peak_begin_module_mutation(void)
     pthread_mutex_lock(&peak_gum_module_sync_mutation_gate);
 }
 
+gboolean
+gum_interceptor_peak_try_begin_module_mutation(void)
+{
+    return pthread_mutex_trylock(&peak_gum_module_sync_mutation_gate) == 0;
+}
+
 void
 gum_interceptor_peak_end_module_mutation(void)
 {
@@ -571,11 +577,11 @@ peak_gum_module_sync_atfork_child(void)
     /*
      * Never wait in an atfork prepare handler: fork may run from a DSO
      * constructor while its thread owns the loader lock, and the sync worker
-     * may be waiting for that same lock.  The child cannot safely use or tear
-     * down Gum because any of its private locks may have been owned by a
-     * vanished thread at the snapshot.  Fail closed and let process exit
-     * reclaim the inherited mappings.
+     * may be waiting for that same lock.
+     * The parent worker is gone. Leave module discovery inactive and give
+     * the child's CPU controller an independent mutation gate.
      */
+    peak_gum_module_sync_mutation_gate = (pthread_mutex_t) PTHREAD_MUTEX_INITIALIZER;
     __atomic_store_n(&peak_gum_module_sync_forked_child,
                      1,
                      __ATOMIC_RELEASE);
@@ -1054,6 +1060,25 @@ peak_gum_get_interceptor_thread_context(void);
 
 #if defined(__linux__)
 G_GNUC_INTERNAL extern GumTlsKey peak_gum_interceptor_guard_key;
+
+#if !defined(PEAK_GUM_DYNAMIC_TLS) && defined(__GLIBC__)
+G_GNUC_INTERNAL extern GPrivate peak_gum_interceptor_context_private;
+
+G_GNUC_INTERNAL void
+peak_gum_clear_reused_child_thread_context(void)
+{
+    /* glibc can recycle a vanished thread's stack during fork while its
+     * pthread-key destructor sweep is in progress. Only a new child thread
+     * may discard these keys. In the pinned Gum devkit GPrivate.p points to
+     * a pthread_key_t. Clear the value directly so GLib does not enqueue or
+     * destroy a context owned by the vanished thread. */
+    const pthread_key_t * context_key =
+        g_atomic_pointer_get(&peak_gum_interceptor_context_private.p);
+    if (context_key != NULL)
+        (void)pthread_setspecific(*context_key, NULL);
+    gum_tls_key_set_value(peak_gum_interceptor_guard_key, NULL);
+}
+#endif
 
 #ifdef PEAK_GUM_DYNAMIC_TLS
 G_GNUC_INTERNAL gboolean
@@ -1721,6 +1746,117 @@ guint gum_interceptor_peak_unwind_frame_api_version(void) { return GUM_PEAK_UNWI
 
 static guintptr peak_invoke_normalize_address(guintptr pc);
 
+#if defined(__x86_64__) || !defined(PEAK_GUM_DYNAMIC_TLS)
+static _Thread_local guint peak_uw_internal PEAK_GUM_TLS_MODEL;
+#else
+static const guint peak_uw_internal;
+#endif
+
+#ifndef PEAK_GUM_DYNAMIC_TLS
+/* Share the existing unwind TLS read. The high bit marks the atfork
+ * window in which even the generic Gum entry would acquire a held lock. */
+#define PEAK_GUM_FORK_GUARD (1u << 31)
+
+/* A replace-fast hook can enter PEAK without Gum invocation dispatch. */
+G_GNUC_INTERNAL gboolean
+peak_gum_fork_guard_active(void)
+{
+    return (peak_uw_internal & PEAK_GUM_FORK_GUARD) != 0;
+}
+
+extern int peak_gum_register_preload_atfork(void (*)(void), void (*)(void), void (*)(void))
+    __attribute__((weak, visibility("hidden")));
+
+static int
+peak_gum_register_fork_callbacks(void (*prepare)(void), void (*parent)(void),
+                                void (*child)(void))
+{
+    if (peak_gum_register_preload_atfork != NULL)
+        return peak_gum_register_preload_atfork(prepare, parent, child);
+    return pthread_atfork(prepare, parent, child);
+}
+
+G_GNUC_INTERNAL extern gpointer peak_gum_mspace_main;
+G_GNUC_INTERNAL extern gpointer peak_gum_mspace_internal;
+
+/* dlmalloc's locked LP64 mspace in the pinned 17.15.3 devkits. The
+ * archive patch verifies gummemory.c.o before exposing its two heaps. */
+static volatile gint *
+peak_gum_mspace_lock(gpointer heap)
+{
+    return (volatile gint *)((guint8 *)heap + 0x374);
+}
+
+static void
+peak_gum_lock_mspace(gpointer heap)
+{
+    if (heap == NULL)
+        return;
+    volatile gint *lock = peak_gum_mspace_lock(heap);
+    unsigned attempts = 0;
+    while (__atomic_load_n(lock, __ATOMIC_RELAXED) != 0 ||
+           !__sync_bool_compare_and_swap(lock, 0, 1)) {
+        if (++attempts % 64 == 0)
+            sched_yield();
+    }
+}
+
+static void
+peak_gum_unlock_mspace(gpointer heap)
+{
+    if (heap != NULL)
+        __atomic_store_n(peak_gum_mspace_lock(heap), 0, __ATOMIC_RELEASE);
+}
+
+G_GNUC_INTERNAL extern GMutex peak_g__g_thread_gc_lock;
+G_GNUC_INTERNAL extern GQueue peak_g_thread_gc_pending;
+
+G_GNUC_INTERNAL extern guint8 peak_allocator[];
+G_GNUC_INTERNAL extern GMutex peak_gslice_init_mutex;
+
+/* The archive patch verifies the gslice.c.o layout. GLib's private
+ * cleanup takes the slab lock even when slices always use malloc. */
+static GMutex *
+peak_gum_slice_slab_mutex(void)
+{
+    return (GMutex *)(peak_allocator + 0x60);
+}
+
+static void
+peak_gum_fork_reset_gc(void)
+{
+    /* Neither pending cleanup of other threads nor a GC lock owned by
+     * one of them can be used by the child's first g_thread_self(). */
+    peak_g__g_thread_gc_lock = (GMutex) { 0 };
+    peak_g_thread_gc_pending = (GQueue) G_QUEUE_INIT;
+}
+
+static void
+peak_gum_fork_lock(void)
+{
+    /* Thread-context insertion and retirement may allocate under this lock.
+     * Take it first so the child inherits a usable allocator and table. */
+    gum_spinlock_acquire(&peak_gum_interceptor_thread_context_lock);
+    /* A fresh thread takes the slice init lock before using its cache.
+     * Quiesce slice initialization and slab operations before locking the
+     * Gum heaps they can allocate from. */
+    g_mutex_lock(&peak_gslice_init_mutex);
+    g_mutex_lock(peak_gum_slice_slab_mutex());
+    peak_gum_lock_mspace(peak_gum_mspace_main);
+    peak_gum_lock_mspace(peak_gum_mspace_internal);
+}
+
+static void
+peak_gum_fork_unlock(void)
+{
+    peak_gum_unlock_mspace(peak_gum_mspace_internal);
+    peak_gum_unlock_mspace(peak_gum_mspace_main);
+    g_mutex_unlock(peak_gum_slice_slab_mutex());
+    g_mutex_unlock(&peak_gslice_init_mutex);
+    gum_spinlock_release(&peak_gum_interceptor_thread_context_lock);
+}
+#endif
+
 #include "peak_gum_unwind_frames.inc"
 #include "peak_gum_invoke_cfi.inc"
 
@@ -1731,6 +1867,20 @@ _gum_function_context_begin_invocation(
     gpointer * caller_ret_addr,
     gpointer * next_hop)
 {
+#if defined(__linux__) && !defined(PEAK_GUM_DYNAMIC_TLS)
+    guint unwind_depth = peak_uw_internal;
+    if (G_UNLIKELY(unwind_depth != 0)) {
+        if ((unwind_depth & PEAK_GUM_FORK_GUARD) != 0) {
+            /* An application handler registered before PEAK can reenter a
+             * hook during fork prepare. Bypass the hook as Gum's ordinary
+             * reentrancy guard does, without touching held bookkeeping. */
+            *next_hop = function_ctx->on_invoke_trampoline;
+            return FALSE;
+        }
+        return _gum_function_context_begin_invocation_peak_original(
+            function_ctx, cpu_context, caller_ret_addr, next_hop);
+    }
+#endif
 #ifdef PEAK_GUM_DYNAMIC_TLS
     gpointer previous_guard = gum_tls_key_get_value(peak_gum_interceptor_guard_key);
     if (previous_guard == function_ctx->interceptor)
@@ -1744,9 +1894,8 @@ _gum_function_context_begin_invocation(
 #elif defined(__linux__)
     /* Lazy Gum context allocation may itself invoke intercepted libc code.
      * Honor Gum's guard before PEAK's reaping or depth snapshots touch it. */
-    if (peak_uw_internal != 0 ||
-        gum_tls_key_get_value(peak_gum_interceptor_guard_key) ==
-            function_ctx->interceptor)
+    if (gum_tls_key_get_value(peak_gum_interceptor_guard_key) ==
+        function_ctx->interceptor)
 #else
     if (peak_uw_internal != 0)
 #endif

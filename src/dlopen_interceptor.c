@@ -10,6 +10,7 @@
 #include "pthread_listener.h"
 #include "logging.h"
 #include "internal/general_listener/attach_policy.h"
+#include "internal/general_listener/fork_profile.h"
 #include "internal/gum_module_mutation.h"
 #include "internal/unsafe_gum_prologue.h"
 #include "internal/target_resolver.h"
@@ -2672,7 +2673,6 @@ dlopen_interceptor_attach_candidate_scalar(
 {
     PeakDetachStatus detach_status = PEAK_DETACH_STATUS_ERROR;
 
-    peak_gum_module_mutation_begin();
     if (!peak_detach_controller_prepare_hook_mutation(mutation_request,
                                                       &detach_status)) {
         gboolean retryable =
@@ -2685,7 +2685,6 @@ dlopen_interceptor_attach_candidate_scalar(
                                                      detach_status,
                                                      retryable);
         dlopen_interceptor_release_attach_candidate(candidate);
-        peak_gum_module_mutation_end();
         return;
     }
 
@@ -2704,7 +2703,6 @@ dlopen_interceptor_attach_candidate_scalar(
             "dynamic attach finish",
             detach_status);
     }
-    peak_gum_module_mutation_end();
     if (attach_status == GUM_ATTACH_OK) {
         dlopen_interceptor_publish_attach_candidate(candidate,
                                                     mutation_request,
@@ -2732,7 +2730,6 @@ dlopen_interceptor_attach_candidate_batch(
     for (size_t i = 0; i < candidate_count; i++) {
         attach_statuses[i] = GUM_ATTACH_WRONG_SIGNATURE;
     }
-    peak_gum_module_mutation_begin();
     (void)peak_detach_controller_prepare_hook_mutation_batch(
         mutation_requests,
         candidate_count,
@@ -2762,7 +2759,6 @@ dlopen_interceptor_attach_candidate_batch(
                 detach_status);
         }
     }
-    peak_gum_module_mutation_end();
 
     for (size_t i = 0; i < candidate_count; i++) {
         if (batch_results[i].prepared) {
@@ -2815,7 +2811,12 @@ dlopen_interceptor_attach_candidates(
             dlopen_interceptor_release_attach_candidate(&candidates[i]);
         }
         *retry_later = TRUE;
-    } else if (use_batch) {
+        return;
+    }
+#ifndef PEAK_HAVE_FORK_PROFILE
+    peak_gum_module_mutation_begin();
+#endif
+    if (use_batch) {
         dlopen_interceptor_attach_candidate_batch(candidates,
                                                   mutation_requests,
                                                   batch_results,
@@ -2829,6 +2830,9 @@ dlopen_interceptor_attach_candidates(
                                                    retained_handle_for_hooks,
                                                    retry_later);
     }
+#ifndef PEAK_HAVE_FORK_PROFILE
+    peak_gum_module_mutation_end();
+#endif
 }
 
 static gboolean
@@ -3307,6 +3311,13 @@ dlopen_interceptor_attach_from_request(PeakDlopenDynamicAttachRequest* request,
     }
 
 publish_resolved_targets:
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* Preserve the drain's publication order. Acquire the module gate before
+     * the listener mutex so fork can take the mutex while module sync waits
+     * for the loader. Runtime CPU transitions try the gate without waiting. */
+    if (resolved_count != 0)
+        peak_gum_module_mutation_begin();
+#endif
     peak_general_listener_controller_lock();
     if (interceptor != target_interceptor ||
         hook_address == NULL ||
@@ -3315,6 +3326,10 @@ publish_resolved_targets:
         peak_demangled_strings == NULL ||
         peak_hook_address_count < target_count) {
         peak_general_listener_controller_unlock();
+#ifdef PEAK_HAVE_FORK_PROFILE
+        if (resolved_count != 0)
+            peak_gum_module_mutation_end();
+#endif
         gum_interceptor_unignore_current_thread(target_interceptor);
         peak_general_listener_fast_unignore_current_thread();
         g_free(attach_statuses);
@@ -3426,6 +3441,10 @@ publish_resolved_targets:
     }
     dlopen_interceptor_refresh_unresolved_non_fftw_unlocked();
     peak_general_listener_controller_unlock();
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (resolved_count != 0)
+        peak_gum_module_mutation_end();
+#endif
     gum_interceptor_unignore_current_thread(target_interceptor);
     peak_general_listener_fast_unignore_current_thread();
     g_free(attach_statuses);

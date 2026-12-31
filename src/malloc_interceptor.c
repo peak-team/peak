@@ -229,6 +229,15 @@ static inline uint32_t peak_gettid(void) {
     return thread_id;
 }
 
+void
+malloc_interceptor_child_forward_only(void)
+{
+    /* The event mapping remains shared with the parent. The child has
+     * private reservation counters and might inherit locks held by vanished
+     * threads, so leave all inherited tracking state alone. */
+    atomic_store_explicit(&cleanup_in_progress, 1, memory_order_release);
+}
+
 static void
 malloc_tid_cache_atfork_child(void)
 {

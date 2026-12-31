@@ -3,6 +3,8 @@
 #include "general_listener.h"
 #include "detach_controller.h"
 #include "logging.h"
+#include "internal/general_listener/fork_profile.h"
+#include "internal/general_listener/output_identity.h"
 #include "internal/pthread_slot_registry.h"
 #include "internal/signal_policy_internal.h"
 #include "internal/gum_module_mutation.h"
@@ -19,6 +21,10 @@
 #include <sys/syscall.h>
 #endif
 #include <time.h>
+#ifdef PEAK_HAVE_FORK_PROFILE
+#include "internal/exec_raw_syscall.h"
+#include <linux/futex.h>
+#endif
 
 #define PEAK_PTHREAD_START_HANDSHAKE_TIMEOUT_MS_ENV \
     "PEAK_PTHREAD_START_HANDSHAKE_TIMEOUT_MS"
@@ -46,7 +52,6 @@ static unsigned int pthread_start_handshake_timeout_ms =
     PEAK_PTHREAD_START_HANDSHAKE_TIMEOUT_MS_DEFAULT;
 static PeakEnvWarningState pthread_start_timeout_config_warning;
 static _Atomic int pthread_start_timeout_warning_emitted;
-static int pthread_task_directory_fd = -1;
 static pthread_mutex_t pthread_reclaim_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct timespec pthread_reclaim_last_scan;
 static gboolean pthread_reclaim_last_scan_valid;
@@ -94,6 +99,26 @@ static _Atomic int pthread_test_join_detach_race_release;
 #endif
 
 static void peak_pthread_slot_destructor(void* data);
+#ifdef PTHREAD_DESTRUCTOR_ITERATIONS
+enum { PEAK_PTHREAD_DESTRUCTOR_ITERATIONS = PTHREAD_DESTRUCTOR_ITERATIONS };
+#else
+enum { PEAK_PTHREAD_DESTRUCTOR_ITERATIONS = 4 };
+#endif
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+extern gboolean peak_gum_fork_guard_active(void)
+    __attribute__((weak, visibility("hidden")));
+#endif
+
+static inline gboolean
+pthread_listener_fork_guard_active(void)
+{
+#ifdef PEAK_HAVE_FORK_PROFILE
+    return peak_gum_fork_guard_active != NULL && peak_gum_fork_guard_active();
+#else
+    return FALSE;
+#endif
+}
 
 static void
 pthread_listener_slot_key_create(void)
@@ -160,8 +185,41 @@ typedef struct {
     size_t slot;
     uint64_t generation;
     _Atomic int handshake_state;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    _Atomic int helper_started;
+#endif
     _Atomic unsigned int references;
 } PeakPthreadStartContext;
+
+#ifdef PEAK_HAVE_FORK_PROFILE
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && sizeof(_Atomic int) == 4 &&
+               _Alignof(_Atomic int) >= 4,
+               "helper startup futex requires a lock-free aligned 32-bit word");
+
+static void
+peak_pthread_wait_for_helper_start(PeakPthreadStartContext* context)
+{
+    /* glibc temporarily blocks signals in a newborn task. Wait for the
+     * helper to restore its mask before returning to application startup. */
+    int saved_errno = errno;
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) == 0) {
+        deadline.tv_nsec += 100000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_nsec -= 1000000000L;
+            deadline.tv_sec++;
+        }
+        while (atomic_load_explicit(&context->helper_started, memory_order_acquire) == 0) {
+            if (peak_exec_raw_syscall6(SYS_futex, (long)&context->helper_started,
+                                      FUTEX_WAIT_BITSET_PRIVATE, 0, (long)&deadline,
+                                      0, FUTEX_BITSET_MATCH_ANY) < 0 &&
+                errno != EINTR && errno != EAGAIN)
+                break;
+        }
+    }
+    errno = saved_errno;
+}
+#endif
 
 static pid_t
 pthread_listener_current_kernel_tid(void)
@@ -245,11 +303,7 @@ peak_pthread_slot_destructor(void* data)
      * handoff or later Linux kernel-TID absence proof is still required.
      */
     identity->destructor_passes++;
-#ifdef PTHREAD_DESTRUCTOR_ITERATIONS
-    if (identity->destructor_passes < PTHREAD_DESTRUCTOR_ITERATIONS) {
-#else
-    if (identity->destructor_passes < 4U) {
-#endif
+    if (identity->destructor_passes < PEAK_PTHREAD_DESTRUCTOR_ITERATIONS) {
         (void)pthread_setspecific(pthread_slot_key, identity);
         return;
     }
@@ -266,9 +320,21 @@ peak_pthread_slot_destructor(void* data)
         };
         bool became_exit_pending = false;
 
+        bool* last = NULL;
+#ifdef PEAK_HAVE_FORK_PROFILE
+        bool last_in_child = false;
+        if (peak_output_identity_is_fork_child())
+            last = &last_in_child;
+#endif
         (void)peak_pthread_slot_registry_mark_final_destructor(
-            &pthread_slot_registry, token, &became_exit_pending);
+            &pthread_slot_registry, token, &became_exit_pending, last);
         pthread_listener_wake_reclaimer_if_pending(became_exit_pending);
+#ifdef PEAK_HAVE_FORK_PROFILE
+        /* Later application destructors may still enter targets. Let the
+         * controller wait for kernel confirmation before reading timings. */
+        if (last_in_child)
+            peak_fork_watch_thread_exit();
+#endif
     }
 }
 
@@ -277,6 +343,21 @@ peak_pthread_start_cleanup(void* data)
 {
     PeakPthreadStartContext* context = data;
 
+    if (!context->skip_tracking && !pthread_slot_identity.valid) {
+        /* If cancellation sees PENDING, the wait cleanup abandons the
+         * handshake and the creator removes the reserve. READY transfers
+         * that responsibility to the worker. No callback used this slot. */
+        if (atomic_load_explicit(&context->handshake_state, memory_order_acquire) ==
+                PEAK_PTHREAD_START_READY &&
+            context->tracked) {
+            PeakPthreadSlotToken token = {
+                .slot = context->slot,
+                .generation = context->generation,
+            };
+            (void)peak_pthread_slot_registry_compare_remove_token(
+                &pthread_slot_registry, token, true);
+        }
+    }
     peak_pthread_start_context_release(context);
 }
 
@@ -289,6 +370,13 @@ peak_pthread_start(void* data)
     void* ret = NULL;
     PeakPthreadStartHandshakeState handshake_state;
     struct timespec wait_started;
+    /* The handshake can call instrumented libc functions before the slot
+     * exists. Keep profiler bootstrap calls from caching an invalid slot. */
+    pthread_thread_excluded = TRUE;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (peak_output_identity_is_fork_child())
+        peak_gum_clear_reused_child_thread_context();
+#endif
     gboolean wait_clock_available =
         clock_gettime(CLOCK_MONOTONIC, &wait_started) == 0;
 
@@ -301,31 +389,30 @@ peak_pthread_start(void* data)
                 peak_pthread_start_elapsed_ms(&wait_started) : -1.0);
     }
     if (!context->skip_tracking &&
-        handshake_state == PEAK_PTHREAD_START_READY) {
-        if (context->tracked) {
-            if (!pthread_listener_publish_current_slot(context->slot,
-                                                        context->generation)) {
-                /* This is a user thread, not a PEAK helper.  Leave its slot
-                 * identity invalid so callbacks are explicitly counted as
-                 * dropped rather than silently excluded. */
-                pthread_thread_excluded = FALSE;
-            } else if (tid_mapping_initialized) {
-                PeakPthreadSlotToken token = {
-                    .slot = context->slot,
-                    .generation = context->generation,
-                };
-                (void)peak_pthread_slot_registry_mark_kernel_tid(
-                    &pthread_slot_registry,
-                    token,
-                    pthread_listener_current_kernel_tid());
-            }
+        handshake_state == PEAK_PTHREAD_START_READY && context->tracked) {
+        PeakPthreadSlotToken token = {
+            .slot = context->slot,
+            .generation = context->generation,
+        };
+        if (pthread_listener_publish_current_slot(token.slot, token.generation) &&
+            tid_mapping_initialized) {
+            (void)peak_pthread_slot_registry_mark_kernel_tid(
+                &pthread_slot_registry, token, pthread_listener_current_kernel_tid());
         }
-    } else {
-        pthread_thread_excluded = TRUE;
     }
     (void)peak_signal_policy_unblock_reserved_for_current_thread();
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (context->skip_tracking) {
+        atomic_store_explicit(&context->helper_started, 1, memory_order_release);
+        (void)peak_exec_raw_syscall6(SYS_futex, (long)&context->helper_started,
+                                     FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
+    }
+#endif
 
     peak_detach_controller_wait_for_mutation_window();
+    /* Missing slots on user threads still produce dropped-call diagnostics. */
+    pthread_thread_excluded =
+        context->skip_tracking || handshake_state != PEAK_PTHREAD_START_READY;
     ret = start_routine(start_arg);
     pthread_cleanup_pop(1);
 
@@ -388,7 +475,7 @@ pthread_listener_ensure_current_slot(void)
              * requires its final TLS destructor AND /proc task absence. This
              * proof also safely covers a pre-existing detached thread. */
             (void)peak_pthread_slot_registry_mark_detached(
-                &pthread_slot_registry, pthread_self(), token.generation,
+                &pthread_slot_registry, token,
                 &became_exit_pending);
         }
         pthread_slot_registration_active = FALSE;
@@ -446,6 +533,10 @@ pthread_listener_on_enter(GumInvocationListener* listener,
     atomic_init(&start_context->handshake_state,
                 PEAK_PTHREAD_START_PENDING);
     atomic_init(&start_context->references, 2);
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (start_context->skip_tracking)
+        atomic_init(&start_context->helper_started, 0);
+#endif
     pthread_next_create_is_helper = FALSE;
     thread_state->start_context = start_context;
     gum_invocation_context_replace_nth_argument(ic, 2, (gpointer)peak_pthread_start);
@@ -487,8 +578,7 @@ pthread_listener_on_leave(GumInvocationListener* listener,
                     if (context->detached) {
                         (void)peak_pthread_slot_registry_mark_detached(
                             &pthread_slot_registry,
-                            *thread_state->child_tid,
-                            context->generation,
+                            token,
                             NULL);
                     }
                 } else {
@@ -520,6 +610,10 @@ pthread_listener_on_leave(GumInvocationListener* listener,
                     true);
                 context->tracked = FALSE;
             }
+#ifdef PEAK_HAVE_FORK_PROFILE
+            if (context->skip_tracking)
+                peak_pthread_wait_for_helper_start(context);
+#endif
             peak_pthread_start_context_release(context);
             thread_state->start_context = NULL;
         }
@@ -601,6 +695,11 @@ pthread_listener_remove_thread_if_token_unlocked(pthread_t thread,
 static int
 peak_pthread_join(pthread_t thread, void **retval)
 {
+    /* A fast replacement can enter directly while an earlier-registered
+     * atfork callback runs under the calling thread's Gum fork guard. */
+    if (G_UNLIKELY(pthread_listener_fork_guard_active()))
+        return original_pthread_join(thread, retval);
+
     size_t slot = 0;
     uint64_t generation = 0;
     gboolean captured =
@@ -644,6 +743,9 @@ peak_pthread_join(pthread_t thread, void **retval)
 static int
 peak_pthread_detach(pthread_t thread)
 {
+    if (G_UNLIKELY(pthread_listener_fork_guard_active()))
+        return original_pthread_detach(thread);
+
     PeakPthreadSlotToken token;
     gboolean captured = tid_mapping_initialized &&
         peak_pthread_slot_registry_capture(&pthread_slot_registry,
@@ -658,10 +760,7 @@ peak_pthread_detach(pthread_t thread)
         bool became_exit_pending = false;
 
         (void)peak_pthread_slot_registry_mark_detached(
-            &pthread_slot_registry,
-            thread,
-            token.generation,
-            &became_exit_pending);
+            &pthread_slot_registry, token, &became_exit_pending);
         pthread_listener_wake_reclaimer_if_pending(became_exit_pending);
     }
     return ret;
@@ -694,7 +793,7 @@ pthread_listener_reclaim_detached_slots(void)
     size_t candidate_count;
     gboolean did_work = FALSE;
 
-    if (!tid_mapping_initialized || pthread_task_directory_fd < 0 ||
+    if (!tid_mapping_initialized ||
         peak_pthread_slot_registry_exit_pending_count(
             &pthread_slot_registry, NULL) == 0 ||
         clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
@@ -708,6 +807,14 @@ pthread_listener_reclaim_detached_slots(void)
     }
     pthread_reclaim_last_scan = now;
     pthread_reclaim_last_scan_valid = TRUE;
+    /* A fork child must resolve its own task directory. Never retain a
+     * descriptor that the application could close and reuse. Treat an
+     * unavailable procfs as unknown, not evidence of thread exit. */
+    struct stat task_directory;
+    if (fstatat(AT_FDCWD, "/proc/self/task", &task_directory, 0) != 0) {
+        (void)pthread_mutex_unlock(&pthread_reclaim_mutex);
+        return FALSE;
+    }
     candidate_count = peak_pthread_slot_registry_snapshot_exit_pending(
         &pthread_slot_registry,
         candidates,
@@ -717,10 +824,19 @@ pthread_listener_reclaim_detached_slots(void)
     pthread_reclaim_diagnostics.entries_examined += entries_examined;
     pthread_reclaim_diagnostics.candidates_checked += candidate_count;
 
+    char current_tid_name[48];
+    pid_t current_tid = pthread_listener_current_kernel_tid();
+    int current_written = snprintf(current_tid_name, sizeof(current_tid_name),
+                                   "/proc/self/task/%ld",
+                                   (long)current_tid);
+    gboolean current_tid_path_valid =
+        current_tid > 0 && current_written > 0 &&
+        (size_t)current_written < sizeof(current_tid_name);
+
     for (size_t index = 0; index < candidate_count; index++) {
-        char tid_name[32];
+        char tid_name[48];
         struct stat task_stat;
-        int written = snprintf(tid_name, sizeof(tid_name), "%ld",
+        int written = snprintf(tid_name, sizeof(tid_name), "/proc/self/task/%ld",
                                (long)candidates[index].kernel_tid);
 
         if (written <= 0 || (size_t)written >= sizeof(tid_name)) {
@@ -728,12 +844,23 @@ pthread_listener_reclaim_detached_slots(void)
             continue;
         }
         errno = 0;
-        if (fstatat(pthread_task_directory_fd, tid_name, &task_stat,
+        if (fstatat(AT_FDCWD, tid_name, &task_stat,
                     AT_SYMLINK_NOFOLLOW) == 0) {
             pthread_reclaim_diagnostics.deferred_alive++;
             continue;
         }
         if (errno != ENOENT) {
+            pthread_reclaim_diagnostics.ambiguous_checks++;
+            continue;
+        }
+
+        /* Procfs may disappear or be replaced after the scan-level check.
+         * Confirm that this process can still see its own live task before
+         * treating a missing peer TID as proof of exit. Keep the slot pending
+         * when procfs became unavailable during this scan. */
+        if (!current_tid_path_valid ||
+            fstatat(AT_FDCWD, current_tid_name, &task_stat,
+                    AT_SYMLINK_NOFOLLOW) != 0) {
             pthread_reclaim_diagnostics.ambiguous_checks++;
             continue;
         }
@@ -968,13 +1095,6 @@ void pthread_listener_attach()
     gum_interceptor_end_transaction(pthread_create_interceptor);
 
 #endif
-
-#if defined(__linux__)
-    if (pthread_task_directory_fd < 0) {
-        pthread_task_directory_fd = open("/proc/self/task",
-                                         O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    }
-#endif
 }
 
 static gboolean
@@ -1149,6 +1269,77 @@ pthread_listener_mark_next_created_thread_helper(void)
     pthread_next_create_is_helper = TRUE;
 }
 
+int
+pthread_listener_create_helper(pthread_t* thread, void* (*start)(void*), void* arg)
+{
+#ifdef PEAK_HAVE_FORK_PROFILE
+    if (peak_output_identity_is_fork_child()) {
+        /* A fresh attr is joinable. The application's current default stack
+         * may be too small for the controller's thread snapshots. */
+        pthread_attr_t attr;
+        int error = pthread_attr_init(&attr);
+        if (error != 0)
+            return error;
+        size_t stack_size;
+        error = pthread_attr_getstacksize(&attr, &stack_size);
+        if (!error)
+            error = pthread_attr_setstacksize(&attr, MAX(stack_size, 1024 * 1024));
+        if (!error) {
+            pthread_listener_mark_next_created_thread_helper();
+            error = pthread_create(thread, &attr, start, arg);
+        }
+        pthread_attr_destroy(&attr);
+        return error;
+    }
+#endif
+    pthread_listener_mark_next_created_thread_helper();
+    return pthread_create(thread, NULL, start, arg);
+}
+
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME)
+gboolean
+pthread_listener_after_fork(void)
+{
+    PeakPthreadSlotToken inherited_token = {
+        .slot = pthread_slot_identity.slot,
+        .generation = pthread_slot_identity.generation,
+    };
+    gboolean had_slot = pthread_slot_identity.valid;
+    unsigned int passes = pthread_slot_identity.destructor_passes;
+    pthread_t caller = pthread_self();
+
+    pthread_reclaim_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    pthread_reclaim_last_scan_valid = FALSE;
+    memset(&pthread_reclaim_diagnostics, 0, sizeof(pthread_reclaim_diagnostics));
+    pthread_next_create_is_helper = FALSE;
+    pthread_thread_excluded = FALSE;
+
+    tid_mapping_initialized = peak_pthread_slot_registry_after_fork(
+        &pthread_slot_registry, peak_max_num_threads, caller,
+        had_slot ? &inherited_token : NULL,
+        pthread_listener_current_kernel_tid());
+    if (!tid_mapping_initialized)
+        return FALSE;
+    gboolean published = had_slot
+        ? pthread_listener_publish_current_slot(inherited_token.slot,
+                                                inherited_token.generation)
+        : pthread_listener_insert_thread_unlocked(caller);
+    if (!published)
+        return FALSE;
+
+    pthread_slot_identity.destructor_passes = passes;
+#ifdef PEAK_HAVE_FORK_PROFILE
+    /* libc continues any inherited destructor sweep. If our key already ran
+     * on its last pass or the caller had no slot, the child cannot rely on
+     * reaching our final destructor callback. */
+    if (!had_slot || passes >= PEAK_PTHREAD_DESTRUCTOR_ITERATIONS)
+        peak_fork_watch_thread_exit();
+#endif
+    return TRUE;
+}
+
+#endif
+
 void
 pthread_listener_calibration_begin(void)
 {
@@ -1282,7 +1473,7 @@ pthread_listener_test_mark_current_thread_final_destructor(void)
         .generation = pthread_slot_identity.generation,
     };
     int marked = peak_pthread_slot_registry_mark_final_destructor(
-        &pthread_slot_registry, token, &became_exit_pending);
+        &pthread_slot_registry, token, &became_exit_pending, NULL);
     pthread_listener_wake_reclaimer_if_pending(became_exit_pending);
     return marked;
 }

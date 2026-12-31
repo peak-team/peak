@@ -101,7 +101,14 @@ cmake -S . -B build-patched-gum \
 
 Selecting `patched-devkit` fails configuration unless the selected headers and
 `libfrida-gum.a` expose the current revision query, native entry-range classifier, and a linkable
-PEAK PC-classification API. On Linux x86_64,
+PEAK PC-classification API. Linux x86-64 and Arm64 also require unwind
+frame revision 8 and deferred module-sync revision 6 for fork-safe thread
+cleanup and module mutation. Unwind frame revision 7 clears Gum context
+when glibc reuses a vanished thread's stack in a fork child. Revision 8
+protects embedded GLib slice initialization and slab locks across fork.
+Rebuild the header and archive together when
+upgrading from an older revision.
+On Linux x86_64,
 the devkit must also expose the exact-entry attach API shown below; otherwise
 Gum can follow an exported tail jump and attribute wrapper calls to the
 downstream implementation. See
@@ -171,6 +178,41 @@ require revision 3 entry-range validation. `PEAK_REQUIRE_GUM_PEAK_API=ON` also
 requests the full PEAK PC API validation for a custom provider. The entry-range
 check alone does not establish PC classification or unwind API availability.
 
+## Fork safety in Linux preload builds
+
+A computing child may need a new Gum thread context on its first timed
+call. The preload library configures the embedded GLib to allocate slices
+from Gum's heap. GLib still takes its slice initialization mutex on first
+use by each thread and its slab mutex during deferred thread cleanup.
+
+Before fork, PEAK locks the x86 unwind owner list where present, the Gum
+thread-context table, the GLib slice initialization and slab mutexes, and
+the two Gum allocator arenas, in that order. Parent and child release the
+locks in reverse order. The fork handlers perform this coordination
+outside ordinary target entry.
+
+The patcher checks architecture-specific SHA-256 fingerprints of the
+original `gummemory.c.o` and `gslice.c.o` members from the pinned 17.15.3
+Linux x86-64 and Arm64 devkits. Unrecognized layouts are rejected before
+the patcher exposes their allocator state. Recheck the layouts when
+upgrading Gum and rebuild externally provided patched devkits to pick up
+the fork changes.
+
+In a Linux glibc preload, PEAK forwards the application's first
+`__register_atfork` call after registering its own callbacks. Registration
+preserves the application's callback pointers and DSO handle. The callbacks
+remain dormant until Gum initializes. Prepare handlers run in reverse
+order, so an application handler can create and join a profiled worker
+before Gum takes its locks. The parent and child release those locks
+before application callbacks run. Child measurements start in a fresh
+mapping, even when an early application child callback exits immediately.
+
+This ordering covers registrations that resolve through the preload
+library. Private libc calls, direct symbol lookups and handlers already
+registered when the library is dynamically loaded can bypass this ordering.
+The same-thread reentry guard still protects those cases. An unobserved
+handler waiting for another thread that needs a held Gum lock can block.
+
 ## Runtime Behavior
 
 PEAK wires the selected Gum provider into runtime capability checks. Strict
@@ -182,8 +224,14 @@ On Linux x86_64, requesting PEAK API validation also requires the exact-entry
 API and fails at configure time if it is absent. `PEAK_DETACH_BACKEND=helper`
 forces the external ptrace helper,
 `PEAK_DETACH_BACKEND=signal` forces the in-process strict signal backend, and
-plain unset/`strict`/`auto` uses `auto`: helper by default, with signal selected
-up front when Linux `ptrace_scope` is detected as blocking helper attachment.
+plain unset/`strict`/`auto` selects the in-process signal backend by default
+for Linux x86_64 and Arm64 preload. This avoids adding a persistent child to
+applications that wait for all children when signal setup succeeds. If default
+signal setup fails, PEAK refuses guarded physical mutation without
+creating an implicit helper child.
+A custom `PEAK_DETACH_HELPER` path
+opts into helper-first auto selection outside MPI when `ptrace_scope` permits.
+Live attach requires the external helper.
 Auto also falls back to signal when helper startup is unavailable or a
 structured helper STOP response reports permission denied, timeout, or
 unsupported. Helper protocol loss or no-response after STOP remains fail-stop

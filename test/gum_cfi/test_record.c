@@ -2,9 +2,12 @@
 #define _GNU_SOURCE
 #include <frida-gum.h>
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 
 enum { PAGE_COUNT = 3 };
 static guint8 *mapping;
@@ -39,12 +42,36 @@ static gboolean count_query_protection(gconstpointer address,
   return gum_memory_query_protection(address, protection);
 }
 
+static gboolean procfs_unavailable;
+static unsigned procfs_stat_attempts;
+
+static int mock_stat(const char *path, struct stat *out) {
+  static const char task_prefix[] = "/proc/self/task/";
+  if (procfs_unavailable &&
+      strncmp(path, task_prefix, sizeof(task_prefix) - 1) == 0) {
+    ++procfs_stat_attempts;
+    errno = ENOENT;
+    return -1;
+  }
+  return stat(path, out);
+}
+
 /* Count real protection queries and control the result of the Gum copy. */
 #define gum_memory_read mock_header_read
 #define gum_memory_query_protection count_query_protection
+#define stat(path, out) mock_stat(path, out)
 #include "gum_peak_pc_api.c"
+#undef stat
 #undef gum_memory_query_protection
 #undef gum_memory_read
+
+static void check_procfs_unavailable(void) {
+  procfs_stat_attempts = 0;
+  procfs_unavailable = TRUE;
+  assert(!peak_uw_tid_is_dead((pid_t)syscall(SYS_gettid)));
+  assert(procfs_stat_attempts == 2);
+  procfs_unavailable = FALSE;
+}
 
 static void protect(unsigned page, int protection) {
   assert(mprotect(mapping + page * page_size, page_size, protection) == 0);
@@ -176,7 +203,66 @@ static void check_record_reuse(void) {
   assert(queries == 2);
 }
 
+/* A child inherits the caller's TLS and executable return frames. Creating a
+ * sampled worker must not reclaim the still-live caller under its old TID. */
+static void *fork_reap_worker(void *unused) {
+  (void)unused;
+  assert(peak_uw_owner_ensure());
+  return NULL;
+}
+
+static void check_inherited_owner(PeakUwThread *owner, PeakUwBlock *block) {
+  pthread_t worker;
+  assert(pthread_create(&worker, NULL, fork_reap_worker, NULL) == 0);
+  assert(pthread_join(worker, NULL) == 0);
+  (void)peak_uw_reap_dead_threads();
+  gboolean mapped = FALSE;
+  for (PeakUwThread *candidate = peak_uw_owners; candidate;
+       candidate = candidate->next)
+    if (candidate == owner)
+      mapped = TRUE;
+  assert(mapped);
+  assert(peak_uw_thread == owner);
+  assert(owner->tid == (pid_t)syscall(SYS_gettid));
+  assert(owner->blocks == block);
+  assert(owner->free != NULL);
+}
+
+static void check_fork_owner(void) {
+  assert(peak_uw_owner_ensure());
+  assert(peak_uw_grow());
+  PeakUwThread *owner = peak_uw_thread;
+  PeakUwBlock *block = owner->blocks;
+  pid_t original_tid = owner->tid;
+  pid_t child = fork();
+  assert(child >= 0);
+  if (child == 0) {
+    check_inherited_owner(owner, block);
+    pid_t grandchild = fork();
+    assert(grandchild >= 0);
+    if (grandchild == 0) {
+      check_inherited_owner(owner, block);
+      _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(grandchild, &status, 0) == grandchild);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    _exit(0);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  assert(owner->tid == original_tid && owner->blocks == block);
+  /* This test has installed no target hooks and owns the sole frame pool. */
+  assert(peak_uw_owners == owner && owner->next == NULL);
+  assert(pthread_setspecific(peak_uw_key, NULL) == 0);
+  peak_uw_thread = NULL;
+  peak_uw_owners = NULL;
+  peak_uw_owner_free(owner);
+}
+
 int main(void) {
+  assert(gum_interceptor_peak_unwind_lifecycle_init());
   gum_init_embedded();
   page_size = gum_query_page_size();
   assert(page_size >= 64 + 27 && page_size <= UINT32_MAX / PAGE_COUNT);
@@ -244,6 +330,8 @@ int main(void) {
   check(mapping, 0, 0, 1); /* Recheck at the same address. */
 
   assert(munmap(mapping, PAGE_COUNT * page_size) == 0);
+  check_procfs_unavailable();
+  check_fork_owner();
   gum_deinit_embedded();
   return 0;
 }

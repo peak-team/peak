@@ -75,11 +75,81 @@ Checkpoint CSV rows count completed calls only and omit calls that are still in 
 
 ## Forked Children and Internal Helpers
 
-After `fork()` or `vfork()`, PEAK uses a bounded, allocation-free child path
-before the subsequent exec. It does not run the normal checkpoint or mutate
-shared runtime state there. If it cannot safely inspect or construct the child
-environment, it falls back to the original environment and lets the requested
-exec proceed. Secure-execution mode also suppresses preload injection.
+### CPU workers that continue after fork
+
+On Linux x86-64 and Arm64 with glibc and patched Gum, a preloaded
+process keeps its CPU hooks across `fork()`. PEAK clears the child's
+counters, timing and thread registry. Before returning from `fork()`, it
+starts the same controller and heartbeat used at normal startup. A
+target detached in the parent is queued for physical reattachment in
+the child. Calls made before that operation succeeds cannot be observed.
+A return from a call entered in the parent does not count as a child call.
+
+```sh
+PEAK_TARGET_FILE=targets.txt LD_PRELOAD=/path/to/libpeak.so ./application
+```
+
+Each process uses the configured selectors, heartbeat interval, overhead
+ratios and cooldown to make independent detach and reattach decisions.
+With global control enabled the first child observation uses the shorter
+of the configured interval and the earliest allowed observation window
+(normally 10 ms). Later intervals use the usual adaptive heartbeat.
+
+When the last heartbeat's measured cost exceeds the parent's allowance
+at fork, the child reserves the excess before admitting reattachments.
+The reserve is capped at one configured interval's allowance. It cannot
+by itself trigger a physical detach. A nested fork includes any outstanding
+debit in this calculation. A child never receives unused parent credit.
+Counters, recent rates and reported costs are local to each process.
+
+A parent that waits can still take longer because its child runs more
+slowly. The parent report cannot estimate that delay from its own calls.
+The startup adjustment has no shared counters or feedback from completed
+siblings. It cannot bound end-to-end overhead for very short workers or
+CPU contention. The CPU restart does not initialize MPI, CUDA, memory
+profiling, JIT discovery or dynamic module discovery in the child.
+
+The root report identifies the family directory in the text output and in the
+CSV metadata row `PEAK_FORK_REPORT_DIRECTORY=<absolute path>`. Each child
+that writes a report uses the ordinary PEAK report schema at
+`fork-<parent pid>-<pid>-<start ns>.csv` in that directory, including when
+the parent uses a fixed filename template. The parent lists reports already
+published at its own report time with one `PEAK_FORK_CHILD_REPORT=<path>`
+metadata row per file. It does not wait for a child to exit. Use the family
+directory to find child reports published later. A child may have no report
+if it has not entered a target or exits directly through a fatal signal,
+kernel termination, or exec. Nested children list their own children.
+To handle PID reuse, a parent skips files whose monotonic start timestamp
+predates its own start, even if the parent PID matches.
+
+Returning from `main` or calling `exit` writes the report after application
+exit handlers have run. When the last application thread returns from its
+start routine or calls `pthread_exit`, the controller uses procfs to confirm
+thread exit so it can include timing from all application threads in the final
+report. If procfs is unavailable, the controller takes a final snapshot and
+shuts down so PEAK threads cannot keep the process alive. Calls in process
+exit handlers that run after this report may be omitted.
+
+For `_exit` and `_Exit`, the existing controller attempts to publish the
+report while the calling thread waits up to 100 ms. Another signal or a
+blocked writer can interrupt this best-effort report. The process still
+exits with the requested status.
+
+The child report includes timing for completed calls on live and retired
+threads. Workers do not need to be joined. PEAK counts calls on entry and
+records timing on return. If the snapshot contains more entries than timed
+returns, the CPU target capability is marked partial. An unfinished call
+does not contribute a zero-duration sample to the timing extrema.
+
+### Exec and helper boundaries
+
+The exec wrapper uses a bounded, allocation-free environment propagation
+path after `fork()` or `vfork()`. It does not run the normal checkpoint or mutate
+shared runtime state there. The fork child profiling path is for CPU preload
+workers that continue executing after fork. If PEAK cannot safely inspect or
+construct the exec child environment, it falls back to the original
+environment and lets the requested exec proceed. Secure-execution mode also
+suppresses preload injection.
 
 PEAK's own detach helper is an internal control process, not an exec-chain
 target. It starts with loader and `PEAK_*` settings removed and with

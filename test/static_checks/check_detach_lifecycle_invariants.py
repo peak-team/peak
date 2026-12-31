@@ -1133,7 +1133,10 @@ def check_peak_init_heartbeat_order(repo_root):
 
     main_time_position = body.find("peak_main_time = peak_second();")
     runtime_start_position = body.find("peak_general_listener_note_runtime_start")
-    heartbeat_position = body.find("pthread_create(&heartbeat_thread")
+    heartbeat_position = body.find("peak_start_heartbeat()")
+    require(re.search(r"pthread_listener_create_helper\(\s*&heartbeat_thread,\s*peak_heartbeat_monitor,",
+                      extract_function(source, "peak_start_heartbeat")),
+            "process startup must use the shared heartbeat worker")
     require(main_time_position != -1,
             "peak_init must initialize peak_main_time")
     require(runtime_start_position != -1 and
@@ -1173,6 +1176,8 @@ def check_peak_init_heartbeat_order(repo_root):
         "malloc_interceptor_attach()",
         "peak_general_listener_controller_start()",
         "pthread_create(&heartbeat_thread",
+        "pthread_listener_create_helper(",
+        "peak_start_heartbeat()",
     ):
         require(forbidden not in init,
                 f"MPI pre-init configuration must not perform {forbidden}")
@@ -2773,9 +2778,12 @@ def check_exclusive_time_nonnegative(repo_root):
             "exclusive duration helper must return zero for underflow")
     require("total_duration - child_duration" in helper,
             "exclusive duration helper must preserve positive self time")
-    require(leave.count("peak_general_listener_exclusive_duration") >= 2,
-            "on_leave must use the exclusive duration clamp in both fast and "
-            "strict/detach paths")
+    fast_leave = extract_function(source, "peak_general_listener_fast_on_leave")
+    for callback in (leave, fast_leave):
+        clamp = callback.find("peak_general_listener_exclusive_duration(")
+        record = callback.find("peak_general_listener_record_timing(")
+        require(0 <= clamp < record,
+                "each return path must clamp exclusive duration before recording it")
     require("end_time - thread_data.child_time[thread_data.level]" not in leave,
             "on_leave must not accumulate open-coded negative exclusive time")
     require("exclusive_time[i] < 0.0" in sanitize and
