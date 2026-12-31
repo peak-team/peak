@@ -6,8 +6,10 @@ import sys
 
 
 def function_body(source: str, name: str) -> str:
-    start = source.index(f"{name}(")
-    open_brace = source.index("{", start)
+    definition = re.search(r"(?m)^" + re.escape(name) + r"\([^;{}]*\)\s*\{", source)
+    if definition is None:
+        raise ValueError(f"missing function definition {name}")
+    open_brace = definition.end() - 1
     depth = 0
     for index in range(open_brace, len(source)):
         if source[index] == "{":
