@@ -1183,6 +1183,13 @@ apply_single_step_out_of_range_instruction(
             return PEAK_DETACH_HELPER_STATUS_OK;
         }
 
+        /* A step with signal zero would suppress this delivery. Let cleanup
+         * detach from the original stop and deliver the signal there. */
+        if (held_thread->detach_signal != 0) {
+            *errno_out = EINTR;
+            return PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR;
+        }
+
         if (ptrace(PTRACE_SINGLESTEP, held_thread->tid, NULL, NULL) != 0) {
             *errno_out = errno;
             return PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR;

@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -21,6 +22,8 @@ static pid_t fake_detach_tid;
 static int fake_step_siginfo_code;
 static int fake_step_signal;
 static int fake_regs_syscall;
+static uint64_t fake_regs_pc;
+static int fake_single_step_calls;
 static pid_t force_echild_tid;
 static int force_open_errno;
 static int force_short_write;
@@ -101,8 +104,16 @@ ptrace_for_test(enum __ptrace_request request, ...)
         info->si_code = fake_step_siginfo_code;
         return 0;
     }
+    if (fake_regs_pc && request == PTRACE_SINGLESTEP) {
+        fake_single_step_calls++;
+        fake_regs_pc++;
+        fake_wait_event = (SIGTRAP << 8) | 0x7f;
+        fake_step_signal = SIGTRAP;
+        fake_step_siginfo_code = TRAP_TRACE;
+        return 0;
+    }
 #if defined(__x86_64__) || defined(__amd64__)
-    if ((fake_step_signal || fake_regs_syscall) && request == PTRACE_GETREGS) {
+    if ((fake_step_signal || fake_regs_syscall || fake_regs_pc) && request == PTRACE_GETREGS) {
         va_list args;
         va_start(args, request);
         (void)va_arg(args, pid_t);
@@ -110,7 +121,21 @@ ptrace_for_test(enum __ptrace_request request, ...)
         PeakRegs* regs = va_arg(args, PeakRegs*);
         va_end(args);
         memset(regs, 0, sizeof(*regs));
+        regs->rip = fake_regs_pc;
         regs->orig_rax = fake_regs_syscall ? 0 : (uint64_t)-1;
+        return 0;
+    }
+#elif defined(__aarch64__) && PEAK_DETACH_HELPER_PLATFORM_SUPPORTED
+    if (fake_regs_pc && request == PTRACE_GETREGSET) {
+        va_list args;
+        va_start(args, request);
+        (void)va_arg(args, pid_t);
+        (void)va_arg(args, void*);
+        struct iovec* iov = va_arg(args, struct iovec*);
+        va_end(args);
+        PeakRegs* regs = iov->iov_base;
+        memset(regs, 0, sizeof(*regs));
+        regs->pc = fake_regs_pc;
         return 0;
     }
 #endif
@@ -386,6 +411,37 @@ test_register_mutation_boundary(void)
 }
 
 static int
+test_step_preserves_initial_delivery_stop(void)
+{
+#if PEAK_DETACH_HELPER_PLATFORM_SUPPORTED
+    const int signals[] = {SIGUSR1, SIGTRAP};
+    PeakDetachHelperInstruction instruction = {
+        .action = PEAK_DETACH_HELPER_INSTRUCTION_SINGLE_STEP_OUT_OF_RANGE,
+        .tid = getpid(), .address = 4096, .size = 1
+    };
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
+        for (int in_range = 0; in_range <= 1; ++in_range) {
+            int detail = 0;
+            fake_regs_pc = instruction.address + !in_range;
+            held_thread_count = 1;
+            held_threads[0] = (PeakHeldThread){.tid = getpid(), .pid = getpid(),
+                                              .attached = 1};
+            fake_wait_event = (signals[i] << 8) | 0x7f;
+            CHECK(collect_stop_event(&held_threads[0]) == 1);
+            CHECK(apply_single_step_out_of_range_instruction(&instruction, &detail) ==
+                  (in_range ? PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR :
+                              PEAK_DETACH_HELPER_STATUS_OK));
+            CHECK(detail == (in_range ? EINTR : 0));
+            CHECK(fake_single_step_calls == 0);
+            CHECK(detach_held_threads(&detail) == PEAK_DETACH_HELPER_STATUS_OK);
+            CHECK(fake_detach_signal == signals[i]);
+        }
+    }
+#endif
+    return 0;
+}
+
+static int
 test_expired_cleanup_still_releases_stopped_peer(void)
 {
     int detail = 0;
@@ -459,6 +515,8 @@ reset_fixture(void)
     fake_ptrace_errno = fake_ptrace_calls = fake_interrupt_calls = 0;
     fake_interrupt_timeout = fake_wait_event = fake_running = 0;
     fake_step_signal = fake_step_siginfo_code = fake_regs_syscall = 0;
+    fake_regs_pc = 0;
+    fake_single_step_calls = 0;
     fake_detach_signal = 0;
     fake_detach_tid = force_echild_tid = 0;
     force_open_errno = force_short_write = protocol_failure_mode = 0;
@@ -479,6 +537,7 @@ main(void)
         test_write_permission_before_mutation,
         test_invalid_write_does_not_begin_mutation,
         test_register_mutation_boundary,
+        test_step_preserves_initial_delivery_stop,
         test_expired_cleanup_still_releases_stopped_peer,
         test_stop_release_failure_exits_helper
     };
