@@ -3,6 +3,7 @@
 
 #include "internal/general_listener/attach_policy.h"
 
+#include <assert.h>
 #include <pthread.h>
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -83,6 +84,38 @@ main(int argc, char** argv)
     pthread_join(thread, NULL);
 
     gum_init_embedded();
+#if defined(__linux__) && \
+    (defined(__aarch64__) || \
+     ((defined(__x86_64__) || defined(__amd64__)) && \
+      defined(GUM_PEAK_REDIRECT_RESOLVER_API_VERSION)))
+    {
+        _Alignas(16) static unsigned char code[64];
+#if defined(__aarch64__)
+        assert(peak_general_listener_startup_patch_fits(code, 16));
+        assert(!peak_general_listener_startup_patch_fits(code, 12));
+        assert(!peak_general_listener_startup_patch_fits(code + 1, 16));
+        assert(!peak_general_listener_startup_patch_fits(code, 17));
+#else
+        memset(code, 0x90, sizeof(code));
+        unsigned char split[17];
+        memset(split, 0x90, sizeof(split));
+        split[15] = 0x66;
+        split[16] = 0x90;
+        assert(peak_general_listener_startup_patch_fits(code, 16));
+        assert(!peak_general_listener_startup_patch_fits(code, 15));
+        assert(!peak_general_listener_startup_patch_fits(split, 16));
+        assert(peak_general_listener_startup_patch_fits(split, 17));
+        long page = sysconf(_SC_PAGESIZE);
+        unsigned char* pages = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(page > 16 && pages != MAP_FAILED);
+        assert(mprotect(pages + page, (size_t)page, PROT_NONE) == 0);
+        memset(pages + page - 15, 0x90, 15);
+        assert(!peak_general_listener_startup_patch_fits(pages + page - 15, 16));
+        munmap(pages, (size_t)page * 2);
+#endif
+    }
+#endif
     if (setenv("PEAK_ALLOW_UNSAFE_GUM_PROLOGUE", "1", 1) != 0 ||
         !peak_general_listener_attach_target_is_supported("test", NULL) ||
         !peak_general_listener_support_attach_target_is_supported(

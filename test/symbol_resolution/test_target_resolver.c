@@ -48,6 +48,50 @@ unique_address(const char* selector)
 }
 
 static void
+test_repeated_module_path(const char* path)
+{
+    gchar* selector = g_strdup_printf("%s!_ZN9peak_test6Widget4funcEid", path);
+    PeakTargetResolveRequest one = {.selector = selector, .module_path = path};
+    PeakTargetResolveRequest many[64];
+    PeakTargetResolverDiagnostics one_stats;
+    PeakTargetResolverDiagnostics many_stats;
+    gpointer expected_address = NULL;
+
+    peak_target_resolver_reset_diagnostics();
+    peak_target_resolver_resolve_many(&one, 1);
+    peak_target_resolver_get_diagnostics(&one_stats);
+    expect_true(one.result == PEAK_TARGET_RESOLVE_UNIQUE && one.module_seen,
+                "symlink-qualified exact selector resolves its target module");
+    if (one.result == PEAK_TARGET_RESOLVE_UNIQUE) {
+        expected_address = ((PeakTargetSymbolCandidate*)
+            g_ptr_array_index(one.resolution.candidates, 0))->address;
+    }
+    peak_target_resolution_clear(&one.resolution);
+
+    for (size_t i = 0; i < G_N_ELEMENTS(many); i++) {
+        many[i] = (PeakTargetResolveRequest){.selector = selector, .module_path = path};
+    }
+    peak_target_resolver_reset_diagnostics();
+    peak_target_resolver_resolve_many(many, G_N_ELEMENTS(many));
+    peak_target_resolver_get_diagnostics(&many_stats);
+    expect_true(one_stats.module_path_canonicalizations > 0 &&
+                    many_stats.module_path_canonicalizations ==
+                        one_stats.module_path_canonicalizations &&
+                    many_stats.module_symbol_enumerations == 1,
+                "repeated module paths share canonicalization within each module");
+    for (size_t i = 0; i < G_N_ELEMENTS(many); i++) {
+        expect_true(many[i].result == PEAK_TARGET_RESOLVE_UNIQUE &&
+                        many[i].module_seen &&
+                        ((PeakTargetSymbolCandidate*)g_ptr_array_index(
+                            many[i].resolution.candidates, 0))->address ==
+                            expected_address,
+                    "repeated module path preserves the exact candidate");
+        peak_target_resolution_clear(&many[i].resolution);
+    }
+    g_free(selector);
+}
+
+static void
 test_batch_scaling(void)
 {
     PeakTargetResolveRequest one = {
@@ -173,6 +217,73 @@ test_batch_scaling(void)
 }
 
 static void
+test_startup_symbol_scope(void)
+{
+#if defined(PEAK_HAVE_STARTUP_SYMBOL_SCOPE)
+    static const char* const selected[] = {
+        "collision",
+        "_ZN9peak_test20local_dynamic_targetEi",
+        "peak_symbol_strong_alias",
+        "peak_symbol_weak_alias",
+        "peak_symbol_missing_dynamic_target",
+        "peak_symbol_missing_startup_target",
+    };
+    gpointer scoped_collision = NULL;
+    gpointer scoped_hidden = NULL;
+    gpointer scoped_strong = NULL;
+    gpointer scoped_weak = NULL;
+    gpointer scoped_missing = (gpointer)1;
+    gpointer scoped_missing_inactive = NULL;
+
+    peak_target_startup_symbols_begin();
+    for (gsize i = 0; i < G_N_ELEMENTS(selected); i++)
+        peak_target_startup_symbols_add(selected[i]);
+
+    expect_true(peak_target_startup_symbol_lookup("collision",
+                                                   &scoped_collision) &&
+                    scoped_collision != NULL &&
+                    scoped_collision == gum_find_function("collision") &&
+                    peak_target_startup_symbol_lookup("collision",
+                                                       &scoped_collision),
+                "cold startup scope preserves Gum's first duplicate-module match");
+    gboolean hidden_lookup = peak_target_startup_symbol_lookup(
+        "_ZN9peak_test20local_dynamic_targetEi", &scoped_hidden);
+    gpointer stock_hidden = gum_find_function(
+        "_ZN9peak_test20local_dynamic_targetEi");
+    expect_true(hidden_lookup && scoped_hidden != NULL &&
+                    scoped_hidden == stock_hidden,
+                "startup scope finds and matches a hidden symtab function");
+    expect_true(peak_target_startup_symbol_lookup("peak_symbol_strong_alias",
+                                                   &scoped_strong) &&
+                    peak_target_startup_symbol_lookup("peak_symbol_weak_alias",
+                                                       &scoped_weak) &&
+                    scoped_strong != NULL && scoped_strong == scoped_weak &&
+                    scoped_strong == gum_find_function("peak_symbol_strong_alias") &&
+                    scoped_weak == gum_find_function("peak_symbol_weak_alias"),
+                "startup scope preserves duplicate alias addresses");
+    expect_true(peak_target_startup_symbol_lookup(
+                    "peak_symbol_missing_dynamic_target", &scoped_missing) &&
+                    scoped_missing == NULL &&
+                    gum_find_function("peak_symbol_missing_dynamic_target") == NULL &&
+                    peak_target_startup_symbol_lookup(
+                        "peak_symbol_missing_startup_target",
+                        &scoped_missing_inactive) &&
+                    scoped_missing_inactive == NULL &&
+                    gum_find_function("peak_symbol_missing_startup_target") == NULL,
+                "registered misses return NULL while the scope is active");
+    expect_true(!peak_target_startup_symbol_lookup(
+                    "peak_symbol_unregistered_startup_target", &scoped_missing),
+                "unregistered names retain the ordinary lookup fallback");
+
+    peak_target_startup_symbols_end();
+    expect_true(!peak_target_startup_symbol_lookup("collision",
+                                                    &scoped_collision) &&
+                    gum_find_function("collision") == scoped_collision,
+                "ordinary Gum lookup resumes after the startup scope ends");
+#endif
+}
+
+static void
 print_symbol_count_stats(gboolean load_rich)
 {
     PeakTargetResolveRequest request = {
@@ -242,6 +353,7 @@ main(int argc, char** argv)
     void* module_b = dlopen(PEAK_TEST_SYMBOL_MODULE_B, RTLD_NOW | RTLD_LOCAL);
     expect_true(module_a != NULL, "load module a");
     expect_true(module_b != NULL, "load module b");
+    test_startup_symbol_scope();
     if (!owned_stable) test_batch_scaling();
     {
         PeakTargetResolveRequest ordinary = {
@@ -276,6 +388,30 @@ main(int argc, char** argv)
                     wrong_owner_stats.module_symbol_enumerations == 0,
                     "ordinary fallback skips enumeration of a different owned link-map");
         peak_target_resolution_clear(&ordinary.resolution);
+        if (owned_available) {
+            struct link_map* owner_a = NULL;
+            expect_true(module_a != NULL &&
+                        dlinfo(module_a, RTLD_DI_LINKMAP, &owner_a) == 0 &&
+                        owner_a != NULL,
+                        "obtain first module's link-map for path diagnostics");
+            if (owner_a != NULL) {
+                PeakTargetResolveRequest correct_owner = {
+                    .selector = ordinary.selector,
+                    .module_path = PEAK_TEST_SYMBOL_MODULE_A,
+                    .ordinary_first_match = TRUE,
+                    .owned_module = owner_a,
+                };
+                PeakTargetResolverDiagnostics correct_owner_stats;
+                peak_target_resolver_reset_diagnostics();
+                peak_target_resolver_resolve_many(&correct_owner, 1);
+                peak_target_resolver_get_diagnostics(&correct_owner_stats);
+                expect_true(correct_owner.result == PEAK_TARGET_RESOLVE_UNIQUE &&
+                            correct_owner_stats.module_path_canonicalizations + 1 ==
+                                wrong_owner_stats.module_path_canonicalizations,
+                            "only the eligible link-map can incur canonicalization");
+                peak_target_resolution_clear(&correct_owner.resolution);
+            }
+        }
         PeakTargetResolveRequest mixed_owner[2] = {
             {
                 .selector = ordinary.selector,
@@ -355,6 +491,7 @@ main(int argc, char** argv)
         expect_true(peak_target_resolver_module_matches(symlink_path,
                                                          PEAK_TEST_SYMBOL_MODULE_A),
                     "module path accepts canonical-equivalent symlink");
+        test_repeated_module_path(symlink_path);
 #if defined(__linux__)
         void* alias_handle = dlopen(PEAK_TEST_SYMBOL_MODULE_A, RTLD_NOW | RTLD_NOLOAD);
         struct link_map* alias_owner = NULL;

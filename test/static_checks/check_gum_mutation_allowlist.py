@@ -87,6 +87,7 @@ EXPECTED = {
         "attach": 1,
         "begin_transaction": 1,
         "end_transaction": 1,
+        "replace": 1,
         "replace_fast": 2,
     },
     ("support-shutdown-debt", "src/pthread_listener.c"): {

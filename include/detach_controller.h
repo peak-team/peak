@@ -115,6 +115,9 @@ gboolean peak_detach_controller_current_mutation_uses_physical_patch(void);
 
 double peak_detach_controller_last_stop_window_us(void);
 
+#if defined(PEAK_ENABLE_TEST_HOOKS)
+PEAK_DETACH_CONTROLLER_TEST_API
+#endif
 gboolean peak_detach_controller_accounting_snapshot(
     PeakDetachAccountingSnapshot* out);
 

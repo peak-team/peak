@@ -933,10 +933,28 @@ void pthread_listener_attach()
     pthread_join_hook_address =
         peak_general_listener_find_function("pthread_join");
     if (pthread_join_hook_address) {
-        gum_interceptor_replace_fast(pthread_create_interceptor,
-                                    pthread_join_hook_address, &peak_pthread_join,
-                                    (gpointer*)(&original_pthread_join),
-                                    NULL);
+        GumReplaceReturn join_status = gum_interceptor_replace_fast(
+            pthread_create_interceptor, pthread_join_hook_address,
+            &peak_pthread_join, (gpointer*)&original_pthread_join, NULL);
+#if defined(__linux__) && defined(__aarch64__)
+        /* Some Arm64 libc join wrappers cannot take Gum's full fast redirect.
+         * Ordinary replacement can reach a nearby trampoline with a shorter
+         * entry patch and preserve the successful-join retirement handoff. */
+        if (join_status == GUM_REPLACE_WRONG_SIGNATURE) {
+            join_status = gum_interceptor_replace(
+                pthread_create_interceptor, pthread_join_hook_address,
+                &peak_pthread_join, (gpointer*)&original_pthread_join, NULL);
+        }
+#endif
+        if (join_status != GUM_REPLACE_OK) {
+            peak_log_warn("[peak] cannot install pthread_join support hook "
+                          "(Gum status %d); joined slots will not be reused\n",
+                          (int)join_status);
+            pthread_join_hook_address = NULL;
+        }
+    } else {
+        peak_log_warn("[peak] cannot resolve pthread_join support hook; "
+                      "joined slots will not be reused\n");
     }
     pthread_detach_hook_address =
         peak_general_listener_find_function("pthread_detach");

@@ -3332,6 +3332,32 @@ def check_signal_backend_strict_invariants(repo_root):
             "peak_detach_controller_signal_wait_futex_word()" in controller and
             "(int*)&signal_wait_sequence" not in controller,
             "Linux futex waits must enforce the supported compiler ABI contract for an always-lock-free, aligned 32-bit word")
+    def ordered(body, tokens, message):
+        positions = [body.find(token) for token in tokens]
+        require(all(position >= 0 for position in positions) and
+                all(a < b for a, b in zip(positions, positions[1:])), message)
+
+    publish_ack = extract_function(
+        controller, "peak_detach_controller_signal_publish_ack")
+    wait_ack = extract_function(
+        controller, "peak_detach_controller_signal_wait_ack")
+    alloc_slot = extract_function(
+        controller, "peak_detach_controller_signal_alloc_slot")
+    ordered(publish_ack, ("int saved_errno = errno",
+                          "atomic_store_explicit(word, epoch, memory_order_release)",
+                          "peak_exec_raw_syscall6", "FUTEX_WAKE_PRIVATE, 1",
+                          "errno = saved_errno"), "signal acknowledgement publication")
+    require("FUTEX_WAIT_PRIVATE, 0" in wait_ack and
+            ".tv_nsec = 1000000" in wait_ack and "usleep(1000)" in wait_ack and
+            "atomic_store_explicit(&slot->arrived_epoch, 0" in alloc_slot and
+            "atomic_store_explicit(&slot->done_epoch, 0" in alloc_slot,
+            "controller must wait on an unpublished acknowledgement with bounded polling fallback")
+    ordered(signal_handler, (
+        "peak_detach_controller_signal_pin_slot",
+        "peak_detach_controller_signal_publish_ack(&slot->arrived_epoch, epoch)",
+        "peak_detach_controller_signal_wait_for_release",
+        "peak_detach_controller_signal_slot_unpin",
+    ), "signal handler must publish while the physical slot is pinned")
     require("expected_sequence" in signal_wait_for_release and
             "expected_release_epoch" in signal_wait_for_release and
             "peak_detach_controller_signal_wait_event(expected_sequence)" in
@@ -3442,11 +3468,6 @@ def check_signal_backend_strict_invariants(repo_root):
     native_sender = extract_function(signal_policy, "peak_signal_policy_send_thread_signal")
     async_cookie = extract_function(signal_policy, "peak_signal_policy_cookie_matches_async")
     preinitialized_cookie = extract_function(signal_policy, "peak_signal_policy_cookie_for_preinitialized")
-
-    def ordered(body, tokens, message):
-        positions = [body.find(token) for token in tokens]
-        require(all(position >= 0 for position in positions) and
-                all(a < b for a, b in zip(positions, positions[1:])), message)
 
     for body in (signal_stop, admit_thread):
         ordered(body, ("peak_detach_controller_signal_receipt_reserve(",

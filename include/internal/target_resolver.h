@@ -57,8 +57,20 @@ typedef struct {
     guint64 symbol_visits;
     guint64 demangles;
     guint64 candidate_match_evaluations;
+    guint64 module_path_canonicalizations;
 } PeakTargetResolverDiagnostics;
 
+#endif
+
+#if defined(__linux__) && !defined(PEAK_ATTACH_RUNTIME) && \
+    defined(GUM_PEAK_PC_API_VERSION) && defined(GUM_ELF_TYPE_MODULE)
+#define PEAK_HAVE_STARTUP_SYMBOL_SCOPE 1
+/* A startup activation borrows its target names until it ends. */
+void peak_general_listener_startup_symbols_begin(void);
+void peak_target_startup_symbols_begin(void);
+void peak_target_startup_symbols_add(const char* name);
+void peak_target_startup_symbols_end(void);
+gboolean peak_target_startup_symbol_lookup(const char* name, gpointer* address);
 #endif
 
 /*

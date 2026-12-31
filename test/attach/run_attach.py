@@ -418,14 +418,17 @@ else:
             filesystem_phase(target, root / "fixture.log", "G")
             alive(target, progress, root / "fixture.log")
             filesystem_phase(target, root / "fixture.log", "B")
+            duplicate_env = dict(env, PEAK_ATTACH_DIAGNOSTICS="1")
             with ThreadPoolExecutor(max_workers=2) as clients:
                 duplicates = [clients.submit(
-                    run, base + ["--target", "peak_attach_existing_target"], env,
+                    run, base + ["--target", "peak_attach_existing_target"], duplicate_env,
                     fixture_log=root / "fixture.log") for _ in range(2)]
                 for duplicate in duplicates:
                     code, output = duplicate.result()
                     assert code != 0 and "already" in output.lower(), (
                         code, output, fixture_evidence(target, root / "fixture.log", output))
+                    if sys.platform == "linux":
+                        assert "spawned; awaiting agent" not in output, output
             alive(target, progress, root / "fixture.log")
             # A byte-for-byte copied agent has different image identity too.
             if args.agent:
@@ -433,9 +436,12 @@ else:
                 shutil.copy2(args.agent, copied_agent)
                 filesystem_phase(target, root / "fixture.log", "B")
                 code, output = run([cli, str(target.pid), "--agent", str(copied_agent),
-                                    "--target", "peak_attach_existing_target"], env)
+                                    "--target", "peak_attach_existing_target"], duplicate_env)
                 assert code != 0 and "already" in output.lower(), (
                     code, output, fixture_evidence(target, root / "fixture.log", output))
+                if sys.platform == "linux":
+                    assert "PEAK is already active" in output, output
+                    assert "spawned; awaiting agent" not in output, output
                 alive(target, progress, root / "fixture.log")
             filesystem_phase(target, root / "fixture.log", "G")
             if args.mode == "runtime":

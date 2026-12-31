@@ -9,7 +9,29 @@
 enum { PAGE_COUNT = 3 };
 static guint8 *mapping;
 static gsize page_size;
-static unsigned queries;
+static unsigned queries, copy_attempts;
+static gsize copy_size;
+static gboolean header_is_readable;
+
+static guint8 *mock_header_read(gconstpointer address, gsize requested,
+                               gsize *available) {
+  ++copy_attempts;
+  assert(requested == sizeof(guint32) && copy_size <= requested);
+  if (copy_size == requested) {
+    guint8 *copy = gum_memory_read(address, requested, available);
+    if ((copy != NULL && *available == requested) || !header_is_readable)
+      return copy;
+    /* Exercise a complete copy even where the kernel denies the syscall.
+     * The test marks only known readable header ranges for this fallback. */
+    g_free(copy);
+  }
+  *available = copy_size;
+  if (!copy_size)
+    return NULL;
+  guint8 *copy = g_malloc(copy_size);
+  memcpy(copy, address, copy_size);
+  return copy;
+}
 
 static gboolean count_query_protection(gconstpointer address,
                                        GumPageProtection *protection) {
@@ -17,10 +39,12 @@ static gboolean count_query_protection(gconstpointer address,
   return gum_memory_query_protection(address, protection);
 }
 
-/* Exercise the static production parser and count its real Gum queries. */
+/* Count real protection queries and control the result of the Gum copy. */
+#define gum_memory_read mock_header_read
 #define gum_memory_query_protection count_query_protection
 #include "gum_peak_pc_api.c"
 #undef gum_memory_query_protection
+#undef gum_memory_read
 
 static void protect(unsigned page, int protection) {
   assert(mprotect(mapping + page * page_size, page_size, protection) == 0);
@@ -39,9 +63,9 @@ static void check(const guint8 *p, gsize header, gsize length,
                   unsigned expected_queries) {
   PeakCfiCursor cursor = {0};
   guint offset_size = 0;
-  queries = 0;
-  assert(peak_cfi_record(p, &cursor, &offset_size) == (header != 0));
-  assert(queries == expected_queries);
+  queries = copy_attempts = 0;
+  assert(peak_cfi_record(p, &cursor, &offset_size, FALSE) == (header != 0));
+  assert(copy_attempts == 0 && queries == expected_queries);
   if (header) {
     assert(cursor.ok && cursor.p == p + header && cursor.end == cursor.p + length);
     assert(offset_size == (header == 4 ? 4 : 8));
@@ -50,10 +74,112 @@ static void check(const guint8 *p, gsize header, gsize length,
   }
 }
 
+static void check_header_copy(void) {
+  PeakCfiCursor cursor = {0};
+  guint offset_size = 0;
+  normal(mapping, 4);
+  header_is_readable = TRUE;
+  for (copy_size = 0; copy_size <= 4; copy_size += 2) {
+    queries = copy_attempts = 0;
+    assert(peak_cfi_record(mapping, &cursor, &offset_size, TRUE));
+    assert(copy_attempts == 1 && queries == (copy_size != 4));
+    assert(cursor.ok && cursor.p == mapping + 4 && cursor.end == mapping + 8);
+  }
+
+  copy_size = 4;
+  queries = copy_attempts = 0;
+  extended(mapping, 8);
+  assert(peak_cfi_record(mapping, &cursor, &offset_size, TRUE));
+  assert(copy_attempts == 1 && queries == 1 && offset_size == 8);
+  assert(cursor.ok && cursor.p == mapping + 12 && cursor.end == mapping + 20);
+
+  guint8 *edge = mapping + page_size;
+  protect(1, PROT_READ | PROT_WRITE);
+  normal(edge - 4, 4);
+  protect(1, PROT_NONE);
+  queries = copy_attempts = 0;
+  assert(!peak_cfi_record(edge - 4, &cursor, &offset_size, TRUE));
+  assert(copy_attempts == 1 && queries == 2);
+
+  queries = copy_attempts = 0;
+  assert(!peak_cfi_record((void *)(UINTPTR_MAX - 2), &cursor,
+                          &offset_size, TRUE));
+  assert(copy_attempts == 0 && queries == 0);
+
+  header_is_readable = FALSE;
+  assert(!peak_cfi_record(edge, &cursor, &offset_size, TRUE));
+  assert(copy_attempts == 1 && queries == 1);
+
+  protect(1, PROT_READ | PROT_WRITE);
+  normal(edge - 2, 4);
+  protect(1, PROT_NONE);
+  queries = copy_attempts = 0;
+  assert(!peak_cfi_record(edge - 2, &cursor, &offset_size, TRUE));
+  assert(copy_attempts == 1 && queries == 2);
+  copy_size = 0;
+}
+
+static void write_fde(guint8 *p, const guint8 *cie_address,
+                      guint8 cfa_offset) {
+  normal(p, 23);
+  guint32 distance = (guint32)((p + 4) - cie_address);
+  guint64 location = 0x1000, range = 32;
+  memcpy(p + 4, &distance, sizeof(distance));
+  memcpy(p + 8, &location, sizeof(location));
+  memcpy(p + 16, &range, sizeof(range));
+  p[24] = 0x41; /* DW_CFA_advance_loc 1 */
+  p[25] = 0x0e; /* DW_CFA_def_cfa_offset */
+  p[26] = cfa_offset;
+}
+
+static void check_record_reuse(void) {
+  protect(1, PROT_READ | PROT_WRITE);
+  guint8 *cie = mapping + 8;
+  guint8 *fde_a = mapping + 64;
+  guint8 *fde_b = mapping + page_size + 64;
+  PeakCfiRecords records = {0}, fresh = {0};
+  PeakInvokeCfi metadata = {0};
+  PeakCfiRow row;
+  /* CIE v1, code alignment 1, data alignment -8, RA register 16,
+   * initial CFA is rsp + 8. */
+  const guint8 cie_body[] = {0, 0, 0, 0, 1, 0, 1, 0x78, 16,
+                             0x0c, 7, 8};
+  normal(cie, sizeof(cie_body));
+  memcpy(cie + 4, cie_body, sizeof(cie_body));
+  const guint8 first_fde_cfa = 16, second_fde_cfa = 24;
+  write_fde(fde_a, cie, first_fde_cfa);
+  write_fde(fde_b, cie, second_fde_cfa);
+
+  queries = 0;
+  assert(peak_cfi_snapshot(0x1001, fde_a, &records, &metadata, &row));
+  assert(queries == 2 && row.cfa.offset == 8);
+  queries = 0;
+  assert(peak_cfi_snapshot(0x1002, fde_a, &records, &metadata, &row));
+  assert(queries == 0 && records.fde_address == fde_a);
+  assert(row.cfa.offset == first_fde_cfa);
+
+  queries = 0;
+  assert(peak_cfi_snapshot(0x1002, fde_b, &records, &metadata, &row));
+  assert(queries == 2 && records.fde_address == fde_b);
+  assert(row.cfa.offset == second_fde_cfa);
+  queries = 0;
+  assert(peak_cfi_snapshot(0x1001, fde_a, &fresh, &metadata, &row));
+  assert(queries == 2);
+
+  protect(0, PROT_NONE);
+  queries = 0;
+  assert(!peak_cfi_snapshot(0x1002, fde_b, &fresh, &metadata, &row));
+  assert(queries == 2 && fresh.fde_address == NULL);
+  protect(0, PROT_READ | PROT_WRITE);
+  queries = 0;
+  assert(peak_cfi_snapshot(0x1002, fde_b, &fresh, &metadata, &row));
+  assert(queries == 2);
+}
+
 int main(void) {
   gum_init_embedded();
   page_size = gum_query_page_size();
-  assert(page_size > 32 && page_size <= UINT32_MAX / PAGE_COUNT);
+  assert(page_size >= 64 + 27 && page_size <= UINT32_MAX / PAGE_COUNT);
   mapping = mmap(NULL, PAGE_COUNT * page_size, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   assert(mapping != MAP_FAILED);
@@ -108,6 +234,9 @@ int main(void) {
   extended(mapping, UINTPTR_MAX - (guintptr)mapping - 11);
   check(mapping, 0, 0, 2); /* Record end address wraps. */
   check((void *)(UINTPTR_MAX - 2), 0, 0, 0); /* Header address wraps. */
+
+  check_record_reuse();
+  check_header_copy();
 
   normal(mapping, 4);
   check(mapping, 4, 4, 1);

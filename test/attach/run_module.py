@@ -1,8 +1,10 @@
-"""A startup hook owns its plugin after the application closes it."""
+"""Startup hooks retain the correct owners after both plugins close."""
 import csv
 import os
+import platform
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -14,8 +16,21 @@ env = {key: value for key, value in os.environ.items()
 
 with tempfile.TemporaryDirectory(prefix="peak-attach-module-") as dirname:
     root = Path(dirname)
+    other = root / "other-module.so"
+    shutil.copyfile(library, other)
+    targets = [
+        (library, "peak_attach_plugin_target"),
+        (library, "peak_attach_plugin_extra"),
+        (other, "peak_attach_plugin_target"),
+        (library, "peak_attach_plugin_last"),
+    ]
+    requested = targets.copy()
+    check_skipped = platform.machine() == "x86_64"
+    if check_skipped:
+        requested.insert(2, (other, "peak_attach_plugin_short"))
+    selectors = ",".join(f"{owner}!{symbol}" for owner, symbol in requested)
     with (root / "fixture.log").open("w+") as log:
-        target = subprocess.Popen([fixture, library], env=env, stdout=subprocess.PIPE,
+        target = subprocess.Popen([fixture, library, str(other)], env=env, stdout=subprocess.PIPE,
                                   stderr=log, stdin=subprocess.PIPE,
                                   start_new_session=True)
         try:
@@ -23,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="peak-attach-module-") as dirname:
             assert target.stdout.readline() == b"ready\n", target.poll()
             cli = subprocess.Popen(
                 [launcher, str(target.pid), "--agent", agent, "--target",
-                 f"{library}!peak_attach_plugin_target", "--output", str(root / "profile")],
+                 selectors, "--output", str(root / "profile")],
                 env={**env, "PEAK_HEARTBEAT_INTERVAL": "0"}, stdout=log, stderr=log,
                 start_new_session=True,
             )
@@ -37,14 +52,19 @@ with tempfile.TemporaryDirectory(prefix="peak-attach-module-") as dirname:
                     except subprocess.TimeoutExpired:
                         os.killpg(cli.pid, signal.SIGKILL)
                         cli.wait(timeout=5)
+            if check_skipped:
+                log.seek(0)
+                assert "4 installed, 0 pending, 1 skipped" in log.read()
             target.stdin.write(b"Q")
             target.stdin.flush()
             assert target.wait(timeout=10) == 0
             report, = root.glob("profile*.csv")
             with report.open() as stream:
-                rows = [row for row in csv.DictReader(stream)
-                        if "peak_attach_plugin_target" in row["function"]]
-                assert sum(int(row["count"]) for row in rows) == 10, rows
+                rows = {row["function"]: int(row["count"])
+                        for row in csv.DictReader(stream)
+                        if "peak_attach_plugin_" in row["function"]}
+                assert rows == {f"{owner}!{symbol}": 10
+                                for owner, symbol in targets}, rows
         except AssertionError:
             log.seek(0)
             print(log.read(), file=sys.stderr)

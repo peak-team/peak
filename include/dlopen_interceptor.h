@@ -88,6 +88,23 @@ void dlopen_interceptor_enable_dynamic_attach(void);
 gboolean dlopen_interceptor_pin_startup_target(gpointer address,
                                                 const char* expected_path,
                                                 void** handle_out);
+typedef struct _PeakDlopenStartupPin {
+    void* handle;
+    struct _PeakDlopenStartupPin* owner;
+    gboolean installed;
+} PeakDlopenStartupPin;
+
+typedef struct {
+    PeakDlopenStartupPin* pin; /* Borrowed until the startup pin array is freed. */
+    GumModule* module;        /* Owned reference supplies the verified path. */
+    guintptr start, end;
+} PeakDlopenStartupPinCache;
+
+/* On success, storage->owner identifies the slot holding the reference, or
+ * NULL for the main executable. A slot with a handle owns one reference. */
+gboolean dlopen_interceptor_pin_startup_target_cached(
+    gpointer address, const char* expected_path, PeakDlopenStartupPin* storage,
+    PeakDlopenStartupPinCache* cache);
 void dlopen_interceptor_finish_startup_pin(void* handle, gboolean installed);
 #endif
 

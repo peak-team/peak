@@ -385,6 +385,10 @@ entries, reclaimed/deferred totals, pending high-water mark, fixed 64-entry
 budget, and 100 ms minimum scan interval. These scans run only on the controller
 slow path; target callbacks do not perform registry searches or `/proc` access.
 
+On Linux Arm64, preload retries the `pthread_join()` hook with an ordinary Gum
+replacement when a short libc entry cannot take the fast redirect. PEAK warns
+if it cannot install the join hook and therefore cannot reuse joined slots.
+
 Every text and stats CSV report includes a capability manifest for CPU targets,
 strict mutation, CUDA, memory tracking, JIT input, dynamic DSO discovery, and
 the selected output transport. Each row distinguishes `requested`, `compiled`,

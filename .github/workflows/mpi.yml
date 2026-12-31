@@ -20,9 +20,87 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4      
     - name: Setup MPI
+      if: matrix.mpi != 'intelmpi'
       uses: mpi4py/setup-mpi@v1
       with:
         mpi: ${{ matrix.mpi }}
+
+    # Intel's official PyPI SDK is independent of the oneAPI APT index.
+    # Pin the SDK, runtime and fabric together; keep the same Intel MPI lane.
+    - name: Setup Intel MPI
+      if: matrix.mpi == 'intelmpi'
+      shell: bash
+      run: |
+        set -euo pipefail
+        mpi_root="$RUNNER_TEMP/peak-intel-mpi"
+        python3 -m venv "$mpi_root"
+        cat > "$RUNNER_TEMP/peak-intel-mpi-requirements.txt" <<'EOF'
+        impi-devel==2021.20.0 --hash=sha256:aa833e79a577af1033aba3adb52e4c3fa49c542fbe15475c36066a1dd578e31d
+        impi-rt==2021.20.0 --hash=sha256:0868fb40dfbf31c40ad7125253ef0b86bb327287deeeb00e8d5a8e5d36a12b18
+        modified-libfabric==2.7.10 --hash=sha256:e1f5720ec02e42aeb6cee1c0e2cf46d19e93955173423fc7ae3bde4874784844
+        EOF
+        "$mpi_root/bin/python" -m pip install --only-binary=:all: --require-hashes \
+          --index-url https://pypi.org/simple -r "$RUNNER_TEMP/peak-intel-mpi-requirements.txt"
+        "$mpi_root/bin/python" -m pip check
+        # The wheel places the GNU Fortran modules under include/mpi/gfortran,
+        # but its mpif90 wrapper selects include/gfortran/<compiler-version>.
+        # Alias the actual vendor-supplied modules, never an empty directory.
+        if [[ ! -e "$mpi_root/include/gfortran" ]]; then
+          test -d "$mpi_root/include/mpi/gfortran"
+          ln -s mpi/gfortran "$mpi_root/include/gfortran"
+        fi
+        export I_MPI_ROOT="$mpi_root" I_MPI_CC=gcc I_MPI_CXX=g++ I_MPI_F90=gfortran
+        export PATH="$mpi_root/bin:$PATH"
+        export LD_LIBRARY_PATH="$mpi_root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        mpicc -show
+        mpicxx -show
+        mpif90 -show
+        mpirun --version
+        # Check the library (not just the launcher) and execute a real collective.
+        cat > "$RUNNER_TEMP/peak-intel-mpi-smoke.c" <<'EOF'
+        #include <mpi.h>
+        #include <stdio.h>
+        #include <string.h>
+        int main(int argc, char **argv) {
+            int rank, size, sum, length;
+            char version[MPI_MAX_LIBRARY_VERSION_STRING];
+            MPI_Init(&argc, &argv);
+            MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+            MPI_Comm_size(MPI_COMM_WORLD, &size);
+            MPI_Allreduce(&rank, &sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Get_library_version(version, &length);
+            if (rank == 0) printf("%.*s\n", length, version);
+            MPI_Finalize();
+            return size == 2 && sum == 1 && strstr(version, "Intel(R) MPI Library 2021.20.0") ? 0 : 1;
+        }
+        EOF
+        mpicc "$RUNNER_TEMP/peak-intel-mpi-smoke.c" -o "$RUNNER_TEMP/peak-intel-mpi-smoke"
+        timeout 30 mpiexec -n 2 "$RUNNER_TEMP/peak-intel-mpi-smoke"
+        cat > "$RUNNER_TEMP/peak-intel-mpi-smoke.f90" <<'EOF'
+        program smoke
+          use mpi
+          implicit none
+          integer :: rank, n, total, ierr, length
+          character(MPI_MAX_LIBRARY_VERSION_STRING) :: version
+          call MPI_Init(ierr)
+          call MPI_Comm_rank(MPI_COMM_WORLD, rank, ierr)
+          call MPI_Comm_size(MPI_COMM_WORLD, n, ierr)
+          call MPI_Allreduce(rank, total, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, ierr)
+          call MPI_Get_library_version(version, length, ierr)
+          call MPI_Finalize(ierr)
+          if (n /= 2 .or. total /= 1 .or. index(version, "Intel(R) MPI Library 2021.20.0") == 0) stop 1
+        end program
+        EOF
+        mpif90 "$RUNNER_TEMP/peak-intel-mpi-smoke.f90" -o "$RUNNER_TEMP/peak-intel-mpi-smoke-f"
+        timeout 30 mpiexec -n 2 "$RUNNER_TEMP/peak-intel-mpi-smoke-f"
+        printf '%s\n' "$mpi_root/bin" >> "$GITHUB_PATH"
+        {
+          printf 'I_MPI_ROOT=%s\n' "$I_MPI_ROOT"
+          printf 'I_MPI_CC=%s\n' "$I_MPI_CC"
+          printf 'I_MPI_CXX=%s\n' "$I_MPI_CXX"
+          printf 'I_MPI_F90=%s\n' "$I_MPI_F90"
+          printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH"
+        } >> "$GITHUB_ENV"
 
     - name: Install test dependencies
       run: |
