@@ -137,19 +137,30 @@ clock_gettime_for_test(clockid_t clock_id, struct timespec* ts)
 static int
 test_deadline_times_out(void)
 {
-    int detach_signal = -1;
+    PeakHeldThread held = {.tid = 1234, .attached = 1};
 
     reset_fixture();
     wait_steps[wait_step_count++] = (WaitStep){0, 0, 0};
-    clock_values[clock_value_count++] = 100L;
-    clock_values[clock_value_count++] =
-        100L + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS;
+    clock_values[clock_value_count++] = 100L + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS;
 
     errno = 0;
-    CHECK(wait_for_ptrace_stop(1234, &detach_signal) == -1);
+    CHECK(wait_for_ptrace_stop(&held, 100L + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS) == -1);
     CHECK(errno == ETIMEDOUT);
-    CHECK(detach_signal == 0);
+    CHECK(!held.stop_valid);
     CHECK(waitpid_calls == 1);
+    CHECK(sigtimedwait_calls == 0);
+    return 0;
+}
+
+static int
+test_interruptions_do_not_extend_deadline(void)
+{
+    PeakHeldThread held = {.tid = 1234, .attached = 1};
+    reset_fixture();
+    wait_steps[wait_step_count++] = (WaitStep){-1, 0, EINTR};
+    clock_values[clock_value_count++] = 100L + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS;
+    CHECK(wait_for_ptrace_stop(&held, 100L + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS) == -1);
+    CHECK(errno == ETIMEDOUT && !held.stop_valid);
     CHECK(sigtimedwait_calls == 0);
     return 0;
 }
@@ -157,16 +168,16 @@ test_deadline_times_out(void)
 static int
 test_no_child_failure_propagates(void)
 {
-    int detach_signal = -1;
+    PeakHeldThread held = {.tid = 1234, .attached = 1};
 
     reset_fixture();
     wait_steps[wait_step_count++] = (WaitStep){-1, 0, ECHILD};
     clock_values[clock_value_count++] = 100L;
 
     errno = 0;
-    CHECK(wait_for_ptrace_stop(1234, &detach_signal) == -1);
+    CHECK(wait_for_ptrace_stop(&held, 100L + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS) == -1);
     CHECK(errno == ECHILD);
-    CHECK(detach_signal == 0);
+    CHECK(!held.stop_valid);
     CHECK(waitpid_calls == 1);
     CHECK(sigtimedwait_calls == 0);
     return 0;
@@ -176,7 +187,7 @@ static int
 test_coalesced_sigchld_wake_consumes_target_stop(void)
 {
     const pid_t target_tid = 1234;
-    int detach_signal = -1;
+    PeakHeldThread held = {.tid = target_tid, .attached = 1};
 
     reset_fixture();
     wait_steps[wait_step_count++] = (WaitStep){0, 0, 0};
@@ -186,8 +197,8 @@ test_coalesced_sigchld_wake_consumes_target_stop(void)
     clock_values[clock_value_count++] = 100L;
     clock_values[clock_value_count++] = 101L;
 
-    CHECK(wait_for_ptrace_stop(target_tid, &detach_signal) == 0);
-    CHECK(detach_signal == SIGSTOP);
+    CHECK(wait_for_ptrace_stop(&held, 100L + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS) == 0);
+    CHECK(held.stop_valid && held.detach_signal == SIGSTOP);
     CHECK(waitpid_calls == 2);
     CHECK(sigtimedwait_calls == 1);
     CHECK(call_sequence_length == 3);
@@ -201,7 +212,7 @@ static int
 test_unrelated_sigchld_wake_precedes_target_progress(void)
 {
     const pid_t target_tid = 1234;
-    int detach_signal = -1;
+    PeakHeldThread held = {.tid = target_tid, .attached = 1};
 
     reset_fixture();
     wait_steps[wait_step_count++] = (WaitStep){0, 0, 0};
@@ -214,8 +225,8 @@ test_unrelated_sigchld_wake_precedes_target_progress(void)
     clock_values[clock_value_count++] = 101L;
     clock_values[clock_value_count++] = 102L;
 
-    CHECK(wait_for_ptrace_stop(target_tid, &detach_signal) == 0);
-    CHECK(detach_signal == SIGSTOP);
+    CHECK(wait_for_ptrace_stop(&held, 100L + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS) == 0);
+    CHECK(held.stop_valid && held.detach_signal == SIGSTOP);
     CHECK(waitpid_calls == 3);
     CHECK(sigtimedwait_calls == 2);
     CHECK(call_sequence_length == 5);
@@ -231,6 +242,7 @@ int
 main(void)
 {
     if (test_deadline_times_out() != 0 ||
+        test_interruptions_do_not_extend_deadline() != 0 ||
         test_no_child_failure_propagates() != 0 ||
         test_coalesced_sigchld_wake_consumes_target_stop() != 0 ||
         test_unrelated_sigchld_wake_precedes_target_progress() != 0) {

@@ -216,13 +216,13 @@ can operate on Gum's live data structures.
 
 Cleanup distinguishes a seized but running task from a task with a consumed
 ptrace-stop event. It interrupts and waits for running tracees before attempting
-detach, preserving genuine delivery signals. A timed-out step is handled only
-with bounded, task-owned stop recovery; unknown stop or release state still
-fails closed. An EPERM from SEIZE is retryable only when the exact task is
-independently proven exited. If no tracee is held, the helper checks access to
-the target's memory before proceeding with writes; a failed open before any
-write is not reported as mutation. Once a write has been attempted, uncertain
-or incomplete code changes are still fatal.
+detach, preserving genuine delivery signals. A single cleanup deadline bounds task-owned wait/retry work. A known
+completed step can be released without delivering its synthetic trap; a genuine
+delivery stop retains the application signal. An unproved x86 syscall-step
+completion fails closed, not by continuing arbitrary application instructions. An EPERM from SEIZE is retryable only when the exact task is
+independently proven exited. A failed memory open or read-before-poke is not reported as mutation.
+Actual write attempts mark the transaction; uncertain or partial writes still
+fail closed, without a redundant permission preflight.
 
 ### Strict signal backend
 

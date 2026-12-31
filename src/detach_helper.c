@@ -40,6 +40,7 @@ typedef struct {
     int stop_status;
     pid_t pid;
     int step_inflight;
+    uint64_t step_pc;
 } PeakHeldThread;
 
 static PeakHeldThread held_threads[PEAK_DETACH_HELPER_MAX_THREADS];
@@ -47,7 +48,6 @@ static size_t held_thread_count = 0;
 
 #if defined(PEAK_DETACH_HELPER_ENABLE_TEST_HOOKS)
 static int test_stop_retry_injected = 0;
-static int test_preflight_open_errno = 0;
 
 static int
 test_env_enabled(const char* name)
@@ -141,49 +141,41 @@ monotonic_milliseconds(void)
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
-static PeakHeldThread* find_held_thread(pid_t tid);
-static int wait_for_ptrace_stop(pid_t tid, int* detach_signal_out);
-static int recover_inflight_step(PeakHeldThread* thread, long deadline);
+static int wait_for_ptrace_stop(PeakHeldThread* held, long deadline);
+static int classify_inflight_step_stop(PeakHeldThread* held);
 
-/* A consumed wait event belongs to this held record until it is resumed or
- * detached. Keep the real delivery signal even if a later operation fails. */
-static void
-record_wait_event(PeakHeldThread* held, int status)
+static int
+task_has_exited(pid_t pid, pid_t tid)
 {
-    if (WIFEXITED(status) || WIFSIGNALED(status)) {
-        held->attached = 0;
-        held->stop_valid = 0;
-        held->step_inflight = 0;
-        return;
-    }
-    if (!WIFSTOPPED(status)) {
-        return;
-    }
-    held->stop_valid = 1;
-    held->stop_status = status;
-    held->detach_signal = (status >> 16) == PEAK_DETACH_PTRACE_EVENT_STOP
-        ? 0 : WSTOPSIG(status);
+    return pid > 0 && tid > 0 &&
+        syscall(SYS_tgkill, pid, tid, 0) < 0 && errno == ESRCH;
 }
 
-/* Collect only this owned task, never an application-wide child wait. */
+/* A consumed wait event belongs to this held record until it is resumed or
+ * detached. Never interpret ESRCH alone from ptrace as loss of ownership. */
 static int
 collect_stop_event(PeakHeldThread* held)
 {
     int status = 0;
-    pid_t waited;
-    do {
-        waited = waitpid(held->tid, &status, __WALL | WNOHANG);
-    } while (waited < 0 && errno == EINTR);
+    pid_t waited = waitpid(held->tid, &status, __WALL | WNOHANG);
     if (waited == held->tid) {
-        record_wait_event(held, status);
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            held->attached = 0;
+            held->stop_valid = 0;
+            held->step_inflight = 0;
+        } else if (WIFSTOPPED(status)) {
+            held->stop_valid = 1;
+            held->stop_status = status;
+            held->detach_signal = (status >> 16) == PEAK_DETACH_PTRACE_EVENT_STOP
+                ? 0 : WSTOPSIG(status);
+        }
         return held->stop_valid ? 1 : 0;
     }
     if (waited < 0 && errno == ECHILD) {
-        char path[64];
-        snprintf(path, sizeof(path), "/proc/%ld", (long)held->tid);
-        if (access(path, F_OK) != 0 && errno == ENOENT) {
+        if (task_has_exited(held->pid, held->tid)) {
             held->attached = 0;
             held->stop_valid = 0;
+            held->step_inflight = 0;
             return 0;
         }
         errno = ECHILD;
@@ -192,46 +184,51 @@ collect_stop_event(PeakHeldThread* held)
 }
 
 static int
-release_held_thread(PeakHeldThread* held)
+release_held_thread(PeakHeldThread* held, long deadline)
 {
-    if (!held->attached) {
-        return 0;
-    }
-    if (held->step_inflight) {
-        return recover_inflight_step(held,
-            monotonic_milliseconds() + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS);
-    }
-    if (!held->stop_valid && collect_stop_event(held) < 0) {
-        return -1;
-    }
-    if (!held->attached) {
-        return 0;
-    }
+    if (!held->attached) return 0;
     if (!held->stop_valid) {
-        if (ptrace(PTRACE_INTERRUPT, held->tid, NULL, NULL) != 0 &&
-            errno != ESRCH) {
-            return -1;
-        }
-        /* Cleanup has the existing bounded stop allowance, independent of
-         * the STOP snapshot work deadline. */
-        if (wait_for_ptrace_stop(held->tid, &held->detach_signal) != 0) {
-            return held->attached ? -1 : 0;
+        int collected;
+        do {
+            collected = collect_stop_event(held);
+        } while (collected < 0 && errno == EINTR &&
+                 monotonic_milliseconds() < deadline);
+        if (collected < 0) return -1;
+        if (!held->attached) return 0;
+        if (!held->stop_valid) {
+            /* If a stop is already pending INTERRUPT can return ESRCH.
+             * Wait only for this task, then require a consumed stop event. */
+            int rc;
+            do {
+                rc = ptrace(PTRACE_INTERRUPT, held->tid, NULL, NULL);
+            } while (rc != 0 && errno == EINTR &&
+                     monotonic_milliseconds() < deadline);
+            if (rc != 0 && errno != ESRCH) return -1;
+            if (wait_for_ptrace_stop(held, deadline) != 0)
+                return held->attached ? -1 : 0;
         }
     }
-    /* Never skip a possible explicit detach because work time has elapsed. */
-    if (ptrace(PTRACE_DETACH, held->tid, NULL,
-               (void*)(intptr_t)held->detach_signal) == 0) {
-        return 0;
-    }
-    if (errno == ESRCH) {
-        int detach_errno = errno;
-        (void)collect_stop_event(held);
-        if (!held->attached) {
+
+    if (held->step_inflight && classify_inflight_step_stop(held) < 0)
+        return -1;
+
+    /* Attempt every already-stopped peer even if the cleanup budget expired.
+     * Only a proven exit discharges ownership when DETACH itself fails. */
+    for (;;) {
+        if (ptrace(PTRACE_DETACH, held->tid, NULL,
+                   (void*)(intptr_t)held->detach_signal) == 0)
             return 0;
+        int error = errno;
+        if (error == ESRCH) {
+            (void)collect_stop_event(held);
+            if (!held->attached)
+                return 0;
         }
-        errno = detach_errno;
+        errno = error;
+        if ((error != EINTR && error != EAGAIN) ||
+            monotonic_milliseconds() >= deadline)
+            return -1;
     }
-    return -1;
 }
 
 static PeakDetachHelperStatus
@@ -239,13 +236,14 @@ detach_held_threads(int* errno_out)
 {
     PeakDetachHelperStatus status = PEAK_DETACH_HELPER_STATUS_OK;
     size_t retained_count = 0;
+    long deadline = monotonic_milliseconds() + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS;
 
     if (errno_out != NULL) {
         *errno_out = 0;
     }
 
     for (size_t i = 0; i < held_thread_count; i++) {
-        if (release_held_thread(&held_threads[i]) != 0) {
+        if (release_held_thread(&held_threads[i], deadline) != 0) {
             if (errno_out != NULL && *errno_out == 0) {
                 *errno_out = errno;
             }
@@ -348,72 +346,41 @@ parse_tid_name(const char* name, pid_t* tid_out)
 }
 
 static int
-wait_for_ptrace_stop(pid_t tid, int* detach_signal_out)
+wait_for_ptrace_stop(PeakHeldThread* held, long deadline)
 {
     sigset_t sigchld_mask;
-    long deadline = monotonic_milliseconds() + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS;
-
     sigemptyset(&sigchld_mask);
     sigaddset(&sigchld_mask, SIGCHLD);
 
-    if (detach_signal_out != NULL) {
-        *detach_signal_out = 0;
-    }
-
     for (;;) {
-        int status = 0;
-        pid_t waited = waitpid(tid, &status, __WALL | WNOHANG);
-
-        if (waited < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+        int collected = collect_stop_event(held);
+        if (!held->attached) {
+            errno = ESRCH;
             return -1;
         }
-        if (waited == 0) {
-            long remaining_ms = deadline - monotonic_milliseconds();
-            struct timespec timeout;
-            int signal_number;
-
-            if (remaining_ms <= 0) {
-                errno = ETIMEDOUT;
-                return -1;
-            }
-
-            timeout.tv_sec = remaining_ms / 1000L;
-            timeout.tv_nsec = (remaining_ms % 1000L) * 1000000L;
-            signal_number = sigtimedwait(&sigchld_mask, NULL, &timeout);
-            if (signal_number == SIGCHLD ||
-                (signal_number < 0 && errno == EINTR)) {
-                continue;
-            }
-            if (signal_number < 0 && errno == EAGAIN) {
-                errno = ETIMEDOUT;
-            }
-            if (signal_number < 0) {
-                return -1;
-            }
-            continue;
-        }
-
-        PeakHeldThread* held = find_held_thread(tid);
-        if (held != NULL) {
-            record_wait_event(held, status);
-        }
-        if (WIFSTOPPED(status)) {
-            int detach_signal = 0;
-
-            if ((status >> 16) != PEAK_DETACH_PTRACE_EVENT_STOP) {
-                detach_signal = WSTOPSIG(status);
-            }
-            if (detach_signal_out != NULL) {
-                *detach_signal_out = detach_signal;
-            }
+        if (collected > 0)
             return 0;
-        }
+        if (collected < 0 && errno != EINTR)
+            return -1;
 
-        if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            errno = ESRCH;
+        long remaining_ms = deadline - monotonic_milliseconds();
+        if (remaining_ms <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (collected < 0)
+            continue;
+        struct timespec timeout = {
+            .tv_sec = remaining_ms / 1000L,
+            .tv_nsec = (remaining_ms % 1000L) * 1000000L
+        };
+        int signal_number = sigtimedwait(&sigchld_mask, NULL, &timeout);
+        if (signal_number == SIGCHLD ||
+            (signal_number < 0 && errno == EINTR))
+            continue;
+        if (signal_number < 0) {
+            if (errno == EAGAIN)
+                errno = ETIMEDOUT;
             return -1;
         }
     }
@@ -613,7 +580,7 @@ static int
 seize_errno_after_exit_check(pid_t pid, pid_t tid, int error)
 {
     if (error != EPERM || pid <= 0 || tid <= 0) return error;
-    if (syscall(SYS_tgkill, pid, tid, 0) == -1 && errno == ESRCH) return ESRCH;
+    if (task_has_exited(pid, tid)) return ESRCH;
     char path[96], line[256];
     snprintf(path, sizeof(path), "/proc/%ld/task/%ld/status", (long)pid, (long)tid);
     FILE* status = fopen(path, "r");
@@ -630,11 +597,6 @@ seize_errno_after_exit_check(pid_t pid, pid_t tid, int error)
     fclose(status);
     return exited ? ESRCH : error;
 }
-#ifdef PEAK_DETACH_HELPER_ENABLE_TEST_HOOKS
-int peak_detach_helper_test_seize_errno(pid_t pid, pid_t tid, int error) {
-    return seize_errno_after_exit_check(pid, tid, error);
-}
-#endif
 
 static PeakDetachHelperStatus
 stop_target_threads(int fd, pid_t pid, pid_t controller_tid, int* errno_out)
@@ -717,13 +679,7 @@ restart_stop_snapshot:
             }
 
             PeakHeldThread* held_thread = &held_threads[held_thread_count];
-            held_thread->tid = tid;
-            held_thread->attached = 1;
-            held_thread->detach_signal = 0;
-            held_thread->stop_valid = 0;
-            held_thread->stop_status = 0;
-            held_thread->pid = pid;
-            held_thread->step_inflight = 0;
+            *held_thread = (PeakHeldThread){.tid = tid, .pid = pid, .attached = 1};
             held_thread_count++;
 
             if (ptrace(PTRACE_INTERRUPT, tid, NULL, NULL) != 0) {
@@ -745,7 +701,7 @@ restart_stop_snapshot:
                 return status;
             }
 
-            if (wait_for_ptrace_stop(tid, &held_thread->detach_signal) != 0) {
+            if (wait_for_ptrace_stop(held_thread, deadline) != 0) {
                 PeakDetachHelperStatus intended_status;
                 *errno_out = errno;
                 closedir(task_dir);
@@ -853,59 +809,30 @@ restart_stop_snapshot:
     return PEAK_DETACH_HELPER_STATUS_OK;
 }
 
-static int
-open_tracee_memory_rw(pid_t pid)
+static ssize_t
+write_memory_via_proc_mem(pid_t pid, uint64_t address, const uint8_t* bytes,
+                          size_t size, int* write_started)
 {
     char mem_path[64];
-
-#if defined(PEAK_DETACH_HELPER_ENABLE_TEST_HOOKS)
-    if (test_preflight_open_errno != 0) {
-        errno = test_preflight_open_errno;
-        return -1;
-    }
-#endif
-
     snprintf(mem_path, sizeof(mem_path), "/proc/%ld/mem", (long)pid);
-    return open(mem_path, O_RDWR | O_CLOEXEC);
-}
-
-static int
-write_memory_via_proc_mem(pid_t pid,
-                          uint64_t address,
-                          const uint8_t* bytes,
-                          size_t size,
-                          int* write_started)
-{
-    int fd;
-    ssize_t written;
-
-    fd = open_tracee_memory_rw(pid);
-    if (fd < 0) {
+    int fd = open(mem_path, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
         return -1;
-    }
 
-    /* An opened fd alone cannot have mutated bytes. Once a write is
-     * attempted, any uncertainty (including a short write) is fatal. */
+    /* Opening alone cannot mutate bytes. Record actual write attempts, not
+     * a preceding permission check whose result could already be stale. */
     *write_started = 1;
-    written = pwrite(fd, bytes, size, (off_t)address);
+    ssize_t written = pwrite(fd, bytes, size, (off_t)address);
     int saved_errno = errno;
     close(fd);
     errno = saved_errno;
-
-    if (written < 0 || (size_t)written != size) {
-        if (written >= 0) {
-            errno = EIO;
-        }
-        return -1;
-    }
-
-    return 0;
+    return written;
 }
 
 static int
 write_memory_via_ptrace(uint64_t address,
                         const uint8_t* bytes,
-                        size_t size)
+                        size_t size, int* write_started)
 {
     if (held_thread_count == 0) {
         errno = ESRCH;
@@ -936,6 +863,7 @@ write_memory_via_ptrace(uint64_t address,
         memcpy(word_bytes + offset, bytes + (cursor - start), chunk);
         memcpy(&word, word_bytes, sizeof(word));
 
+        *write_started = 1;
         if (ptrace(PTRACE_POKETEXT, tid, (void*)(uintptr_t)aligned,
                    (void*)word) != 0) {
             return -1;
@@ -959,15 +887,19 @@ write_tracee_memory(pid_t pid,
         return -1;
     }
 
-    if (write_memory_via_proc_mem(pid, address, bytes, size, write_started) == 0) {
+    ssize_t written = write_memory_via_proc_mem(pid, address, bytes, size, write_started);
+    if (written == (ssize_t)size)
         return 0;
+    if (written > 0) {
+        /* Do not try to repair a partly written instruction using a second
+         * mechanism. The transaction has an uncertain physical result. */
+        errno = EIO;
+        return -1;
     }
-    /* No tracee is available for ptrace in the sole-controller case. Preserve
-     * a failed open's errno and proof that no write was attempted. */
+    if (written == 0) errno = EIO;
     if (held_thread_count == 0)
         return -1;
-    *write_started = 1;
-    return write_memory_via_ptrace(address, bytes, size);
+    return write_memory_via_ptrace(address, bytes, size, write_started);
 }
 
 static int
@@ -1053,133 +985,62 @@ read_tracee_memory(pid_t pid, uint64_t address, uint8_t* bytes, size_t size)
     return read_memory_via_ptrace(address, bytes, size);
 }
 
-#if defined(__x86_64__) || defined(__amd64__)
+/* Return 1 for a proved completed single step, 0 for a real delivery or
+ * interrupted stop, and -1 when the stop cannot be classified. The current
+ * step's PC distinguishes a syscall-completion trap from an application
+ * breakpoint on x86. Never resume arbitrary code to manufacture a stop. */
 static int
-syscall_context(PeakHeldThread* thread, PeakRegs* regs)
+completed_step_stop(PeakHeldThread* held)
 {
-    uint8_t instruction[2];
-    if (peak_regs_get(thread->tid, regs) != 0) return -1;
-    if ((int64_t)regs->orig_rax < 0 || regs->rip < 2) {
-        errno = EPROTO; return -1;
-    }
-    if (read_tracee_memory(thread->pid, regs->rip - 2, instruction, 2) != 0)
+    if (!held->stop_valid) { errno = EPROTO; return -1; }
+    if ((held->stop_status >> 16) != 0 || held->detach_signal != SIGTRAP)
+        return 0;
+    siginfo_t info;
+    if (ptrace(PTRACE_GETSIGINFO, held->tid, NULL, &info) != 0)
         return -1;
-    if (instruction[0] != 0x0f || instruction[1] != 0x05) {
-        errno = EPROTO; return -1;
-    }
-    return 0;
-}
-#endif
-
-/* A timed-out STEP can leave syscall-exit work pending after INTERRUPT.
- * Drain only a verified x86 restart-syscall transition while still attached. */
-static int
-recover_inflight_step(PeakHeldThread* thread, long deadline)
-{
-    int interrupted = 0, draining = 0;
+    if (info.si_signo != SIGTRAP) { errno = EPROTO; return -1; }
+    int complete = info.si_code == TRAP_TRACE;
 #if defined(__x86_64__) || defined(__amd64__)
-    PeakRegs restart_regs = {0};
-#endif
-    for (;;) {
-        int collected = thread->stop_valid ? 1 : collect_stop_event(thread);
-        if (!thread->attached) return 0;
-        if (collected > 0) {
-            int signal_number = WSTOPSIG(thread->stop_status);
-            unsigned int event = (unsigned int)thread->stop_status >> 16;
-            siginfo_t info;
-            if (ptrace(PTRACE_GETSIGINFO, thread->tid, NULL, &info) != 0) {
-                if (errno == EINTR || errno == EAGAIN) {
-                    if (monotonic_milliseconds() < deadline) continue;
-                    errno = ETIMEDOUT;
-                }
+    if (!complete && info.si_code == TRAP_BRKPT) {
+        PeakRegs regs;
+        uint8_t opcode[2];
+        if (peak_regs_get(held->tid, &regs) != 0) return -1;
+        if ((int64_t)regs.orig_rax >= 0 && regs.rip >= 2 &&
+            regs.rip - 2 == held->step_pc) {
+            if (read_tracee_memory(held->pid, held->step_pc, opcode, sizeof(opcode)) != 0)
                 return -1;
-            }
-            int synthetic_trap = event == 0 && signal_number == SIGTRAP &&
-                info.si_signo == SIGTRAP &&
-                (info.si_code == TRAP_TRACE || info.si_code == TRAP_BRKPT);
-            if (synthetic_trap && info.si_code == TRAP_TRACE)
-                thread->detach_signal = 0;
-            int detachable = !draining && event == 0 &&
-                signal_number == SIGTRAP && info.si_signo == SIGTRAP &&
-                info.si_code == TRAP_TRACE;
-#if defined(__x86_64__) || defined(__amd64__)
-            if (!detachable && !draining) {
-                PeakRegs current;
-                if (peak_regs_get(thread->tid, &current) != 0) return -1;
-                /* Outside a syscall, DETACH clears current single-step state;
-                 * there is no cached syscall-exit work requiring a drain. */
-                if ((int64_t)current.orig_rax == -1) {
-                    int synthetic = event == PEAK_DETACH_PTRACE_EVENT_STOP &&
-                        signal_number == SIGTRAP && info.si_signo == SIGTRAP &&
-                        thread->detach_signal == 0;
-                    /* Preserve actual delivery stops, including kernel traps. */
-                    int delivery = event == 0 && info.si_signo == signal_number &&
-                        thread->detach_signal == signal_number;
-                    /* DETACH(0) preserves a genuine kernel group stop. */
-                    int group_stop = event == PEAK_DETACH_PTRACE_EVENT_STOP &&
-                        info.si_signo == signal_number && thread->detach_signal == 0 &&
-                        (signal_number == SIGSTOP || signal_number == SIGTSTP ||
-                         signal_number == SIGTTIN || signal_number == SIGTTOU);
-                    detachable = synthetic || delivery || group_stop;
-                }
-            }
-            if (!detachable && signal_number == SIGTRAP &&
-                info.si_signo == SIGTRAP &&
-                (thread->detach_signal == 0 || synthetic_trap)) {
-                PeakRegs current;
-                if (syscall_context(thread, &current) != 0) return -1;
-                thread->detach_signal = 0;
-                if (!draining && event == PEAK_DETACH_PTRACE_EVENT_STOP) {
-                    if ((int64_t)current.rax != -512 && (int64_t)current.rax != -513 &&
-                        (int64_t)current.rax != -514 && (int64_t)current.rax != -516) {
-                        errno = EPROTO; return -1;
-                    }
-                    if (!(monotonic_milliseconds() < deadline)) { errno = ETIMEDOUT; return -1; }
-                    if (ptrace(PTRACE_CONT, thread->tid, NULL, NULL) != 0) return -1;
-                    restart_regs = current;
-                    draining = 1;
-                    thread->stop_valid = 0;
-                    continue;
-                }
-                detachable = event == 0 && info.si_code == TRAP_BRKPT &&
-                    (!draining || (current.rip == restart_regs.rip &&
-                     current.orig_rax == restart_regs.orig_rax &&
-                     current.rax == restart_regs.rax));
-            }
-#else
-            /* Preserve main's explicit release of known stops on other
-             * architectures; only the verified syscall drain is x86-specific. */
-            int synthetic = event == PEAK_DETACH_PTRACE_EVENT_STOP &&
-                signal_number == SIGTRAP && info.si_signo == SIGTRAP &&
-                thread->detach_signal == 0;
-            int delivery = event == 0 && info.si_signo == signal_number &&
-                thread->detach_signal == signal_number;
-            int group_stop = event == PEAK_DETACH_PTRACE_EVENT_STOP &&
-                info.si_signo == signal_number && thread->detach_signal == 0 &&
-                (signal_number == SIGSTOP || signal_number == SIGTSTP ||
-                 signal_number == SIGTTIN || signal_number == SIGTTOU);
-            detachable = detachable || synthetic || delivery || group_stop;
-#endif
-            if (!detachable) { errno = EPROTO; return -1; }
-            if (ptrace(PTRACE_DETACH, thread->tid, NULL, (void*)(intptr_t)thread->detach_signal) == 0) {
-                thread->attached = 0;
-                thread->step_inflight = 0;
-                return 0;
-            }
-            if (errno != EINTR && errno != EAGAIN && errno != ESRCH) return -1;
-            if (errno == ESRCH) thread->stop_valid = 0;
-        } else if (collected < 0 && errno != EINTR && errno != EAGAIN) {
-            return -1;
-        } else if (!draining && !interrupted && !thread->stop_valid) {
-            if (!(monotonic_milliseconds() < deadline)) { errno = ETIMEDOUT; return -1; }
-            if (ptrace(PTRACE_INTERRUPT, thread->tid, NULL, NULL) == 0)
-                interrupted = 1;
-            else if (errno != EINTR && errno != EAGAIN && errno != ESRCH)
-                return -1;
+            complete = opcode[0] == 0x0f && opcode[1] == 0x05;
         }
-        if (monotonic_milliseconds() >= deadline) { errno = ETIMEDOUT; return -1; }
-        usleep(1000);
     }
+#endif
+    if (complete) {
+        held->step_inflight = 0;
+        held->detach_signal = 0;
+    }
+    return complete;
+}
+
+static int
+classify_inflight_step_stop(PeakHeldThread* held)
+{
+    int completed = completed_step_stop(held);
+    if (completed != 0) return completed < 0 ? -1 : 0;
+    unsigned event = (unsigned)held->stop_status >> 16;
+    if (event != 0 && event != PEAK_DETACH_PTRACE_EVENT_STOP) {
+        errno = EPROTO;
+        return -1;
+    }
+#if defined(__x86_64__) || defined(__amd64__)
+    /* DETACH releases an ordinary stopped instruction and clears step state.
+     * An interrupted syscall may still carry restart work; without a proved
+     * completion, fail closed rather than PTRACE_CONT through user code. */
+    PeakRegs regs;
+    if (peak_regs_get(held->tid, &regs) != 0) return -1;
+    if ((int64_t)regs.orig_rax != -1) { errno = EPROTO; return -1; }
+#endif
+    /* Preserve genuine signal-delivery stops, or DETACH(0) for a kernel
+     * PTRACE_EVENT_STOP. No real application SIGTRAP is swallowed here. */
+    return 0;
 }
 
 static int
@@ -1216,50 +1077,6 @@ pc_in_range(uint64_t pc, uint64_t address, uint32_t size)
     }
 
     return pc >= address && pc < finish;
-}
-
-static int
-wait_for_single_step_stop(pid_t tid, int* stop_signal_out)
-{
-    long deadline = monotonic_milliseconds() + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS;
-
-    if (stop_signal_out != NULL) {
-        *stop_signal_out = 0;
-    }
-
-    for (;;) {
-        int status = 0;
-        pid_t waited = waitpid(tid, &status, __WALL | WNOHANG);
-
-        if (waited < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (waited == 0) {
-            if (monotonic_milliseconds() >= deadline) {
-                errno = ETIMEDOUT;
-                return -1;
-            }
-            usleep(1000);
-            continue;
-        }
-        PeakHeldThread* held = find_held_thread(tid);
-        if (held != NULL) {
-            record_wait_event(held, status);
-        }
-        if (WIFSTOPPED(status)) {
-            if (stop_signal_out != NULL) {
-                *stop_signal_out = WSTOPSIG(status);
-            }
-            return 0;
-        }
-        if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            errno = ESRCH;
-            return -1;
-        }
-    }
 }
 
 static PeakDetachHelperStatus
@@ -1337,7 +1154,6 @@ apply_single_step_out_of_range_instruction(
 
     for (uint32_t step = 0; step < max_steps; step++) {
         uint64_t pc;
-        int stop_signal = 0;
 
         if (peak_regs_get(held_thread->tid, &regs) != 0) {
             *errno_out = errno;
@@ -1354,34 +1170,19 @@ apply_single_step_out_of_range_instruction(
         }
         held_thread->stop_valid = 0;
         held_thread->step_inflight = 1;
-        if (wait_for_single_step_stop(held_thread->tid, &stop_signal) != 0) {
+        held_thread->step_pc = pc;
+        if (wait_for_ptrace_stop(held_thread,
+                monotonic_milliseconds() + PEAK_DETACH_HELPER_STOP_TIMEOUT_MS) != 0) {
             *errno_out = errno;
             return *errno_out == ETIMEDOUT
                 ? PEAK_DETACH_HELPER_STATUS_TIMEOUT
                 : PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR;
         }
-        siginfo_t stop_info;
-        int have_stop_info = ptrace(PTRACE_GETSIGINFO, held_thread->tid,
-                                    NULL, &stop_info) == 0;
-        int trace_complete = stop_signal == SIGTRAP &&
-            (held_thread->stop_status >> 16) == 0 &&
-            have_stop_info &&
-            stop_info.si_signo == SIGTRAP && stop_info.si_code == TRAP_TRACE;
-#if defined(__x86_64__) || defined(__amd64__)
-        if (!trace_complete && stop_signal == SIGTRAP &&
-            (held_thread->stop_status >> 16) == 0 &&
-            have_stop_info &&
-            stop_info.si_signo == SIGTRAP && stop_info.si_code == TRAP_BRKPT &&
-            syscall_context(held_thread, &regs) == 0) {
-            trace_complete = 1;
-        }
-#endif
-        if (!trace_complete) {
-            *errno_out = EINTR;
+        int complete = completed_step_stop(held_thread);
+        if (complete != 1) {
+            *errno_out = complete < 0 ? errno : EINTR;
             return PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR;
         }
-        held_thread->step_inflight = 0;
-        held_thread->detach_signal = 0;
     }
 
     if (peak_regs_get(held_thread->tid, &regs) != 0) {
@@ -1395,60 +1196,6 @@ apply_single_step_out_of_range_instruction(
 
     return PEAK_DETACH_HELPER_STATUS_OK;
 }
-
-static PeakDetachHelperStatus
-preflight_write_memory_access(pid_t pid,
-                              const PeakDetachHelperInstruction* instructions,
-                              uint32_t instruction_count,
-                              int* errno_out)
-{
-    int fd;
-
-    if (held_thread_count != 0) {
-        return PEAK_DETACH_HELPER_STATUS_OK;
-    }
-
-    for (uint32_t i = 0; i < instruction_count; i++) {
-        if (instructions[i].action == PEAK_DETACH_HELPER_INSTRUCTION_WRITE_MEMORY) {
-            fd = open_tracee_memory_rw(pid);
-            if (fd < 0) {
-                if (errno_out != NULL) {
-                    *errno_out = errno;
-                }
-                return errno == EACCES || errno == EPERM ?
-                    PEAK_DETACH_HELPER_STATUS_PERMISSION_DENIED :
-                    PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR;
-            }
-            close(fd);
-            return PEAK_DETACH_HELPER_STATUS_OK;
-        }
-    }
-
-    return PEAK_DETACH_HELPER_STATUS_OK;
-}
-
-#ifdef PEAK_DETACH_HELPER_ENABLE_TEST_HOOKS
-PeakDetachHelperStatus
-peak_detach_helper_test_preflight_write_memory(pid_t pid,
-                                                int has_write,
-                                                size_t held_count,
-                                                int forced_open_errno,
-                                                int* errno_out)
-{
-    PeakDetachHelperInstruction instruction = {0};
-    const size_t saved_held_count = held_thread_count;
-    const int saved_open_errno = test_preflight_open_errno;
-
-    instruction.action = has_write ? PEAK_DETACH_HELPER_INSTRUCTION_WRITE_MEMORY : 0;
-    held_thread_count = held_count;
-    test_preflight_open_errno = forced_open_errno;
-    PeakDetachHelperStatus status = preflight_write_memory_access(
-        pid, &instruction, 1, errno_out);
-    test_preflight_open_errno = saved_open_errno;
-    held_thread_count = saved_held_count;
-    return status;
-}
-#endif
 
 static PeakDetachHelperStatus
 apply_write_instruction(pid_t pid,
@@ -1531,12 +1278,6 @@ apply_instructions(pid_t pid,
         }
     }
 
-    PeakDetachHelperStatus preflight_status =
-        preflight_write_memory_access(pid, instructions, instruction_count, errno_out);
-    if (preflight_status != PEAK_DETACH_HELPER_STATUS_OK) {
-        return preflight_status;
-    }
-
     PeakDetachHelperStatus verify_status =
         verify_no_unstopped_threads(pid, controller_tid, errno_out);
     if (verify_status != PEAK_DETACH_HELPER_STATUS_OK) {
@@ -1589,39 +1330,6 @@ apply_instructions(pid_t pid,
 
     return PEAK_DETACH_HELPER_STATUS_OK;
 }
-
-#ifdef PEAK_DETACH_HELPER_ENABLE_TEST_HOOKS
-PeakDetachHelperStatus
-peak_detach_helper_test_apply_denied_write(pid_t pid,
-                                           int forced_open_errno,
-                                           int* errno_out,
-                                           int* mutation_started_out)
-{
-    PeakDetachHelperInstruction instruction = {0};
-    const size_t saved_held_count = held_thread_count;
-    const int saved_open_errno = test_preflight_open_errno;
-    int mutation_started = -1;
-    PeakDetachHelperStatus status;
-
-    instruction.action = PEAK_DETACH_HELPER_INSTRUCTION_WRITE_MEMORY;
-    instruction.address = (uint64_t)(uintptr_t)&instruction;
-    instruction.size = 1;
-    held_thread_count = 0;
-    test_preflight_open_errno = forced_open_errno;
-    status = apply_instructions(pid,
-                                0,
-                                &instruction,
-                                1,
-                                errno_out,
-                                &mutation_started);
-    test_preflight_open_errno = saved_open_errno;
-    held_thread_count = saved_held_count;
-    if (mutation_started_out != NULL) {
-        *mutation_started_out = mutation_started;
-    }
-    return status;
-}
-#endif
 
 static int
 serve_protocol(int fd)
@@ -1755,18 +1463,6 @@ serve_protocol(int fd)
         }
     }
 }
-
-#ifdef PEAK_DETACH_HELPER_ENABLE_TEST_HOOKS
-PeakDetachHelperStatus
-peak_detach_helper_test_release_running(pid_t tid, int* error, size_t* retained)
-{
-    held_thread_count = 1;
-    held_threads[0] = (PeakHeldThread){.tid = tid, .pid = tid, .attached = 1};
-    PeakDetachHelperStatus status = detach_held_threads(error);
-    *retained = held_thread_count;
-    return status;
-}
-#endif
 
 #if !defined(PEAK_DETACH_HELPER_PTRACE_STOP_WAIT_UNIT_TEST)
 int

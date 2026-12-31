@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 #define PEAK_DETACH_HELPER_PTRACE_STOP_WAIT_UNIT_TEST 1
-#define PEAK_DETACH_HELPER_ENABLE_TEST_HOOKS 1
 #include "../../src/detach_helper.c"
 
 /* A disposable direct child intentionally enters the release routine while
@@ -29,11 +28,12 @@ int main(void)
     }
     for (int i = 0; i < 2; ++i) {
         int detail = 0;
-        size_t retained = 1;
-        if (peak_detach_helper_test_release_running(child, &detail, &retained) !=
-                PEAK_DETACH_HELPER_STATUS_OK || retained != 0) {
+        held_thread_count = 1;
+        held_threads[0] = (PeakHeldThread){.tid=child, .pid=child, .attached=1};
+        if (detach_held_threads(&detail) !=
+                PEAK_DETACH_HELPER_STATUS_OK || held_thread_count != 0) {
             fprintf(stderr, "running tracee release failed: errno=%d retained=%zu\n",
-                    detail, retained);
+                    detail, held_thread_count);
             goto out;
         }
         /* A second SEIZE is the kernel ownership witness. */
@@ -44,9 +44,10 @@ int main(void)
     }
     {
         int detail = 0;
-        size_t retained = 1;
-        if (peak_detach_helper_test_release_running(child, &detail, &retained) ==
-                PEAK_DETACH_HELPER_STATUS_OK && retained == 0)
+        held_thread_count = 1;
+        held_threads[0] = (PeakHeldThread){.tid=child, .pid=child, .attached=1};
+        if (detach_held_threads(&detail) ==
+                PEAK_DETACH_HELPER_STATUS_OK && held_thread_count == 0)
             rc = 0;
     }
 out:
