@@ -328,7 +328,8 @@ wait_for_detached_reclamation(ReclamationDiagnosticsFunction get_diagnostics,
         PeakPthreadReclamationDiagnostics diagnostics;
 
         get_diagnostics(&diagnostics);
-        if (diagnostics.reclaimed >= expected_reclaimed) {
+        if (diagnostics.reclaimed >= expected_reclaimed &&
+            diagnostics.pending == 0) {
             return 0;
         }
         usleep(10000);
@@ -390,10 +391,9 @@ run_join_detach_race_regression(
         fputs("missing join/detach race test hooks\n", stderr);
         return 1;
     }
-    get_diagnostics(&diagnostics);
-    uint64_t expected_reclaimed = diagnostics.reclaimed;
-
     for (int round = 0; round < RACE_ROUNDS; round++) {
+        get_diagnostics(&diagnostics);
+        uint64_t reclaimed_before = diagnostics.reclaimed;
         JoinDetachRace race = {
             .join_status = -1,
             .detach_status = -1,
@@ -452,8 +452,11 @@ run_join_detach_race_regression(
                     race.join_status, race.detach_status);
             return 1;
         }
-        if (race.join_status != 0) {
-            expected_reclaimed++;
+        if (race.detach_status == 0) {
+            /* Native join and detach can both succeed. Drain any pending
+             * retirement before its reclamation can satisfy a later round. */
+            uint64_t expected_reclaimed =
+                reclaimed_before + (race.join_status != 0);
             if (wait_for_detached_reclamation(get_diagnostics,
                                               expected_reclaimed) != 0) {
                 fputs("join/detach race detached winner was not reclaimed\n",
