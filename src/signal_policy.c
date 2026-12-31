@@ -273,25 +273,21 @@ peak_signal_policy_safe_read(void* dst, const void* src, size_t size)
     }
 #endif
 
-    if (real_syscall_fn == NULL || size > (size_t)SSIZE_MAX) {
+#if defined(SYS_pipe2) && defined(SYS_write) && defined(SYS_read) && defined(SYS_close)
+    if (real_syscall_fn == NULL || size > PIPE_BUF) {
         return 0;
     }
 
-#if defined(SYS_openat) && defined(SYS_pread64) && defined(SYS_close)
-    peak_signal_policy_enter_internal();
-    long fd = real_syscall_fn(SYS_openat,
-                              AT_FDCWD,
-                              "/proc/self/mem",
-                              O_RDONLY | O_CLOEXEC,
-                              0);
+    /* A kernel copy into a private pipe respects the source mapping's
+     * access permissions even when process_vm_readv is unavailable. */
+    int fds[2];
     long rc = -1;
-    if (fd >= 0) {
-        rc = real_syscall_fn(SYS_pread64,
-                             fd,
-                             dst,
-                             size,
-                             (off_t)(uintptr_t)src);
-        (void)real_syscall_fn(SYS_close, fd);
+    peak_signal_policy_enter_internal();
+    if (real_syscall_fn(SYS_pipe2, fds, (long)(O_CLOEXEC | O_NONBLOCK)) == 0) {
+        if (real_syscall_fn(SYS_write, (long)fds[1], src, size) == (long)size)
+            rc = real_syscall_fn(SYS_read, (long)fds[0], dst, size);
+        (void)real_syscall_fn(SYS_close, (long)fds[1]);
+        (void)real_syscall_fn(SYS_close, (long)fds[0]);
     }
     peak_signal_policy_leave_internal();
     return rc == (long)size;
@@ -683,12 +679,11 @@ peak_signal_policy_set_has_rt(const sigset_t* set)
 }
 
 static int
-peak_signal_policy_prepare_reserved_set_for_user(const sigset_t* set,
-                                                 const char* api)
+peak_signal_policy_should_check_mask(const void* set)
 {
     if (set == NULL || !peak_signal_policy_enabled_for_process() ||
         peak_signal_policy_is_internal()) {
-        return 1;
+        return 0;
     }
 
     /* Initial reservation publishes the candidate before the reservation
@@ -697,7 +692,13 @@ peak_signal_policy_prepare_reserved_set_for_user(const sigset_t* set,
     int candidate = atomic_load_explicit(&migration_candidate_signal,
                                          memory_order_acquire);
     int current = atomic_load_explicit(&reserved_signal, memory_order_acquire);
-    if ((current <= 0 && candidate <= 0) || !peak_signal_policy_set_has_rt(set)) {
+    return current > 0 || candidate > 0;
+}
+
+static int
+peak_signal_policy_check_readable_mask(const sigset_t* set, const char* api)
+{
+    if (!peak_signal_policy_set_has_rt(set)) {
         return 1;
     }
 
@@ -714,6 +715,14 @@ peak_signal_policy_prepare_reserved_set_for_user(const sigset_t* set,
     }
 
     return peak_signal_policy_migrate_and_unlock(signum, set, api);
+}
+
+static int
+peak_signal_policy_prepare_reserved_set_for_user(const sigset_t* set,
+                                                 const char* api)
+{
+    return !peak_signal_policy_should_check_mask(set) ||
+        peak_signal_policy_check_readable_mask(set, api);
 }
 
 static int
@@ -832,6 +841,9 @@ peak_signal_policy_prepare_event_for_user(const struct sigevent* evp,
                                                                api);
 }
 
+/* The kernel reads one 64-bit word on Linux x86-64 and Arm64. */
+#define PEAK_KERNEL_SIGSET_SIZE sizeof(uint64_t)
+
 static int
 peak_signal_policy_prepare_reserved_raw_set_for_user(const void* set,
                                                      size_t set_size,
@@ -841,9 +853,7 @@ peak_signal_policy_prepare_reserved_raw_set_for_user(const void* set,
      * sigset_t. Leave malformed sizes and unreadable pointers to the native
      * syscall, which supplies the appropriate EINVAL/EFAULT. */
     uint64_t bits;
-    if (set == NULL || set_size != sizeof(bits) ||
-        !peak_signal_policy_enabled_for_process() ||
-        peak_signal_policy_is_internal()) {
+    if (set_size != sizeof(bits) || !peak_signal_policy_should_check_mask(set)) {
         return 1;
     }
 
@@ -857,7 +867,7 @@ peak_signal_policy_prepare_reserved_raw_set_for_user(const void* set,
     sigset_t mask;
     sigemptyset(&mask);
     memcpy(&mask, &bits, sizeof(bits));
-    return peak_signal_policy_prepare_reserved_set_for_user(&mask, api);
+    return peak_signal_policy_check_readable_mask(&mask, api);
 }
 
 static void
@@ -1570,7 +1580,8 @@ sigwait(const sigset_t* set, int* sig)
     if (!peak_signal_policy_enabled_for_process()) {
         return real_sigwait_fn(set, sig);
     }
-    if (!peak_signal_policy_prepare_reserved_set_for_user(set, "sigwait")) {
+    if (!peak_signal_policy_prepare_reserved_raw_set_for_user(
+            set, PEAK_KERNEL_SIGSET_SIZE, "sigwait")) {
         return EINVAL;
     }
     return real_sigwait_fn(set, sig);
@@ -1587,8 +1598,8 @@ sigwaitinfo(const sigset_t* set, siginfo_t* info)
     if (!peak_signal_policy_enabled_for_process()) {
         return real_sigwaitinfo_fn(set, info);
     }
-    if (!peak_signal_policy_prepare_reserved_set_for_user(set,
-                                                          "sigwaitinfo")) {
+    if (!peak_signal_policy_prepare_reserved_raw_set_for_user(
+            set, PEAK_KERNEL_SIGSET_SIZE, "sigwaitinfo")) {
         return -1;
     }
     return real_sigwaitinfo_fn(set, info);
@@ -1607,8 +1618,8 @@ sigtimedwait(const sigset_t* set,
     if (!peak_signal_policy_enabled_for_process()) {
         return real_sigtimedwait_fn(set, info, timeout);
     }
-    if (!peak_signal_policy_prepare_reserved_set_for_user(set,
-                                                          "sigtimedwait")) {
+    if (!peak_signal_policy_prepare_reserved_raw_set_for_user(
+            set, PEAK_KERNEL_SIGSET_SIZE, "sigtimedwait")) {
         return -1;
     }
     return real_sigtimedwait_fn(set, info, timeout);
@@ -1625,7 +1636,8 @@ signalfd(int fd, const sigset_t* mask, int flags)
     if (!peak_signal_policy_enabled_for_process()) {
         return real_signalfd_fn(fd, mask, flags);
     }
-    if (!peak_signal_policy_prepare_reserved_set_for_user(mask, "signalfd")) {
+    if (!peak_signal_policy_prepare_reserved_raw_set_for_user(
+            mask, PEAK_KERNEL_SIGSET_SIZE, "signalfd")) {
         return -1;
     }
     return real_signalfd_fn(fd, mask, flags);
@@ -1651,7 +1663,8 @@ signalfd4(int fd, const sigset_t* mask, int sizemask, int flags)
         errno = ENOSYS;
         return -1;
     }
-    if (!peak_signal_policy_prepare_reserved_set_for_user(mask, "signalfd4")) {
+    if (!peak_signal_policy_prepare_reserved_raw_set_for_user(
+            mask, (size_t)sizemask, "signalfd4")) {
         return -1;
     }
     if (real_signalfd4_fn == NULL) {
@@ -1901,7 +1914,8 @@ sigsuspend(const sigset_t* mask)
     if (!peak_signal_policy_enabled_for_process()) {
         return real_sigsuspend_fn(mask);
     }
-    if (!peak_signal_policy_prepare_reserved_set_for_user(mask, "sigsuspend")) {
+    if (!peak_signal_policy_prepare_reserved_raw_set_for_user(
+            mask, PEAK_KERNEL_SIGSET_SIZE, "sigsuspend")) {
         return -1;
     }
     return real_sigsuspend_fn(mask);
@@ -1928,7 +1942,8 @@ pselect(int nfds,
                                timeout,
                                sigmask);
     }
-    if (!peak_signal_policy_prepare_reserved_set_for_user(sigmask, "pselect")) {
+    if (!peak_signal_policy_prepare_reserved_raw_set_for_user(
+            sigmask, PEAK_KERNEL_SIGSET_SIZE, "pselect")) {
         return -1;
     }
     return real_pselect_fn(nfds, readfds, writefds, exceptfds, timeout, sigmask);
@@ -1948,7 +1963,8 @@ ppoll(struct pollfd* fds,
     if (!peak_signal_policy_enabled_for_process()) {
         return real_ppoll_fn(fds, nfds, timeout, sigmask);
     }
-    if (!peak_signal_policy_prepare_reserved_set_for_user(sigmask, "ppoll")) {
+    if (!peak_signal_policy_prepare_reserved_raw_set_for_user(
+            sigmask, PEAK_KERNEL_SIGSET_SIZE, "ppoll")) {
         return -1;
     }
     return real_ppoll_fn(fds, nfds, timeout, sigmask);
@@ -2189,11 +2205,13 @@ peak_signal_policy_syscall_dispatch(long number,
 #endif
 #ifdef SYS_pselect6
         case SYS_pselect6:
-            if (a6 != 0) {
+            if (peak_signal_policy_should_check_mask((const void*)(uintptr_t)a6)) {
                 PeakSignalPolicyPselect6Sigmask sigmask;
-                if (peak_signal_policy_safe_read(&sigmask,
-                                                 (const void*)(uintptr_t)a6,
-                                                 sizeof(sigmask))) {
+                int saved_errno = errno;
+                int readable = peak_signal_policy_safe_read(
+                    &sigmask, (const void*)(uintptr_t)a6, sizeof(sigmask));
+                errno = saved_errno;
+                if (readable) {
                     if (!peak_signal_policy_prepare_reserved_raw_set_for_user(
                             sigmask.sigmask,
                             sigmask.sigsetsize,

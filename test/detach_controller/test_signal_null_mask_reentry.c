@@ -2,14 +2,21 @@
 #include "internal/signal_policy_internal.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/select.h>
+#include <sys/signalfd.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -163,40 +170,152 @@ static int raw_rt_controls(void)
     return failures;
 }
 
-static int unreadable_mask(void)
+/* Deny just the checked mask read. The fixture still runs the actual
+ * application syscall against the original user pointer. */
+static int deny_process_vm_read(void)
 {
-    int reserved = peak_signal_policy_reserved_signal();
-    if (reserved < SIGRTMIN || reserved > SIGRTMAX)
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_readv, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {
+        .len = sizeof(filter) / sizeof(filter[0]),
+        .filter = filter,
+    };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0 ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0)
+        return -1;
+
+    char from = 1, to = 0;
+    struct iovec src = { .iov_base = &from, .iov_len = 1 };
+    struct iovec dst = { .iov_base = &to, .iov_len = 1 };
+    return native_syscall(SYS_process_vm_readv, getpid(), &dst, 1UL,
+                          &src, 1UL, 0UL) == -1 && errno == EPERM ? 0 : -1;
+}
+
+static int poll_mask(int native, const sigset_t *set)
+{
+    int (*call)(struct pollfd *, nfds_t, const struct timespec *,
+                const sigset_t *) = ppoll;
+    if (native)
+        call = dlsym(RTLD_NEXT, "ppoll");
+    const struct timespec no_wait = {0};
+    return call(NULL, 0, &no_wait, set);
+}
+
+static int select_mask(int native, const sigset_t *set)
+{
+    int (*call)(int, fd_set *, fd_set *, fd_set *, const struct timespec *,
+                const sigset_t *) = pselect;
+    if (native)
+        call = dlsym(RTLD_NEXT, "pselect");
+    const struct timespec no_wait = {0};
+    return call(0, NULL, NULL, NULL, &no_wait, set);
+}
+
+static int signalfd_mask(int native, const sigset_t *set)
+{
+    int (*call)(int, const sigset_t *, int) = signalfd;
+    if (native)
+        call = dlsym(RTLD_NEXT, "signalfd");
+    return call(-1, set, SFD_CLOEXEC);
+}
+
+static int raw_mask(int native, const sigset_t *set)
+{
+    return (native ? native_syscall : syscall)(SYS_rt_sigprocmask,
+        (long)SIG_BLOCK, set, NULL, sizeof(uint64_t));
+}
+
+static int unreadable_mask_case(int (*call)(int, const sigset_t *),
+                                int active, int denied)
+{
+    peak_signal_policy_clear_reserved_signal();
+    int candidate = peak_signal_policy_choose_reserved_signal();
+    if (candidate < SIGRTMIN || candidate > SIGRTMAX)
         return 1;
-    uint64_t *set = mmap(NULL, sizeof(*set), PROT_READ | PROT_WRITE,
+    if (!active)
+        peak_signal_policy_clear_reserved_signal();
+
+    sigset_t *set = mmap(NULL, sizeof(*set), PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (set == MAP_FAILED)
         return 1;
-    *set = UINT64_C(1) << (reserved - 1);
-    if (mprotect(set, sizeof(*set), PROT_NONE) != 0) {
-        munmap(set, sizeof(*set));
+    if (sigemptyset(set) != 0 || sigaddset(set, candidate) != 0 ||
+        mprotect(set, sizeof(*set), PROT_NONE) != 0 ||
+        (denied && deny_process_vm_read() != 0))
         return 1;
+
+    int reserved = peak_signal_policy_reserved_signal();
+    int migrations = peak_signal_policy_migration_count();
+    int native_rc = call(1, set);
+    int native_errno = errno;
+    int wrapped_rc = call(0, set);
+    int wrapped_errno = errno;
+    int after = peak_signal_policy_reserved_signal();
+    int delta = peak_signal_policy_migration_count() - migrations;
+    if (native_rc == -1 && native_errno == EFAULT &&
+        wrapped_rc == native_rc && wrapped_errno == native_errno &&
+        after == reserved && delta == 0)
+        return 0;
+
+    fprintf(stderr, "mask native=%d/%d wrapped=%d/%d reservation=%d->%d migrations=%d\n",
+            native_rc, native_errno, wrapped_rc, wrapped_errno, reserved, after, delta);
+    return 1;
+}
+
+static int child_passed(pid_t child, int *status)
+{
+    if (child < 0)
+        return 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(*status) && WEXITSTATUS(*status) == 0;
+}
+
+static int unreadable_masks(void)
+{
+    const struct {
+        const char *name;
+        int (*call)(int, const sigset_t *);
+    } cases[] = {
+        {"ppoll", poll_mask},
+        {"pselect", select_mask},
+        {"signalfd", signalfd_mask},
+        {"rt_sigprocmask", raw_mask},
+    };
+    int failures = 0;
+    for (int denied = 0; denied <= 1; ++denied) {
+        for (int active = 0; active <= 1; ++active) {
+            for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+                pid_t child = fork();
+                if (child == 0) {
+                    alarm(2);
+                    _exit(unreadable_mask_case(cases[i].call, active, denied));
+                }
+                int status = 0;
+                int pass = child_passed(child, &status);
+                printf("unreadable %s active=%d denied=%d status=%d pass=%d\n",
+                       cases[i].name, active, denied, status, pass);
+                failures += !pass;
+            }
+        }
     }
 
-    int migrations = peak_signal_policy_migration_count();
-    int native_rc = native_syscall(SYS_rt_sigprocmask, SIG_BLOCK, set, NULL, sizeof(*set));
-    int native_errno = errno;
-    int raw_rc = syscall(SYS_rt_sigprocmask, SIG_BLOCK, set, NULL, sizeof(*set));
-    int raw_errno = errno;
-    int raw_ok = native_rc == -1 && native_errno == EFAULT &&
-        raw_rc == native_rc && raw_errno == native_errno &&
-        peak_signal_policy_reserved_signal() == reserved &&
-        peak_signal_policy_migration_count() == migrations;
-
-    peak_signal_policy_clear_reserved_signal();
-    struct timespec no_wait = {0};
-    int libc_rc = ppoll(NULL, 0, &no_wait, (const sigset_t *)set);
-    int libc_errno = errno;
-    int libc_ok = libc_rc == -1 && libc_errno == EFAULT &&
-        peak_signal_policy_reserved_signal() == 0;
-    munmap(set, sizeof(*set));
-    printf("unreadable mask raw=%d libc=%d\n", raw_ok, libc_ok);
-    return !raw_ok || !libc_ok;
+    pid_t child = fork();
+    if (child == 0) {
+        alarm(2);
+        _exit(deny_process_vm_read() != 0 || raw_rt_controls() != 0);
+    }
+    int status = 0;
+    int pass = child_passed(child, &status);
+    printf("readable raw RT mask with process_vm_readv denied status=%d pass=%d\n",
+           status, pass);
+    return failures + !pass;
 }
 
 int main(void)
@@ -207,6 +326,6 @@ int main(void)
     unsetenv("PEAK_DETACH_SIGNAL");int failures=errors();
     for(int i=0;i<3;i++) for(int op=0;op<4;op++)failures+=run(i,op);
     failures+=raw_rt_controls();
-    failures+=unreadable_mask();
+    failures+=unreadable_masks();
     return failures?1:0;
 }
