@@ -201,7 +201,7 @@ release_held_thread(PeakHeldThread* held, long deadline)
             int rc;
             do {
                 rc = ptrace(PTRACE_INTERRUPT, held->tid, NULL, NULL);
-            } while (rc != 0 && errno == EINTR &&
+            } while (rc != 0 && (errno == EINTR || errno == EAGAIN) &&
                      monotonic_milliseconds() < deadline);
             if (rc != 0 && errno != ESRCH) return -1;
             if (wait_for_ptrace_stop(held, deadline) != 0)
@@ -216,8 +216,12 @@ release_held_thread(PeakHeldThread* held, long deadline)
      * Only a proven exit discharges ownership when DETACH itself fails. */
     for (;;) {
         if (ptrace(PTRACE_DETACH, held->tid, NULL,
-                   (void*)(intptr_t)held->detach_signal) == 0)
+                   (void*)(intptr_t)held->detach_signal) == 0) {
+            held->attached = 0;
+            held->stop_valid = 0;
+            held->step_inflight = 0;
             return 0;
+        }
         int error = errno;
         if (error == ESRCH) {
             (void)collect_stop_event(held);
@@ -644,6 +648,12 @@ restart_stop_snapshot:
                 continue;
             }
 
+            if (monotonic_milliseconds() >= deadline) {
+                closedir(task_dir);
+                *errno_out = ETIMEDOUT;
+                return cleanup_held_threads_or_release_failed(
+                    PEAK_DETACH_HELPER_STATUS_TIMEOUT, errno_out);
+            }
             if (snapshot_count >= PEAK_DETACH_HELPER_MAX_THREADS ||
                 held_thread_count >= PEAK_DETACH_HELPER_MAX_THREADS) {
                 closedir(task_dir);
@@ -829,17 +839,25 @@ write_memory_via_proc_mem(pid_t pid, uint64_t address, const uint8_t* bytes,
     return written;
 }
 
+static pid_t
+stopped_tracee_tid(void)
+{
+    for (size_t i = 0; i < held_thread_count; ++i)
+        if (held_threads[i].attached && held_threads[i].stop_valid)
+            return held_threads[i].tid;
+    return 0;
+}
+
 static int
 write_memory_via_ptrace(uint64_t address,
                         const uint8_t* bytes,
                         size_t size, int* write_started)
 {
-    if (held_thread_count == 0) {
+    pid_t tid = stopped_tracee_tid();
+    if (tid == 0) {
         errno = ESRCH;
         return -1;
     }
-
-    pid_t tid = held_threads[0].tid;
     size_t word_size = sizeof(long);
     uint64_t start = address;
     uint64_t end = address + size;
@@ -936,12 +954,11 @@ read_memory_via_proc_mem(pid_t pid,
 static int
 read_memory_via_ptrace(uint64_t address, uint8_t* bytes, size_t size)
 {
-    if (held_thread_count == 0) {
+    pid_t tid = stopped_tracee_tid();
+    if (tid == 0) {
         errno = ESRCH;
         return -1;
     }
-
-    pid_t tid = held_threads[0].tid;
     size_t word_size = sizeof(long);
     uint64_t start = address;
     uint64_t end = address + size;

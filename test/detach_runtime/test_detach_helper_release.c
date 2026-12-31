@@ -17,6 +17,7 @@ static int fake_interrupt_timeout;
 static int fake_wait_event;
 static int fake_running;
 static int fake_detach_signal;
+static pid_t fake_detach_tid;
 static int fake_step_siginfo_code;
 static int fake_step_signal;
 static int fake_regs_syscall;
@@ -73,6 +74,8 @@ ptrace_for_test(enum __ptrace_request request, ...)
 {
     if (protocol_failure_mode &&
         (request == PTRACE_SEIZE || request == PTRACE_INTERRUPT)) {
+        if (request == PTRACE_INTERRUPT)
+            fake_clock_step_ms = PEAK_DETACH_HELPER_STOP_TIMEOUT_MS;
         return 0;
     }
     if (request == PTRACE_INTERRUPT) {
@@ -117,7 +120,7 @@ ptrace_for_test(enum __ptrace_request request, ...)
     }
     va_list args;
     va_start(args, request);
-    (void)va_arg(args, pid_t);
+    fake_detach_tid = va_arg(args, pid_t);
     (void)va_arg(args, void*);
     fake_detach_signal = (int)(intptr_t)va_arg(args, void*);
     va_end(args);
@@ -362,7 +365,8 @@ test_expired_cleanup_still_releases_stopped_peer(void)
      * stopped peer must still be explicitly released. */
     fake_interrupt_timeout = 1;
     CHECK(detach_held_threads(&detail)==PEAK_DETACH_HELPER_STATUS_PTRACE_ERROR);
-    CHECK(held_thread_count==1 && fake_ptrace_calls==1);
+    CHECK(held_thread_count==1 && held_threads[0].tid==getpid());
+    CHECK(fake_ptrace_calls==1 && fake_detach_tid==getpid()+1);
     fake_interrupt_timeout=0;
     fake_clock_step_ms=1;
     held_thread_count=0;
@@ -395,7 +399,7 @@ test_stop_release_failure_exits_helper(void)
         protocol_failure_mode = 1;
         fake_ptrace_errno = ESRCH;
         fake_time_ms = 0;
-        fake_clock_step_ms = PEAK_DETACH_HELPER_STOP_TIMEOUT_MS;
+        fake_clock_step_ms = 1;
         result = serve_protocol(pair[1]);
         close(pair[1]);
         _exit(result);
@@ -412,19 +416,38 @@ test_stop_release_failure_exits_helper(void)
     return 0;
 }
 
+static void
+reset_fixture(void)
+{
+    held_thread_count = 0;
+    fake_ptrace_errno = fake_ptrace_calls = fake_interrupt_calls = 0;
+    fake_interrupt_timeout = fake_wait_event = fake_running = 0;
+    fake_step_signal = fake_step_siginfo_code = fake_regs_syscall = 0;
+    fake_detach_signal = 0;
+    fake_detach_tid = force_echild_tid = 0;
+    force_open_errno = force_short_write = protocol_failure_mode = 0;
+    fake_time_ms = 0;
+    fake_clock_step_ms = 1;
+}
+
 int
 main(void)
 {
-    if (test_esrch_running_tracee_is_release_failure() != 0 ||
-        test_esrch_exited_tracee_is_released() != 0 ||
-        test_normal_detach_releases_tracee() != 0 ||
-        test_running_tracee_is_stopped_then_released() != 0 ||
-        test_inflight_step_release() != 0 ||
-        test_seize_exit_discrimination() != 0 ||
-        test_write_permission_before_mutation() != 0 ||
-        test_expired_cleanup_still_releases_stopped_peer() != 0 ||
-        test_stop_release_failure_exits_helper() != 0) {
-        return 1;
+    int (*const controls[])(void) = {
+        test_esrch_running_tracee_is_release_failure,
+        test_esrch_exited_tracee_is_released,
+        test_normal_detach_releases_tracee,
+        test_running_tracee_is_stopped_then_released,
+        test_inflight_step_release,
+        test_seize_exit_discrimination,
+        test_write_permission_before_mutation,
+        test_expired_cleanup_still_releases_stopped_peer,
+        test_stop_release_failure_exits_helper
+    };
+    for (size_t i = 0; i < sizeof(controls)/sizeof(controls[0]); ++i) {
+        reset_fixture();
+        if (controls[i]() != 0)
+            return 1;
     }
     puts("detach_helper_release_ok");
     return 0;
