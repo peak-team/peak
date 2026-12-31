@@ -256,10 +256,10 @@ peak_signal_policy_safe_read(void* dst, const void* src, size_t size)
         long rc = real_syscall_fn(SYS_process_vm_readv,
                                   getpid(),
                                   &local_iov,
-                                  1,
+                                  1UL,
                                   &remote_iov,
-                                  1,
-                                  0);
+                                  1UL,
+                                  0UL);
         int read_errno = errno;
         peak_signal_policy_leave_internal();
         if (rc == (long)size) {
@@ -326,10 +326,10 @@ peak_signal_policy_safe_write(void* dst, const void* src, size_t size)
         long rc = real_syscall_fn(SYS_process_vm_writev,
                                   getpid(),
                                   &local_iov,
-                                  1,
+                                  1UL,
                                   &remote_iov,
-                                  1,
-                                  0);
+                                  1UL,
+                                  0UL);
         peak_signal_policy_leave_internal();
         if (rc == (long)size) {
             return 1;
