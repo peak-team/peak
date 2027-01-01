@@ -46,10 +46,10 @@ _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2,
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "filesystem-stat TLS reservations require lock-free atomics");
 static _Atomic uint64_t regions;
-/* Four stable 8-byte records and one 8-byte control word keep this module's
- * TLS footprint at 40 bytes, including application-handler-safe bookkeeping.
+/* Reader bookkeeping uses four stable 8-byte records and an 8-byte
+ * control word.
  * Record: generation[0:31], previous index[32:34], used[35], admitted[36].
- * Control: head index[0:2], resolving[3], writer[4], poison[5], saturated[6],
+ * Control: head index[0:2], writer[4], poison[5], saturated[6],
  * controller depth[7:31], shared writer/poison generation[32:63]. Index 0 is
  * the empty-list/overflow sentinel; valid record indices are 1 through 4.
  * Permanent poison excludes writer admission, so their epochs can share bits.
@@ -60,7 +60,6 @@ static _Atomic uint64_t regions;
 #define TOKEN_USED (UINT64_C(1) << 35)
 #define TOKEN_ADMITTED (UINT64_C(1) << 36)
 #define TOKEN_GENERATION_MASK UINT64_C(0xffffffff)
-#define CONTROL_RESOLVING (UINT64_C(1) << 3)
 #define CONTROL_WRITER (UINT64_C(1) << 4)
 #define CONTROL_POISON (UINT64_C(1) << 5)
 #define CONTROL_SATURATED (UINT64_C(1) << 6)
@@ -99,10 +98,17 @@ reserve_token(void)
 static pthread_once_t resolve_once = PTHREAD_ONCE_INIT;
 static _Atomic int resolved;
 static int fork_safe;
-static int (*next_statfs)(const char *, struct statfs *);
-static int (*next_fstatfs)(int, struct statfs *);
-static int (*next_statfs64)(const char *, struct statfs64 *);
-static int (*next_fstatfs64)(int, struct statfs64 *);
+struct statfs_delegates
+{
+    int (*statfs)(const char *, struct statfs *);
+    int (*fstatfs)(int, struct statfs *);
+    int (*statfs64)(const char *, struct statfs64 *);
+    int (*fstatfs64)(int, struct statfs64 *);
+};
+static struct statfs_delegates next;
+/* Pass the current thread's cold lookup results to the once callback.
+ * Recursive calls before publication use the raw bootstrap operation. */
+static _Thread_local _Atomic(const struct statfs_delegates *) resolving;
 #ifdef PEAK_FILESYSTEM_STAT_GUARD_TESTING
 static void (*child_reset_hook)(void);
 void peak_filesystem_stat_guard_test_child_hook(void (*hook)(void))
@@ -115,9 +121,24 @@ uint64_t peak_filesystem_stat_guard_test_state(void)
 }
 #endif
 static void
-resolve_functions(void)
+publish_functions(void)
 {
-    update_control(CONTROL_RESOLVING, CONTROL_RESOLVING);
+    next = *atomic_load_explicit(&resolving, memory_order_relaxed);
+    /* Register before any reader admission, independently of controller init. */
+    fork_safe =
+        pthread_atfork(NULL, NULL, peak_filesystem_stat_guard_after_fork_child) == 0;
+    atomic_store_explicit(&resolved, 1, memory_order_release);
+}
+static void
+initialize(void)
+{
+    if (atomic_load_explicit(&resolved, memory_order_acquire) ||
+        atomic_load_explicit(&resolving, memory_order_relaxed))
+        return;
+
+    int saved = errno;
+    struct statfs_delegates found;
+    atomic_store_explicit(&resolving, &found, memory_order_relaxed);
 #ifdef PEAK_ATTACH_RUNTIME
     /* This DSO is loaded after libc, so RTLD_NEXT cannot find earlier libc
      * entries. Attached wrappers have private names and cannot resolve here. */
@@ -125,22 +146,14 @@ resolve_functions(void)
 #else
     void *scope = RTLD_NEXT;
 #endif
-    next_statfs = dlsym(scope, "statfs");
-    next_fstatfs = dlsym(scope, "fstatfs");
-    next_statfs64 = dlsym(scope, "statfs64");
-    next_fstatfs64 = dlsym(scope, "fstatfs64");
-    /* Register before any reader admission, independently of controller init. */
-    fork_safe =
-        pthread_atfork(NULL, NULL, peak_filesystem_stat_guard_after_fork_child) == 0;
-    atomic_store_explicit(&resolved, 1, memory_order_release);
-    update_control(CONTROL_RESOLVING, 0);
-}
-static void
-initialize(void)
-{
-    int saved = errno;
-    if (!atomic_load_explicit(&resolved, memory_order_acquire) && !(atomic_load_explicit(&control, memory_order_seq_cst) & CONTROL_RESOLVING))
-        (void)pthread_once(&resolve_once, resolve_functions);
+    /* A constructor can call statfs while holding the loader lock. Resolve
+     * before acquiring the once so a peer waiting on dlsym cannot block it. */
+    found.statfs = dlsym(scope, "statfs");
+    found.fstatfs = dlsym(scope, "fstatfs");
+    found.statfs64 = dlsym(scope, "statfs64");
+    found.fstatfs64 = dlsym(scope, "fstatfs64");
+    (void)pthread_once(&resolve_once, publish_functions);
+    atomic_store_explicit(&resolving, NULL, memory_order_relaxed);
     errno = saved;
 }
 static unsigned
@@ -453,20 +466,19 @@ cleanup_region(void *data)
     GUARD_WRAPPER_SCOPE int GUARD_WRAPPER_NAME(name)(argtype arg, buftype *buf)     \
     {                                                                             \
         int incoming = errno;                                                     \
-        if ((atomic_load_explicit(&control, memory_order_seq_cst) &                \
-             CONTROL_RESOLVING) &&                                                \
-            !atomic_load_explicit(&resolved, memory_order_acquire))               \
+        int ready = atomic_load_explicit(&resolved, memory_order_acquire);        \
+        if (!ready && atomic_load_explicit(&resolving, memory_order_relaxed))     \
             return raw(arg, buf);                                                 \
         int old_cancel, end_cancel;                                               \
         (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);        \
-        initialize();                                                             \
+        if (!ready) initialize();                                                 \
         unsigned token = reserve_token();                                        \
         (void)enter_region(token);                                                \
         int rc, outgoing;                                                         \
         pthread_cleanup_push(cleanup_region, &token);                              \
         (void)pthread_setcancelstate(old_cancel, NULL);                           \
         errno = incoming;                                                         \
-        rc = next_##name ? next_##name(arg, buf) : raw(arg, buf);                 \
+        rc = next.name ? next.name(arg, buf) : raw(arg, buf);                     \
         outgoing = errno;                                                         \
         (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &end_cancel);        \
         cleanup_region(&token);                                                    \
@@ -513,10 +525,10 @@ peak_filesystem_stat_guard_attach(void)
         errno = saved_errno;
         return 0;
     }
-    targets[0] = (gpointer) next_statfs;
-    targets[1] = (gpointer) next_fstatfs;
-    targets[2] = (gpointer) next_statfs64;
-    targets[3] = (gpointer) next_fstatfs64;
+    targets[0] = (gpointer) next.statfs;
+    targets[1] = (gpointer) next.fstatfs;
+    targets[2] = (gpointer) next.statfs64;
+    targets[3] = (gpointer) next.fstatfs64;
     guard_interceptor = gum_interceptor_obtain();
     /* 64-bit libc commonly exports each native/64 pair at the same entry.
      * Replace each address once; the ABI equality above covers those aliases. */
@@ -599,12 +611,12 @@ peak_filesystem_stat_guard_attach(void)
                 gum_interceptor_revert(guard_interceptor,
                                        requests[i].function_address);
     } else {
-        next_statfs = (int (*)(const char *, struct statfs *)) originals[owners[0]];
-        next_fstatfs = (int (*)(int, struct statfs *)) originals[owners[1]];
+        next.statfs = (int (*)(const char *, struct statfs *)) originals[owners[0]];
+        next.fstatfs = (int (*)(int, struct statfs *)) originals[owners[1]];
         if (owners[2] != SIZE_MAX)
-            next_statfs64 = (int (*)(const char *, struct statfs64 *)) originals[owners[2]];
+            next.statfs64 = (int (*)(const char *, struct statfs64 *)) originals[owners[2]];
         if (owners[3] != SIZE_MAX)
-            next_fstatfs64 = (int (*)(int, struct statfs64 *)) originals[owners[3]];
+            next.fstatfs64 = (int (*)(int, struct statfs64 *)) originals[owners[3]];
     }
     if (!staged) gum_interceptor_end_transaction(guard_interceptor);
     if (!peak_detach_controller_finish_hook_mutation_batch(&status))
