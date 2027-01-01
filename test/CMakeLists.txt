@@ -3778,7 +3778,7 @@ if(BUILD_TESTING)
     add_test(NAME test_memory COMMAND ${PROJECT_BINARY_DIR}/test/memory/test_memory)
     set_tests_properties(test_memory
         PROPERTIES
-            ENVIRONMENT "PEAK_TARGET=performAllocation,performFree;PEAK_MEMORY_PROFILE=TRUE;${HEARTBEAT_OFF_ENV};${PRELOAD_VAR}"
+            ENVIRONMENT "PEAK_TARGET=performAllocation,performFree;PEAK_ENABLE_CXX_SYMBOL_SCAN=1;PEAK_MEMORY_PROFILE=TRUE;${HEARTBEAT_OFF_ENV};${PRELOAD_VAR}"
     )
     set_tests_properties(test_memory
         PROPERTIES
