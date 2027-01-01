@@ -1873,11 +1873,21 @@ _gum_function_context_begin_invocation(
     gpointer * next_hop)
 {
 #if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
-    /* Replacements have no PEAK unwind frame. Their allocator callbacks can
-     * enter before the attach DSO's per-thread TLS has been initialized. */
-    if (g_atomic_pointer_get(&function_ctx->replacement_function) != NULL)
+    /* Replacements have no PEAK unwind frame, but must still reap frames
+     * abandoned by earlier listeners. Guard their first TLS access so an
+     * allocator replacement cannot recursively allocate its own context. */
+    if (g_atomic_pointer_get(&function_ctx->replacement_function) != NULL) {
+        gpointer guard = peak_gum_metadata_guard_enter(function_ctx->interceptor);
+        if (guard != function_ctx->interceptor) {
+            gpointer *stack_slot = (gpointer *)(uintptr_t)cpu_context->sp;
+            peak_uw_reap(function_ctx->interceptor, stack_slot, caller_ret_addr);
+            peak_gum_invocation_stack_reap_unwound(function_ctx->interceptor,
+                                                   stack_slot);
+        }
+        peak_gum_metadata_guard_leave(guard);
         return _gum_function_context_begin_invocation_peak_original(
             function_ctx, cpu_context, caller_ret_addr, next_hop);
+    }
 #endif
 #if defined(__linux__) && !defined(PEAK_GUM_DYNAMIC_TLS)
     guint unwind_depth = peak_uw_internal;
