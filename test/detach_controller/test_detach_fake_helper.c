@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -662,6 +663,28 @@ main(int argc, char** argv)
                                     PEAK_DETACH_HELPER_STATUS_PERMISSION_DENIED,
                                     EPERM,
                                     0);
+                continue;
+            }
+            if (strcmp(scenario, "stop-snapshot-deadline") == 0) {
+                /* Both segments take less than the controller's 10-second
+                 * timeout independently, and more than that in total. */
+                PeakDetachHelperThreadSnapshot snapshot = {
+                    .tid = request.controller_tid,
+                    .status = PEAK_DETACH_HELPER_THREAD_OK
+                };
+                sleep(6);
+                if (send_response((int)fd,
+                                  PEAK_DETACH_HELPER_STATUS_OK, 0, 1) != 0) {
+                    return 1;
+                }
+                struct pollfd controller = { .fd = (int)fd };
+                int ready = poll(&controller, 1, 6000);
+                if (ready != 0) {
+                    return ready < 0 ? 1 : 0;
+                }
+                if (write_exact((int)fd, &snapshot, sizeof(snapshot)) != 0) {
+                    return 1;
+                }
                 continue;
             }
             if (strcmp(scenario, "stop-missing-response") == 0) {

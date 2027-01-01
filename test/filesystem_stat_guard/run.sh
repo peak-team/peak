@@ -16,3 +16,15 @@ timeout --kill-after=2s 15s "$build/test"
 for scenario in cold cold-warm-before cold-warm-after four five deep nested-fork nested-cancel nested-abandon; do
   timeout --kill-after=2s 5s "$build/test-review" "$scenario"
 done
+
+# Wrap only the guard's dlsym calls to synchronize a cold lookup with a
+# constructor holding the loader lock. Both queries still use the real guard.
+loader_fixture="$root/test/filesystem_stat_guard"
+"${CC:-cc}" -shared -fPIC -std=gnu11 -Wall -Wextra -Werror -I"$root/include" \
+  "$root/src/filesystem_stat_guard.c" "$loader_fixture/loader_reentry_lookup.c" \
+  -Wl,--wrap=dlsym -ldl -pthread -o "$build/libguard-loader.so"
+"${CC:-cc}" -shared -fPIC -std=gnu11 -Wall -Wextra -Werror \
+  "$loader_fixture/loader_reentry_constructor.c" -o "$build/libconstructor.so"
+"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -rdynamic "$loader_fixture/test_loader_reentry.c" \
+  -L"$build" -lguard-loader -ldl -pthread -Wl,-rpath,"$build" -o "$build/test-loader-reentry"
+timeout --kill-after=2s 5s "$build/test-loader-reentry" "$build/libconstructor.so"

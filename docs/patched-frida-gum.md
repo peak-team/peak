@@ -1,7 +1,7 @@
 # PEAK-Patched Frida Gum Build Path
 
 Linux x86_64 and Linux Arm64 builds require a current PEAK-patched Frida Gum
-devkit with checked entry-range revision 3, a linkable revision query, and the
+devkit with checked entry-range revision 5, a linkable revision query, and the
 native entry-range classifier. The default patched provider also exposes the PC
 classification and safe-point hooks described in
 `docs/physical-detach-controller.md`. On these Linux architectures the
@@ -57,24 +57,28 @@ crashing while interpreting arbitrary loader memory as ELF metadata.
 Every Linux x86_64 and Arm64 provider is checked at configure time, including
 caller-managed `FRIDA_GUM_LIBRARIES` / `FRIDA_GUM_INCLUDE_DIRS`, `prebuilt`, and
 `patched-devkit`. The linked archive and header must provide checked entry-range
-revision 3 through a linkable revision query and native entry-range classifier. Old stock devkits and earlier entry-range revisions, including revision 2,
-are rejected. External devkits are never
-silently patched; `auto-patched-devkit` requires CMake to own the downloaded
-devkit. `PEAK_REQUIRE_GUM_PEAK_API=OFF` does not bypass the entry-range check.
+revision 5 through a linkable revision query and native entry-range classifier.
+Stock devkits and earlier checked entry-range revisions are rejected.
+`auto-patched-devkit` patches the stock devkit downloaded by CMake.
+`PEAK_REQUIRE_GUM_PEAK_API=OFF` does not bypass the entry-range check.
 
 Revision 3 retains the pinned Arm64 suffix backedge walker and supplements
 direct branch targets in the first 16 entry bytes within the same fixed
 1024-byte budget. Each classifier call reuses its current safe-read window to
 avoid overlapping copies across branch targets. Failure conservatively limits
-the range to 4 bytes. This is
-not a whole-function or indirect-control-flow proof. The x86 classifier retains
-bounded entry-range checks.
+the range to 4 bytes. This is not a whole-function or indirect-control-flow
+proof.
+
+Revision 5 includes revision 4’s overlapping Arm64 literal-read checks and
+x86 EIP-relative and segmented memory checks. Revision 5 also rejects x86
+IP-relative bit accesses with register indices because the effective address
+depends on the runtime index.
 
 Auto-patching replaces the pinned native relocator source. The original source
 is pinned by SHA-256 in `cmake/frida-gum.cmake`; a controlled offline auto-patch
 build must cache that exact source through `PEAK_GUM_RELOCATOR_SOURCE_DIR` as well
 as the devkit. Offline builds that supply an already patched devkit must update
-its archive and header together to revision 3. No source download is needed for
+its archive and header together to revision 5. No source download is needed for
 that caller-provided patched devkit.
 
 ## Patched Devkit Provider
@@ -174,7 +178,7 @@ GumAttachReturn gum_interceptor_peak_attach_exact(
 
 For custom Gum paths that are not selected through `patched-devkit`, set both
 `FRIDA_GUM_LIBRARIES` and `FRIDA_GUM_INCLUDE_DIRS`. Linux x86_64 and Arm64 still
-require revision 3 entry-range validation. `PEAK_REQUIRE_GUM_PEAK_API=ON` also
+require revision 5 entry-range validation. `PEAK_REQUIRE_GUM_PEAK_API=ON` also
 requests the full PEAK PC API validation for a custom provider. The entry-range
 check alone does not establish PC classification or unwind API availability.
 

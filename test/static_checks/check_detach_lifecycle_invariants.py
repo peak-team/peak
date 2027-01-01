@@ -66,7 +66,7 @@ def check_late_attach_support_windows(repo_root):
     fs_prepare = fs_attach.find("peak_detach_controller_prepare_hook_mutation_batch")
     fs_transaction = fs_attach.find("gum_interceptor_begin_transaction")
     fs_replace = fs_attach.find("gum_interceptor_replace")
-    fs_publish = fs_attach.find("next_statfs =")
+    fs_publish = fs_attach.find("next.statfs =")
     fs_commit = fs_attach.find("gum_interceptor_end_transaction")
     fs_finish = fs_attach.find("peak_detach_controller_finish_hook_mutation_batch",
                                fs_commit)
@@ -79,6 +79,23 @@ def check_late_attach_support_windows(repo_root):
             "gum_interceptor_revert" in fs_attach[fs_replace:fs_publish],
             "late filesystem guards must deduplicate aliases, prepare all "
             "entries, publish originals and roll back failures within one held transaction")
+    fs_initialize = extract_function(filesystem, "initialize")
+    fs_publish_once = extract_function(filesystem, "publish_functions")
+    fs_dlsym_last = fs_initialize.rfind("dlsym(scope,")
+    fs_once = fs_initialize.find("pthread_once(&resolve_once, publish_functions)")
+    require("next = *atomic_load_explicit(&resolving, memory_order_relaxed);" in
+            fs_publish_once and
+            "atomic_store_explicit(&resolved, 1, memory_order_release);" in
+            fs_publish_once and
+            fs_initialize.count("pthread_once(&resolve_once, publish_functions)") == 1 and
+            0 <= fs_dlsym_last < fs_once and
+            fs_attach.find("initialize();") < fs_prepare and
+            "next.statfs = (int (*)(const char *, struct statfs *)) originals[owners[0]];" in
+            fs_attach and
+            "next.fstatfs = (int (*)(int, struct statfs *)) originals[owners[1]];" in
+            fs_attach,
+            "filesystem delegates must publish together through one once callback "
+            "after all dlsym lookups, before guard preparation")
     fs_retry = fs_attach[fs_prepare:fs_transaction]
     fs_partial_finish = fs_retry.find("peak_detach_controller_finish_hook_mutation_batch")
     fs_unlock = fs_retry.find("peak_gum_module_mutation_end()")
@@ -92,7 +109,7 @@ def check_late_attach_support_windows(repo_root):
             "return 0;" in fs_retry[fs_unlock:fs_backoff],
             "filesystem attach retry must release partial held windows and "
             "module locks before bounded backoff, and stop on nonretryable failure")
-    resolver = extract_function(filesystem, "resolve_functions")
+    resolver = extract_function(filesystem, "initialize")
     require("#ifdef PEAK_ATTACH_RUNTIME" in resolver and
             "void *scope = RTLD_DEFAULT;" in resolver and
             "void *scope = RTLD_NEXT;" in resolver,
@@ -115,11 +132,18 @@ def check_late_attach_support_windows(repo_root):
     require(0 <= attach_backend < helper < publish,
             "late attach must force ptrace rather than claiming preload signal interposition")
     memory_attach = extract_function(memory, "malloc_interceptor_attach")
-    prepare = memory_attach.find("peak_detach_controller_prepare_hook_mutation_batch")
+    prepare = memory_attach.find("peak_allocator_prepare_attach_window")
     transaction = memory_attach.find("gum_interceptor_begin_transaction")
+    allocator_window = read_source(
+        repo_root, "include/internal/allocator_attach_window.h"
+    )
     require(0 <= prepare < transaction and
             "prepared_count != G_N_ELEMENTS(requests)" in
             memory_attach[prepare:transaction] and
+            "peak_detach_controller_prepare_hook_mutation_batch" in allocator_window and
+            "entry-patch-live-pc" in allocator_window and
+            "peak_gum_module_mutation_end()" in allocator_window and
+            "peak_gum_module_mutation_begin()" in allocator_window and
             memory_attach.count("peak_detach_controller_finish_hook_mutation_batch") == 3 and
             "#undef PEAK_MALLOC_REPLACE_FAST" in memory,
             "late memory attach must prepare every allocator atomically, finish "

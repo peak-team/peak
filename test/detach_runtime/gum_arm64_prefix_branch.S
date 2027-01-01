@@ -63,4 +63,55 @@ peak_prefix_early_return:
 1:
  ret
 .size peak_prefix_early_return,.-peak_prefix_early_return
+/* A literal load from the displaced instruction would observe the FAST
+ * redirect instead of the native opcode; reading a literal outside the
+ * displaced range remains valid. */
+.p2align 4
+.global peak_prefix_literal_self
+.type peak_prefix_literal_self,%function
+peak_prefix_literal_self:
+ ldr w0,peak_prefix_literal_self
+ nop
+ nop
+ nop
+ ret
+.size peak_prefix_literal_self,.-peak_prefix_literal_self
+/* The load is beyond the shortest redirect span and still reads its bytes. */
+.p2align 4
+.global peak_prefix_literal_suffix
+.type peak_prefix_literal_suffix,%function
+peak_prefix_literal_suffix:
+1: nop
+ ldr w0,1b
+ nop
+ nop
+ ret
+.size peak_prefix_literal_suffix,.-peak_prefix_literal_suffix
+.p2align 4
+.global peak_prefix_literal_external
+.type peak_prefix_literal_external,%function
+peak_prefix_literal_external:
+ ldr w0,1f
+ nop
+ nop
+ nop
+ ret
+.size peak_prefix_literal_external,.-peak_prefix_literal_external
+.p2align 2
+1:
+ .word 37
+/* This eight-byte literal starts four bytes before the entry. It
+ * overlaps the first displaced instruction only in its high half. */
+.p2align 4
+1:
+ .word 37
+.global peak_prefix_literal_cross
+.type peak_prefix_literal_cross,%function
+peak_prefix_literal_cross:
+ ldr x0,1b
+ lsr x0,x0,#32
+ nop
+ nop
+ ret
+.size peak_prefix_literal_cross,.-peak_prefix_literal_cross
 .section .note.GNU-stack,"",%progbits

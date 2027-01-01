@@ -2,6 +2,9 @@
 #include "malloc_interceptor.h"
 #include "malloc_otf2.h"
 #include "detach_controller.h"
+#ifdef PEAK_ATTACH_RUNTIME
+#include "internal/allocator_attach_window.h"
+#endif
 #include "internal/gum_module_mutation.h"
 #include "internal/general_listener/output_identity.h"
 #include "internal/general_listener/report_snapshot.h"
@@ -1889,7 +1892,7 @@ malloc_interceptor_attach(void)
         };
     }
     peak_gum_module_mutation_begin();
-    gboolean prepared = peak_detach_controller_prepare_hook_mutation_batch(
+    gboolean prepared = peak_allocator_prepare_attach_window(
         requests, G_N_ELEMENTS(requests), results, &prepared_count, &status);
     if (!prepared || prepared_count != G_N_ELEMENTS(requests)) {
         if (prepared && !peak_detach_controller_finish_hook_mutation_batch(&status)) {

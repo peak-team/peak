@@ -193,7 +193,8 @@ typedef struct {
 } PeakDetachSignalReceiptReference;
 
 
-static gboolean peak_detach_controller_wait_fd(int fd, short events);
+static gboolean peak_detach_controller_wait_fd(int fd, short events,
+                                               int64_t deadline);
 static void peak_detach_controller_signal_release_or_fatal(const char* context);
 static void peak_detach_controller_signal_receipts_after_fork_child(void);
 static void peak_detach_controller_signal_slots_after_fork_child(void);
@@ -1074,22 +1075,42 @@ peak_detach_controller_last_failure_detail(void)
 }
 
 #ifdef PEAK_HAVE_GUM_PEAK_PC_API
+static int64_t
+peak_detach_controller_io_now(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return -1;
+    }
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int64_t
+peak_detach_controller_io_deadline(void)
+{
+    int64_t now = peak_detach_controller_io_now();
+    return now < 0 ? -1 : now + PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS;
+}
+
 static gboolean
-peak_detach_controller_read_exact(int fd, void* buffer, size_t size)
+peak_detach_controller_read_exact(int fd, void* buffer, size_t size,
+                                  int64_t deadline)
 {
     char* cursor = (char*)buffer;
     size_t done = 0;
 
     while (done < size) {
-        if (!peak_detach_controller_wait_fd(fd, POLLIN)) {
+        if (!peak_detach_controller_wait_fd(fd, POLLIN, deadline)) {
             return FALSE;
         }
         ssize_t n = read(fd, cursor + done, size - done);
         if (n == 0) {
+            errno = EPIPE;
             return FALSE;
         }
         if (n < 0) {
-            if (errno == EINTR) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             return FALSE;
@@ -1101,29 +1122,26 @@ peak_detach_controller_read_exact(int fd, void* buffer, size_t size)
 }
 
 static gboolean
-peak_detach_controller_write_exact(int fd, const void* buffer, size_t size)
+peak_detach_controller_write_exact(int fd, const void* buffer, size_t size,
+                                   int64_t deadline)
 {
     const char* cursor = (const char*)buffer;
     size_t done = 0;
 
     while (done < size) {
-        if (!peak_detach_controller_wait_fd(fd, POLLOUT)) {
+        if (!peak_detach_controller_wait_fd(fd, POLLOUT, deadline)) {
             return FALSE;
         }
         ssize_t n = send(fd, cursor + done, size - done, MSG_NOSIGNAL);
+        if (n < 0 && (errno == EPERM || errno == ENOTSOCK)) {
+            n = write(fd, cursor + done, size - done);
+        }
+        if (n == 0) {
+            errno = EPIPE;
+            return FALSE;
+        }
         if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EPERM || errno == ENOTSOCK) {
-                n = write(fd, cursor + done, size - done);
-                if (n < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    return FALSE;
-                }
-                done += (size_t)n;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             return FALSE;
@@ -1135,7 +1153,7 @@ peak_detach_controller_write_exact(int fd, const void* buffer, size_t size)
 }
 
 static gboolean
-peak_detach_controller_wait_fd(int fd, short events)
+peak_detach_controller_wait_fd(int fd, short events, int64_t deadline)
 {
     struct pollfd pfd = {
         .fd = fd,
@@ -1143,8 +1161,19 @@ peak_detach_controller_wait_fd(int fd, short events)
         .revents = 0
     };
 
+    if (deadline < 0) {
+        return FALSE;
+    }
     for (;;) {
-        int ret = poll(&pfd, 1, PEAK_DETACH_CONTROLLER_IO_TIMEOUT_MS);
+        int64_t now = peak_detach_controller_io_now();
+        if (now < 0) {
+            return FALSE;
+        }
+        if (now >= deadline) {
+            errno = ETIMEDOUT;
+            return FALSE;
+        }
+        int ret = poll(&pfd, 1, (int)(deadline - now));
 
         if (ret > 0) {
             if ((pfd.revents & events) != 0) {
@@ -1603,6 +1632,19 @@ peak_detach_controller_ensure_helper(PeakDetachStatus* status_out)
         return FALSE;
     }
 
+    /* Readiness does not guarantee a large send finishes without blocking. */
+    if (fcntl(sockets[0], F_SETFL, O_NONBLOCK) < 0) {
+        PeakDetachStatus status = peak_detach_controller_errno_status();
+        peak_detach_controller_note_failure_detail(
+            "helper-socket-nonblocking", 0, (uintptr_t)errno, 0);
+        peak_detach_controller_raw_close(sockets[0]);
+        peak_detach_controller_raw_close(sockets[1]);
+        if (status_out != NULL) {
+            *status_out = status;
+        }
+        return FALSE;
+    }
+
     snprintf(fd_arg, sizeof(fd_arg), "%d", PEAK_DETACH_HELPER_PROTOCOL_FD);
 #ifdef PEAK_ATTACH_RUNTIME
     char* const helper_argv[] = { (char*)path, fd_arg, NULL };
@@ -1667,7 +1709,8 @@ peak_detach_controller_ensure_helper(PeakDetachStatus* status_out)
 
     if (!peak_detach_controller_read_exact(helper_fd,
                                            &handshake,
-                                           sizeof(handshake)) ||
+                                           sizeof(handshake),
+                                           peak_detach_controller_io_deadline()) ||
         handshake.magic != PEAK_DETACH_HELPER_MAGIC ||
         handshake.version != PEAK_DETACH_HELPER_VERSION ||
         handshake.status != PEAK_DETACH_HELPER_STATUS_OK) {
@@ -1710,14 +1753,16 @@ peak_detach_controller_send_helper_command(PeakDetachHelperCommand command,
         .instruction_count = instruction_count
     };
     PeakDetachHelperResponse response;
+    int64_t deadline = peak_detach_controller_io_deadline();
 
     if (helper_fd < 0 ||
-        !peak_detach_controller_write_exact(helper_fd, &request, sizeof(request)) ||
+        !peak_detach_controller_write_exact(helper_fd, &request, sizeof(request), deadline) ||
         (instruction_count > 0 &&
          !peak_detach_controller_write_exact(helper_fd,
                                              instructions,
-                                             sizeof(instructions[0]) * instruction_count)) ||
-        !peak_detach_controller_read_exact(helper_fd, &response, sizeof(response)) ||
+                                             sizeof(instructions[0]) * instruction_count,
+                                             deadline)) ||
+        !peak_detach_controller_read_exact(helper_fd, &response, sizeof(response), deadline) ||
         response.magic != PEAK_DETACH_HELPER_MAGIC ||
         response.version != PEAK_DETACH_HELPER_VERSION) {
         PeakDetachStatus status = peak_detach_controller_errno_status();
@@ -1828,10 +1873,11 @@ peak_detach_controller_stop_threads_impl(PeakDetachHelperThreadSnapshot* snapsho
         .instruction_count = 0
     };
     PeakDetachHelperResponse response;
+    int64_t deadline = peak_detach_controller_io_deadline();
 
     *snapshot_count_out = 0;
 
-    if (!peak_detach_controller_write_exact(helper_fd, &request, sizeof(request))) {
+    if (!peak_detach_controller_write_exact(helper_fd, &request, sizeof(request), deadline)) {
         PeakDetachStatus status = peak_detach_controller_errno_status();
         peak_detach_controller_note_failure_detail(
             "helper-stop-write",
@@ -1845,7 +1891,7 @@ peak_detach_controller_stop_threads_impl(PeakDetachHelperThreadSnapshot* snapsho
         return FALSE;
     }
 
-    if (!peak_detach_controller_read_exact(helper_fd, &response, sizeof(response)) ||
+    if (!peak_detach_controller_read_exact(helper_fd, &response, sizeof(response), deadline) ||
         response.magic != PEAK_DETACH_HELPER_MAGIC ||
         response.version != PEAK_DETACH_HELPER_VERSION) {
         PeakDetachStatus status = peak_detach_controller_errno_status();
@@ -1882,7 +1928,8 @@ peak_detach_controller_stop_threads_impl(PeakDetachHelperThreadSnapshot* snapsho
     if (response.thread_count > PEAK_DETACH_HELPER_MAX_THREADS ||
         !peak_detach_controller_read_exact(helper_fd,
                                            snapshots,
-                                           sizeof(snapshots[0]) * response.thread_count)) {
+                                           sizeof(snapshots[0]) * response.thread_count,
+                                           deadline)) {
         PeakDetachStatus status = peak_detach_controller_errno_status();
         peak_detach_controller_mark_helper_fatal("stop snapshot failure", status);
     }

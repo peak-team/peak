@@ -43,6 +43,14 @@ add_test(NAME test_attach_runtime_calibration
 set_tests_properties(test_attach_runtime_calibration PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test_allocator_attach_window allocator_attach_window.c)
+    target_include_directories(test_allocator_attach_window PRIVATE
+        ${PROJECT_SOURCE_DIR}/include ${FRIDA_GUM_INCLUDE_DIRS})
+    target_compile_definitions(test_allocator_attach_window PRIVATE PEAK_HAVE_GUM_PEAK_PC_API=1)
+    target_compile_options(test_allocator_attach_window PRIVATE -UNDEBUG)
+    add_test(NAME test_allocator_attach_window COMMAND test_allocator_attach_window)
+    set_tests_properties(test_allocator_attach_window PROPERTIES TIMEOUT 10)
+
     if(CMAKE_READELF)
         add_test(NAME test_attach_dynamic_tls COMMAND
             ${CMAKE_READELF} -d $<TARGET_FILE:peak_attach_agent>)
