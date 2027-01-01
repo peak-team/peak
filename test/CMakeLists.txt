@@ -2048,6 +2048,7 @@ if(BUILD_TESTING)
                     --peak-max-threads 256
                     --thread-slack 128
                     --fail-on-transition-skips
+                    --max-detach-classify-failed 1
                     --max-reattach-classify-failed 0)
         set_tests_properties(test_detach_hotloop_signal_thread_spawn_reattach_trace_strict
             PROPERTIES
