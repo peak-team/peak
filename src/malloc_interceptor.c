@@ -12,6 +12,9 @@
 #include "utils/env_parser.h"
 #include <stddef.h>
 #include <sched.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <unwind.h>
+#endif
 
 /*=========================
   Types
@@ -340,6 +343,19 @@ gboolean str_equal_function(gconstpointer a, gconstpointer b) {
     return g_strcmp0((const gchar *)a, (const gchar *)b) == 0;
 }
 
+#if defined(__linux__) && defined(__aarch64__)
+static _Unwind_Reason_Code
+peak_arm_collect_frame(struct _Unwind_Context *context, void *user_data)
+{
+    GumReturnAddressArray *frames = user_data;
+    uintptr_t ip = _Unwind_GetIP(context);
+    if (ip == 0 || frames->len == G_N_ELEMENTS(frames->items))
+        return _URC_END_OF_STACK;
+    frames->items[frames->len++] = (gpointer)ip;
+    return _URC_NO_REASON;
+}
+#endif
+
 static int peak_log_backtrace_malloc() {
     if (peak_memory_track_all) return 1; // Track all memory allocation events
 
@@ -347,10 +363,16 @@ static int peak_log_backtrace_malloc() {
     int flag = 0;
     in_backtrace++;
 
+#if defined(__linux__) && defined(__aarch64__)
+    /* Gum's private Arm64 unwinder faults on a 64 KiB-page startup stack. */
+    GumReturnAddressArray retaddrs = {0};
+    (void)_Unwind_Backtrace(peak_arm_collect_frame, &retaddrs);
+#else
     g_autoptr(GumBacktracer) backtracer = gum_backtracer_make_accurate();
     GumCpuContext *cpu_context = NULL; // walk from here
     GumReturnAddressArray retaddrs;
     gum_backtracer_generate(backtracer, cpu_context, &retaddrs);
+#endif
     for (guint i = 0; i != retaddrs.len; i++) {
         g_autofree gchar *symbol_name = gum_symbol_name_from_address(retaddrs.items[i]);
         if (!symbol_name || !*symbol_name) continue;
