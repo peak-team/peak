@@ -537,12 +537,13 @@ peak_exec_child_entry_matches(const char* entry, const char* name)
 
 /* Returns 0 when found, 1 when absent, and -1 when unreadable or unterminated. */
 static int
-peak_exec_child_env_get(char* const envp[], const char* name, const char** value)
+peak_exec_child_env_get(char* const envp[], size_t slots,
+                        const char* name, const char** value)
 {
     if (envp == NULL) {
         return 1;
     }
-    for (size_t index = 0; index < PEAK_EXEC_CHILD_ENV_SLOTS; index++) {
+    for (size_t index = 0; index < slots; index++) {
         const char* entry;
         int matches;
 
@@ -603,14 +604,16 @@ static int
 peak_exec_child_control_enabled(char* const child_envp[], const char* name, int* enabled)
 {
     const char* value = NULL;
-    int found = peak_exec_child_env_get(child_envp, name, &value);
+    int found = peak_exec_child_env_get(child_envp, PEAK_EXEC_CHILD_ENV_SLOTS,
+                                        name, &value);
     int is_false;
 
     if (found < 0) {
         return -1;
     }
     if (found != 0) {
-        found = peak_exec_child_env_get(environ, name, &value);
+        found = peak_exec_child_env_get(environ, PEAK_EXEC_MAX_ENV_ENTRIES + 1u,
+                                        name, &value);
         if (found < 0) {
             return -1;
         }
@@ -630,7 +633,8 @@ static int
 peak_exec_child_has_name(char* const envp[], const char* name, int* has_name)
 {
     const char* value = NULL;
-    int found = peak_exec_child_env_get(envp, name, &value);
+    int found = peak_exec_child_env_get(envp, PEAK_EXEC_CHILD_ENV_SLOTS,
+                                        name, &value);
 
     if (found < 0) {
         return -1;
@@ -830,7 +834,8 @@ peak_exec_child_build_env(char* const envp[],
     if (propagate_peak_env && environ != NULL) {
         int parent_env_terminated = 0;
 
-        for (size_t index = 0; index < PEAK_EXEC_CHILD_ENV_SLOTS; index++) {
+        /* Only PEAK_* entries from the parent occupy slots in the child. */
+        for (size_t index = 0; index <= PEAK_EXEC_MAX_ENV_ENTRIES; index++) {
             const char* entry;
             char prefix[5];
             size_t name_len = 0;

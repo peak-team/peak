@@ -597,6 +597,7 @@ def parse_args():
     parser.add_argument("--exe", required=True)
     parser.add_argument("--libpeak", required=True)
     parser.add_argument("--execve-observer")
+    parser.add_argument("--large-parent-env", action="store_true")
     parser.add_argument("--expected-default-bypass-cases", required=True)
     return parser.parse_args()
 
@@ -910,6 +911,9 @@ def base_env(args, tmpdir: Path, bindir: Path, blocked_dir: Path, preload: bool)
         if name.startswith("PEAK_"):
             env.pop(name, None)
     env.pop(LOADER_OBSERVER_ENV, None)
+    if args.large_parent_env:
+        # Insert the profiling settings after the old 256-pointer limit.
+        env.update({f"EXEC_CHAIN_PARENT_PAD_{i:03d}": "x" for i in range(300)})
     if preload:
         env["LD_PRELOAD"] = str(Path(args.libpeak).resolve())
         env["PEAK_TARGET"] = TARGET
@@ -1921,7 +1925,7 @@ def check_common(args, proc, tmpdir: Path, native_observation=None):
 
     if args.mode == "fork_parent_env_exhaustion":
         require("parent_env_exhaustion_passthrough=1" in output,
-                f"unterminated parent environment was augmented\n{output}")
+                f"overlong parent environment was augmented\n{output}")
         require("marker=parent-env-exhaustion" in output,
                 f"original child environment was not retained\n{output}")
 

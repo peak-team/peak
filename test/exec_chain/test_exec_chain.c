@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "internal/exec_memory.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -398,19 +399,18 @@ make_call_specific_optin_env(const char* marker)
 }
 
 static char**
-make_unterminated_nonpeak_env(void)
+make_overlong_parent_env(void)
 {
-    const size_t entry_count = 256;
+    const size_t entry_count = PEAK_EXEC_MAX_ENV_ENTRIES + 1u;
     char** envp = calloc(entry_count + 1, sizeof(char*));
-    char name[64];
+    static char padding[] = "PARENT_PAD=x";
 
     if (envp == NULL) {
         perror("calloc");
         exit(100);
     }
     for (size_t index = 0; index < entry_count; index++) {
-        snprintf(name, sizeof(name), "PARENT_PAD_%04zu", index);
-        envp[index] = make_env_entry(name, "x");
+        envp[index] = padding;
     }
     return envp;
 }
@@ -2808,7 +2808,7 @@ run_fork_parent_env_exhaustion(const char* self)
         return 231;
     }
     if (pid == 0) {
-        environ = make_unterminated_nonpeak_env();
+        environ = make_overlong_parent_env();
         execve(child, child_argv, child_env);
         _exit(232);
     }
