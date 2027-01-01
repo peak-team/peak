@@ -214,6 +214,16 @@ The external helper provides thread control and PC classification:
 The helper does not call Gum APIs directly. Gum mutation remains in-process so it
 can operate on Gum's live data structures.
 
+Cleanup distinguishes a seized but running task from a task with a consumed
+ptrace-stop event. It interrupts and waits for running tracees before attempting
+detach, preserving genuine delivery signals. A single cleanup deadline bounds task-owned wait/retry work. A known
+completed step can be released without delivering its synthetic trap; a genuine
+delivery stop retains the application signal. An unproved x86 syscall-step
+completion fails closed, not by continuing arbitrary application instructions. An EPERM from SEIZE is retryable only when the exact task is
+independently proven exited. A failed memory open, read-before-poke, or register read is not reported as
+mutation. Actual memory/register write attempts mark the transaction; uncertain or partial writes still
+fail closed, without a redundant permission preflight.
+
 ### Strict signal backend
 
 On systems where ptrace is denied, PEAK can use
@@ -364,6 +374,15 @@ same sanitized default action when PEAK can safely copy it to user memory, or
 fails closed with `EFAULT` if the sanitized copy-out cannot be proven safe. A
 later attempt to install, wait on, block, consume, generate, or send that same
 signal still triggers migration or fails closed.
+Signal masks that contain no real-time signal cannot collide with the RT-only
+reservation and bypass the migration mutex. This includes ordinary mask
+changes made by an application signal handler. Dynamic raw-mask wrappers
+inspect the Linux kernel mask once, preserving native handling of invalid
+arguments and forwarding calls whose input cannot be inspected. The RT
+reservation migration and native disposition handoff semantics are unchanged.
+This does not serialize concurrent RT disposition or mask changes through the
+native operation, or fix reentry from a handler that needs the RT reservation.
+
 If a TID has the reserved signal truly blocked, strict signal mutation fails
 closed before any patch write. A short mask recheck distinguishes that condition
 from the kernel's tiny handler-unwind window where the delivered signal may
@@ -404,6 +423,15 @@ and release only reports success after each handler confirms the rewrite
 succeeded. If a signal is masked, a thread never arrives, cleanup cannot prove
 release, or a rewrite fails, strict mode fails closed; after a physical
 byte/register mutation starts, release failure is fatal.
+
+Signal-mode entry writes prefer direct writes to `/proc/self/mem` so ordinary
+private executable mappings retain their VMA boundaries. If the kernel refuses
+the write before any bytes change, the existing temporary-protection path may
+be used. The controller flushes the instruction cache and verifies the bytes
+before releasing peers. Partial writes, failed protection restoration and
+unverified changes remain fatal. An unrecoverable strict Linux release exits
+the process directly with status 128, without logging through the application's
+stderr, altering shared descriptor flags, or entering profiling shutdown.
 
 Because a new pthread can appear after a `/proc/self/task` scan, strict mutation
 windows also hold a lightweight pthread creation gate. PEAK's pthread wrapper

@@ -165,7 +165,8 @@ set_tests_properties(test_detach_controller_signal_reserve_helper_auto
 
 if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
   target_link_options(test_detach_controller PRIVATE
-    "LINKER:--wrap=pthread_mutex_lock" "LINKER:--wrap=opendir")
+    "LINKER:--wrap=pthread_mutex_lock" "LINKER:--wrap=opendir"
+    "LINKER:--wrap=_exit")
   add_test(NAME test_detach_controller_signal_reserve_fork_child
     COMMAND test_detach_controller signal-reserve-fork-child)
   set_tests_properties(test_detach_controller_signal_reserve_fork_child
@@ -292,6 +293,20 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
     PROPERTIES
       ENVIRONMENT "PEAK_SAFE_DETACH_MODE=strict"
       TIMEOUT 10)
+
+  add_test(NAME test_signal_memory_vma_writer
+    COMMAND test_detach_controller signal-memory-writer)
+  set_tests_properties(test_signal_memory_vma_writer PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+  add_test(NAME test_signal_memory_partial_fatal
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/check_signal_writer_fatal.py
+      $<TARGET_FILE:test_detach_controller> partial)
+  set_tests_properties(test_signal_memory_partial_fatal PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+  add_test(NAME test_fatal_release_preserves_stderr
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/check_signal_writer_fatal.py
+      $<TARGET_FILE:test_detach_controller> stderr)
+  set_tests_properties(test_fatal_release_preserves_stderr PROPERTIES TIMEOUT 30)
 
   function(add_fatal_safe_detach_test test_name test_arg fake_scenario)
     add_test(NAME ${test_name}
@@ -768,6 +783,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
   target_link_libraries(test_signal_nonrt_event_reentry PRIVATE Threads::Threads ${DL_LIBRARY} ${RT_LIBRARY})
   add_test(NAME test_signal_nonrt_event_reentry COMMAND test_signal_nonrt_event_reentry)
   set_tests_properties(test_signal_nonrt_event_reentry PROPERTIES TIMEOUT 5 ENVIRONMENT "PEAK_DETACH_SIGNAL=auto")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64|ARM64)$")
   add_executable(test_signal_null_mask_reentry
     test_signal_null_mask_reentry.c ${PROJECT_SOURCE_DIR}/src/signal_policy.c
     ${PROJECT_SOURCE_DIR}/src/exec_raw_syscall_trampoline.S)

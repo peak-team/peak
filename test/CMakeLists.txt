@@ -777,6 +777,11 @@ if(BUILD_TESTING)
                 TIMEOUT 2
                 PASS_REGULAR_EXPRESSION "detach_helper_ptrace_stop_wait_unit_ok")
 
+        add_test(NAME test_detach_helper_native_release
+            COMMAND $<TARGET_FILE:test_detach_helper_native_release>)
+        set_tests_properties(test_detach_helper_native_release
+            PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+
         add_test(NAME test_detach_helper_release_unit
             COMMAND $<TARGET_FILE:test_detach_helper_release>)
         set_tests_properties(test_detach_helper_release_unit
