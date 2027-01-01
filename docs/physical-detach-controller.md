@@ -449,7 +449,7 @@ The current code implements this Linux x86_64 and Linux Arm64 helper path behind
 the patched-Gum capability check. The default Linux x86_64 and Linux Arm64 CMake
 paths now construct a PEAK-patched Frida Gum devkit by copying the downloaded
 devkit, replacing its native relocator, and appending PEAK's PC API implementation
-to the archive. All providers on these architectures must pass the revision 3
+to the archive. All providers on these architectures must pass the revision 5
 entry-range check at configure time; an old stock devkit is rejected. The helper uses `PTRACE_GETREGS` /
 `PTRACE_SETREGS` on x86_64 and `PTRACE_GETREGSET` / `PTRACE_SETREGSET` with
 `NT_PRSTATUS` on Arm64. When `PR_SET_PTRACER` is unavailable and returns
@@ -1105,16 +1105,15 @@ it does not prove suffix register liveness. There is
 no function-extent metadata lookup or all-hook original-code snapshot.
 
 All Linux x86_64 and Arm64 providers, including supplied and prebuilt devkits,
-must expose checked entry-range revision 3 through a linkable revision query
-and native entry-range classifier. Older
-devkits, including revision 2, fail
-configuration with an update instruction. Supplied devkits are never silently
+must expose checked entry-range revision 5 through a linkable revision query
+and native entry-range classifier. Earlier revisions fail configuration with
+an update instruction. Supplied devkits are never silently
 patched. Header and archive must be updated together; controlled offline
 packages follow the same requirement. Auto-patching verifies the original
 relocator source's pinned SHA-256 and requires that source in the configured
 cache when downloads are disabled. The separate full PEAK PC/unwind API validation, enabled for auto-patched
 providers or by `PEAK_REQUIRE_GUM_PEAK_API`, also verifies the architecture
-fingerprint; entry-range revision 3 alone does not establish that full API. Cross builds use compile/link validation
+fingerprint; entry-range revision 5 alone does not establish that full API. Cross builds use compile/link validation
 where the configure probes cannot execute target code.
 
 The narrow exception is an exported target consisting of one unconditional

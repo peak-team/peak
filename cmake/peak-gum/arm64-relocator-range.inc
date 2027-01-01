@@ -93,3 +93,36 @@ peak_arm64_queue_prefix_roots (const GumArm64Relocator * relocator, guint n,
       g_hash_table_add (queued, target);
   }
 }
+
+/* A literal LDR/LDRSW is rewritten to the original absolute memory address.
+ * Reject replacement spans that overlap its data, including known literal
+ * reads in blocks the bounded branch walker already decodes. An ADR/ADRP
+ * computes an address rather than loading data. */
+static guint
+peak_arm64_limit_literal (const cs_insn * insn, guintptr entry, guint limit)
+{
+  const cs_arm64 * detail = &insn->detail->arm64;
+  guint width = 0;
+  guintptr target;
+  arm64_reg reg;
+
+  if ((insn->id != ARM64_INS_LDR && insn->id != ARM64_INS_LDRSW) ||
+      detail->op_count < 2 || detail->operands[1].type != ARM64_OP_IMM)
+    return limit;
+  reg = detail->operands[0].reg;
+  if (insn->id == ARM64_INS_LDRSW || reg == ARM64_REG_WZR ||
+      (reg >= ARM64_REG_W0 && reg <= ARM64_REG_W30) ||
+      (reg >= ARM64_REG_S0 && reg <= ARM64_REG_S31))
+    width = 4;
+  else if (reg == ARM64_REG_XZR || reg == ARM64_REG_X29 ||
+      reg == ARM64_REG_X30 || (reg >= ARM64_REG_X0 && reg <= ARM64_REG_X28) ||
+      (reg >= ARM64_REG_D0 && reg <= ARM64_REG_D31))
+    width = 8;
+  else if (reg >= ARM64_REG_Q0 && reg <= ARM64_REG_Q31)
+    width = 16;
+
+  target = (guintptr) detail->operands[1].imm;
+  if (target >= entry)
+    return target - entry < limit ? (guint) (target - entry) & ~3u : limit;
+  return width == 0 || entry - target < width ? 0 : limit;
+}

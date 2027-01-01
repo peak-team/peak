@@ -25,22 +25,27 @@ if a.arch == 'arm64':
         p.error('unsupported pinned ARM relocator digest')
     s = replace_once(s, '  guint reloc_bytes;\n\n  buf = g_alloca',
         '  guint reloc_bytes;\n'
+        '  guint peak_literal_limit = G_MAXUINT;\n'
         '  gboolean peak_check_prefix = scenario == GUM_SCENARIO_ONLINE &&\n'
         '      policy == GUM_RELOCATION_CHECKED;\n'
         '  guint peak_readable = peak_check_prefix\n'
         '      ? peak_arm64_readable_prefix (address, min_bytes) : 0;\n\n  buf = g_alloca')
-    s = replace_once(s, '    reloc_bytes = gum_arm64_relocator_read_one (&rl, &insn);',
+    s = replace_once(s, '    reloc_bytes = gum_arm64_relocator_read_one (&rl, &insn);\n'
+        '    if (reloc_bytes == 0)\n      break;\n\n    n = reloc_bytes;',
         '    if (peak_check_prefix && n >= peak_readable) break;\n'
-        '    reloc_bytes = gum_arm64_relocator_read_one (&rl, &insn);')
+        '    reloc_bytes = gum_arm64_relocator_read_one (&rl, &insn);\n'
+        '    if (reloc_bytes == 0)\n      break;\n\n    n = reloc_bytes;\n'
+        '    if (peak_check_prefix)\n'
+        '      peak_literal_limit = peak_arm64_limit_literal (insn, GPOINTER_TO_SIZE (address), peak_literal_limit);')
     s = replace_once(s, '  if (policy == GUM_RELOCATION_CHECKED && !rl.eoi)',
+        '  gboolean peak_has_prefix_roots = peak_check_prefix &&\n'
+        '      peak_arm64_prefix_has_roots (&rl, n);\n'
         '  if (policy == GUM_RELOCATION_CHECKED && n != 0 &&\n'
-        '      (!rl.eoi || (peak_check_prefix && peak_arm64_prefix_has_roots (&rl, n))))')
+        '      (!rl.eoi || peak_has_prefix_roots))')
     s = replace_once(s, '    GHashTableIter iter;\n\n    checked_targets',
         '    GHashTableIter iter;\n'
         '    gboolean peak_prefix_phase = FALSE;\n'
         '    gboolean peak_prefix_incomplete = FALSE;\n'
-        '    gboolean peak_has_prefix_roots = peak_check_prefix &&\n'
-        '        peak_arm64_prefix_has_roots (&rl, n);\n'
         '    PeakArm64CodeRead peak_read = { 0 };\n\n    checked_targets')
     s = replace_once(s, '    current_code = rl.input_cur;',
         '    current_code = rl.eoi ? NULL : rl.input_cur;')
@@ -62,9 +67,13 @@ if a.arch == 'arm64':
     s = replace_once(s, '      gum_ensure_code_readable (current_code, current_code_size);',
         '      /* Safe decoder input is filled lazily and shared across blocks. */')
     s = replace_once(s, '      while (carry_on && cs_disasm_iter (capstone, &current_code,\n'
-        '          &current_code_size, &current_address, insn))',
+        '          &current_code_size, &current_address, insn))\n'
+        '      {\n        cs_arm64 * d = &insn->detail->arm64;',
         '      while (carry_on && peak_arm64_read_instruction (&peak_read, capstone,\n'
-        '          &current_code, &current_code_size, &current_address, insn))')
+        '          &current_code, &current_code_size, &current_address, insn))\n'
+        '      {\n        cs_arm64 * d = &insn->detail->arm64;\n'
+        '        if (peak_check_prefix)\n'
+        '          peak_literal_limit = peak_arm64_limit_literal (insn, GPOINTER_TO_SIZE (address), peak_literal_limit);')
     s = replace_once(s, '      g_hash_table_iter_init (&iter, targets_to_check);\n'
         '      if (g_hash_table_iter_next (&iter, &target, NULL))',
         '      if (carry_on) peak_prefix_incomplete = TRUE;\n\n'
@@ -76,6 +85,9 @@ if a.arch == 'arm64':
         '    if (peak_has_prefix_roots && peak_prefix_incomplete) n = MIN (n, 4);\n'
         '    g_free (peak_read.bytes);\n\n'
         '    cs_free (insn, 1);\n\n    cs_close (&capstone);')
+    s = replace_once(s, '  if (available_scratch_reg != NULL)',
+        '  if (peak_check_prefix) n = MIN (n, peak_literal_limit);\n\n'
+        '  if (available_scratch_reg != NULL)')
 else:
     name = 'gum_x86_relocator_can_relocate'
     # Match a definition, not a call/prototype. The pinned digest locks its syntax.

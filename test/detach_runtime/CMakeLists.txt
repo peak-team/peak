@@ -254,6 +254,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   add_executable(test_gum_x86_entry_range
     test_gum_x86_entry_range.c gum_x86_entry_range.S)
+  # The EIP-relative fixtures need a real address below 4 GiB.
+  target_link_options(test_gum_x86_entry_range PRIVATE -no-pie)
   target_include_directories(test_gum_x86_entry_range PRIVATE ${FRIDA_GUM_INCLUDE_DIRS})
   target_link_libraries(test_gum_x86_entry_range PRIVATE
     ${FRIDA_GUM_LIBRARIES} Threads::Threads ${DL_LIBRARY}

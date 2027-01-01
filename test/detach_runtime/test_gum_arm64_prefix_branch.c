@@ -6,6 +6,10 @@ extern int peak_prefix_linear(int);
 extern int peak_prefix_branch_entry(int);
 extern int peak_prefix_loop3(int);
 extern int peak_prefix_early_return(int);
+extern int peak_prefix_literal_self(int);
+extern int peak_prefix_literal_suffix(int);
+extern int peak_prefix_literal_cross(int);
+extern int peak_prefix_literal_external(int);
 extern gboolean gum_arm64_relocator_can_relocate(gpointer, guint,
     GumRelocationScenario, GumRelocationPolicy, guint*, arm64_reg*);
 static guint calls;
@@ -29,13 +33,13 @@ static gboolean unchanged(gpointer target, const guint8 before[16])
     for (i = 0; i != 16; i++) if (before[i] != code[i]) return FALSE;
     return TRUE;
 }
-static int check_range(gpointer target, guint expected)
+static int check_range(gpointer target, guint requested, guint expected)
 {
     guint maximum = 0;
     arm64_reg scratch = ARM64_REG_INVALID;
-    gboolean result = gum_arm64_relocator_can_relocate(target, 16,
+    gboolean result = gum_arm64_relocator_can_relocate(target, requested,
         GUM_SCENARIO_ONLINE, GUM_RELOCATION_CHECKED, &maximum, &scratch);
-    if (result != (expected == 16) || maximum != expected ||
+    if (result != (expected >= requested) || maximum != expected ||
         (expected != 0 && scratch == ARM64_REG_INVALID)) {
         fprintf(stderr, "prefix mismatch: result=%d max=%u expected=%u\n",
             result, maximum, expected);
@@ -75,6 +79,24 @@ static int check_profile(GumInterceptor* interceptor,
     }
     return 0;
 }
+static int check_refused_read(GumInterceptor* interceptor,
+    GumInvocationListener* listener, int (*target)(int))
+{
+    guint8 before[16];
+    guint old = calls;
+    int native = target(0);
+
+    snapshot((gpointer)target, before);
+    if (check_range((gpointer)target, 4, 0) ||
+        gum_interceptor_peak_attach_exact(interceptor, (gpointer)target,
+            listener, NULL) == GUM_ATTACH_OK ||
+        !unchanged((gpointer)target, before) || target(0) != native || calls != old) {
+        fputs("overlapping literal read was not refused cleanly\n", stderr);
+        return 1;
+    }
+    return 0;
+}
+
 int main(void)
 {
     GumInterceptor* interceptor;
@@ -83,16 +105,24 @@ int main(void)
     gum_init_embedded();
     interceptor = gum_interceptor_obtain();
     listener = gum_make_call_listener(count, NULL, NULL, NULL);
-    if (check_range((gpointer)peak_prefix_hpsort, 12) ||
-        check_range((gpointer)peak_prefix_linear, 16) ||
-        check_range((gpointer)peak_prefix_loop3, 4) ||
-        check_range((gpointer)peak_prefix_early_return, 16) ||
-        check_range((gpointer)peak_prefix_branch_entry, 4)) return 1;
+    if (check_range((gpointer)peak_prefix_hpsort, 16, 12) ||
+        check_range((gpointer)peak_prefix_linear, 16, 16) ||
+        check_range((gpointer)peak_prefix_loop3, 16, 4) ||
+        check_range((gpointer)peak_prefix_early_return, 16, 16) ||
+        check_range((gpointer)peak_prefix_branch_entry, 16, 4)) return 1;
     if (check_profile(interceptor, listener, peak_prefix_hpsort, 8, 7, 7) ||
         check_profile(interceptor, listener, peak_prefix_linear, 16, 7, 7) ||
         check_profile(interceptor, listener, peak_prefix_branch_entry, 4, 7, 7) ||
         check_profile(interceptor, listener, peak_prefix_loop3, 4, 3, 3) ||
         check_profile(interceptor, listener, peak_prefix_early_return, 16, 0, 8)) return 1;
+    if (check_refused_read(interceptor, listener, peak_prefix_literal_self) ||
+        check_refused_read(interceptor, listener, peak_prefix_literal_suffix) ||
+        check_refused_read(interceptor, listener, peak_prefix_literal_cross))
+        return 1;
+    if (check_range((gpointer)peak_prefix_literal_external, 16, 16) ||
+        check_profile(interceptor, listener, peak_prefix_literal_external,
+            16, 37, 37))
+        return 1;
     g_object_unref(listener);
     g_object_unref(interceptor);
     gum_deinit_embedded();

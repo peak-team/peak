@@ -212,7 +212,7 @@ function(_peak_compile_peak_gum_overlay _source_dir _input_dir _output_dir)
     _peak_replace_gum_relocator("${_source_dir}" "${_output_dir}")
     if(PEAK_GUM_ENTRY_RANGE_REPLACED)
         file(APPEND "${_output_dir}/frida-gum.h"
-            "\n/* Capability of this generated archive/header pair. */\n#define PEAK_GUM_ENTRY_RANGE_CHECKS 3\n")
+            "\n/* Capability of this generated archive/header pair. */\n#define PEAK_GUM_ENTRY_RANGE_CHECKS 5\n")
     endif()
     _peak_patch_frida_gum_elf_module("${_source_dir}" "${_output_dir}")
 
@@ -400,8 +400,8 @@ function(_peak_validate_gum_entry_range)
     set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
     set(_probe "
 #include <frida-gum.h>
-#if !defined(PEAK_GUM_ENTRY_RANGE_CHECKS) || PEAK_GUM_ENTRY_RANGE_CHECKS != 3
-#error Missing PEAK Gum checked entry-range revision 3
+#if !defined(PEAK_GUM_ENTRY_RANGE_CHECKS) || PEAK_GUM_ENTRY_RANGE_CHECKS != 5
+#error Missing PEAK Gum checked entry-range revision 5
 #endif
 #if defined(__aarch64__)
 extern gboolean gum_arm64_relocator_can_relocate(gpointer, guint,
@@ -424,6 +424,9 @@ int main(void)
         0x340000c0, 0x11000400, 0xd503201f, 0xd503201f,
         0xd503201f, 0xd65f03c0, 0xd65f03c0
     };
+    static const guint32 literal_suffix[256] = {
+        0xd503201f, 0x18ffffe0, 0xd65f03c0
+    };
     arm64_reg scratch = ARM64_REG_INVALID;
     gboolean (*can_relocate)(gpointer, guint, GumRelocationScenario,
         GumRelocationPolicy, guint *, arm64_reg *) =
@@ -433,12 +436,15 @@ int main(void)
         0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
         0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
     };
+    static const guint8 indexed_bit[] = {
+        0x0f, 0xa3, 0x3d, 9, 0, 0, 0, 0xc3
+    };
     gboolean (*can_relocate)(gpointer, guint, GumRelocationScenario, guint *) =
         gum_x86_relocator_can_relocate;
 #else
 #error Unsupported checked entry-range architecture
 #endif
-    if (revision() != 3) return 1;
+    if (revision() != 5) return 1;
     gum_init_embedded();
 #if defined(__aarch64__)
     result = !can_relocate((gpointer) loop, 16, GUM_SCENARIO_ONLINE,
@@ -447,8 +453,12 @@ int main(void)
     scratch = ARM64_REG_INVALID;
     result = can_relocate((gpointer) early_return, 16, GUM_SCENARIO_ONLINE,
         GUM_RELOCATION_CHECKED, &maximum, &scratch) && maximum == 16 && result;
+    result = !can_relocate((gpointer) literal_suffix, 4, GUM_SCENARIO_ONLINE,
+        GUM_RELOCATION_CHECKED, &maximum, &scratch) && maximum == 0 && result;
 #else
     result = can_relocate((gpointer) code, 5, GUM_SCENARIO_ONLINE, &maximum);
+    result = !can_relocate((gpointer) indexed_bit, 5, GUM_SCENARIO_ONLINE,
+        &maximum) && maximum == 0 && result;
 #endif
     gum_deinit_embedded();
     return !result;
@@ -462,7 +472,7 @@ int main(void)
     endif()
     if(NOT PEAK_GUM_HAS_ENTRY_RANGE_CHECKS)
         message(FATAL_ERROR
-            "Linux x86-64/Arm64 instrumentation requires Frida Gum checked entry-range revision 3 with ARM bounded suffix backedge checks and x86 bounded entry-range checks. "
+            "Linux x86-64/Arm64 instrumentation requires Frida Gum checked entry-range revision 5 with ARM suffix backedge and literal access checks and x86 IP-relative access checks. "
             "Update the supplied devkit and select patched-devkit, or use PEAK_FRIDA_GUM_PROVIDER=auto "
             "with FRIDA_GUM_* unset. Unpatched prebuilt devkits cannot safely instrument these targets.")
     endif()
@@ -630,7 +640,7 @@ int main(void)
     if(NOT PEAK_GUM_HAS_PEAK_PC_API)
         message(FATAL_ERROR
             "The selected Frida Gum devkit does not expose a linkable PEAK PC classification API. "
-            "Update the caller-provided patched devkit (including checked entry-range revision 3 and fork-aware unwind frame revision 8), or use PEAK_FRIDA_GUM_PROVIDER=auto with FRIDA_GUM_* unset.")
+            "Update the caller-provided patched devkit (including checked entry-range revision 5 and fork-aware unwind frame revision 8), or use PEAK_FRIDA_GUM_PROVIDER=auto with FRIDA_GUM_* unset.")
     endif()
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -652,7 +662,7 @@ int main(void)
                 "The selected Frida Gum devkit lacks PEAK's metadata recursion guard. "
                 "Rebuild the caller-provided patched devkit with the current PEAK overlay, "
                 "or use PEAK_FRIDA_GUM_PROVIDER=auto with FRIDA_GUM_* unset. "
-                "Checked entry-range revision 3 alone is insufficient for full symbol lists.")
+                "Checked entry-range revision 5 alone is insufficient for full symbol lists.")
         endif()
     endif()
 
