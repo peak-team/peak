@@ -1865,6 +1865,11 @@ peak_gum_fork_unlock(void)
 #include "peak_gum_unwind_frames.inc"
 #include "peak_gum_invoke_cfi.inc"
 
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
+extern gboolean peak_malloc_interceptor_note_dropped_replacement(gpointer)
+    __attribute__((weak));
+#endif
+
 gboolean PEAK_GUM_FAST_DISPATCH_SECTION
 _gum_function_context_begin_invocation(
     PeakGumFunctionContext17 * function_ctx,
@@ -1876,7 +1881,8 @@ _gum_function_context_begin_invocation(
     /* Keep the Gum guard through the first TLS access and frame preparation.
      * The replacement's return address must name this invocation's FDE,
      * instead of Gum's shared leave trampoline. */
-    if (g_atomic_pointer_get(&function_ctx->replacement_function) != NULL) {
+    gpointer replacement = g_atomic_pointer_get(&function_ctx->replacement_function);
+    if (replacement != NULL) {
         gpointer guard = gum_tls_key_get_value(peak_gum_interceptor_guard_key);
         if (guard == function_ctx->interceptor)
             return _gum_function_context_begin_invocation_peak_original(
@@ -1891,6 +1897,17 @@ _gum_function_context_begin_invocation(
             peak_gum_invocation_stack_reap_unwound(function_ctx->interceptor,
                                                    stack_slot);
             frame = peak_uw_prepare(function_ctx->interceptor);
+            if (G_UNLIKELY(frame == NULL)) {
+                /* Keep the original application return address when there
+                 * is no frame for the replacement's unwind metadata. */
+                if ((!peak_malloc_interceptor_note_dropped_replacement ||
+                     !peak_malloc_interceptor_note_dropped_replacement(replacement)) &&
+                    peak_general_listener_note_dropped_current_thread)
+                    peak_general_listener_note_dropped_current_thread();
+                gum_tls_key_set_value(peak_gum_interceptor_guard_key, guard);
+                *next_hop = function_ctx->on_invoke_trampoline;
+                return FALSE;
+            }
         }
         gum_tls_key_set_value(peak_gum_interceptor_guard_key, guard);
         if ((unwind_depth & PEAK_GUM_FORK_GUARD) != 0) {

@@ -1820,6 +1820,24 @@ static int custom_posix_memalign(void** memptr, size_t alignment, size_t size) {
   Diagnostics
 =========================*/
 
+#if defined(PEAK_ATTACH_RUNTIME) && defined(__aarch64__)
+gboolean
+peak_malloc_interceptor_note_dropped_replacement(gpointer replacement)
+{
+    if (replacement != (gpointer)custom_malloc &&
+        replacement != (gpointer)custom_free &&
+        replacement != (gpointer)custom_calloc &&
+        replacement != (gpointer)custom_realloc &&
+        replacement != (gpointer)custom_aligned_alloc &&
+        replacement != (gpointer)custom_posix_memalign)
+        return FALSE;
+
+    /* This may run during the allocator's first dynamic TLS access. */
+    peak_report_capability_note_partial(PEAK_CAPABILITY_MEMORY);
+    return TRUE;
+}
+#endif
+
 static void memory_usage_log_print(void) {
     peak_log_info("[peak] Memory allocation interceptors detached and resources cleaned up\n");
     peak_log_report("Max usage (bytes): %lu\n",
