@@ -75,7 +75,6 @@ if(BUILD_TESTING)
     endif()
 
     find_package(OpenMP)
-    find_package(MPI)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_subdirectory(attach)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
