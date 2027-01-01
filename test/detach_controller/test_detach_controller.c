@@ -51,7 +51,8 @@ __attribute__((noreturn)) void __wrap__exit(int status)
 void peak_test_fatal_release(const char* reason, PeakDetachStatus status)
 {
     if (!suppress_fatal_test_witness)
-        fprintf(stderr, "fatal safe-detach helper failure (%s: %d)\n", reason, (int)status);
+        fprintf(stderr, "fatal safe-detach helper failure (%s: %s)\n",
+                reason, peak_detach_controller_status_string(status));
 }
 
 static void* lock_stderr_for_fatal_test(void* unused)

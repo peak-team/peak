@@ -446,6 +446,16 @@ if(PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
   endforeach()
 
   add_fatal_safe_detach_test(
+    test_detach_controller_fake_helper_stop-snapshot-deadline
+    strict-helper-empty
+    stop-snapshot-deadline
+    -DEXPECTED_FATAL_DETAIL=stop.snapshot.failure:.timeout
+    -DEXPECTED_EXIT_CODE=128)
+  set_tests_properties(test_detach_controller_fake_helper_stop-snapshot-deadline
+    PROPERTIES
+      TIMEOUT 25)
+
+  add_fatal_safe_detach_test(
     test_detach_controller_fake_helper_stop-release-failed
     fake-helper-fail-closed
     stop-release-failed
