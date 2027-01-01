@@ -1873,9 +1873,9 @@ _gum_function_context_begin_invocation(
     gpointer * next_hop)
 {
 #if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
-    /* Replacements have no PEAK unwind frame, but must still reap frames
-     * abandoned by earlier listeners. Guard their first TLS access so an
-     * allocator replacement cannot recursively allocate its own context. */
+    /* Keep the Gum guard through the first TLS access and frame preparation.
+     * The replacement's return address must name this invocation's FDE,
+     * instead of Gum's shared leave trampoline. */
     if (g_atomic_pointer_get(&function_ctx->replacement_function) != NULL) {
         gpointer guard = gum_tls_key_get_value(peak_gum_interceptor_guard_key);
         if (guard == function_ctx->interceptor)
@@ -1884,19 +1884,32 @@ _gum_function_context_begin_invocation(
         gum_tls_key_set_value(peak_gum_interceptor_guard_key,
                               function_ctx->interceptor);
         guint unwind_depth = *(volatile guint *) &peak_uw_internal;
+        PeakUwFrame *frame = NULL;
+        gpointer *stack_slot = (gpointer *)(uintptr_t)cpu_context->sp;
         if (unwind_depth == 0) {
-            gpointer *stack_slot = (gpointer *)(uintptr_t)cpu_context->sp;
             peak_uw_reap(function_ctx->interceptor, stack_slot, caller_ret_addr);
             peak_gum_invocation_stack_reap_unwound(function_ctx->interceptor,
                                                    stack_slot);
+            frame = peak_uw_prepare(function_ctx->interceptor);
         }
         gum_tls_key_set_value(peak_gum_interceptor_guard_key, guard);
         if ((unwind_depth & PEAK_GUM_FORK_GUARD) != 0) {
             *next_hop = function_ctx->on_invoke_trampoline;
             return FALSE;
         }
-        return _gum_function_context_begin_invocation_peak_original(
+        gpointer original_return = *caller_ret_addr;
+        gboolean invoke = _gum_function_context_begin_invocation_peak_original(
             function_ctx, cpu_context, caller_ret_addr, next_hop);
+        if (frame != NULL) {
+            if (invoke) {
+                peak_uw_bind_gum_context(function_ctx->interceptor);
+                peak_uw_enter(frame, function_ctx, caller_ret_addr, stack_slot,
+                              original_return, TRUE, TRUE);
+            } else {
+                peak_uw_cancel(frame);
+            }
+        }
+        return invoke;
     }
 #endif
 #if defined(__linux__) && !defined(PEAK_GUM_DYNAMIC_TLS)
@@ -2051,6 +2064,12 @@ _gum_function_context_end_invocation(
 {
 #if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
     if (g_atomic_pointer_get(&function_ctx->replacement_function) != NULL) {
+        gpointer caller = NULL;
+        if (peak_uw_leave(function_ctx,
+                          (gpointer)(uintptr_t)cpu_context->sp, &caller)) {
+            *next_hop = caller;
+            return;
+        }
         _gum_function_context_end_invocation_peak_original(
             function_ctx, cpu_context, next_hop);
         return;
