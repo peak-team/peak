@@ -1904,7 +1904,7 @@ _gum_function_context_begin_invocation(
             if (invoke) {
                 peak_uw_bind_gum_context(function_ctx->interceptor);
                 peak_uw_enter(frame, function_ctx, caller_ret_addr, stack_slot,
-                              original_return, TRUE, TRUE);
+                              original_return, TRUE, FALSE);
             } else {
                 peak_uw_cancel(frame);
             }
