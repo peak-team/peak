@@ -313,8 +313,9 @@ makes at most one pressure sweep and retries at most once; a later reservation
 in the same window has its own budget. Healthy windows do not pay for these existence probes. Capacity
 or identity-budget exhaustion still returns unsupported before sending the
 initial cohort when the sweep cannot provide enough space. Fork children drop
-copied receipt debt while keeping counters monotonic. No application signal API,
-policy lease, handler reservation lifetime, or helper backend is changed.
+copied receipt debt while keeping counters monotonic. An active signal
+handler must claim its receipt before pinning a physical slot. A matching
+cookie by itself cannot acknowledge a STOP.
 
 The negative-existence proof uses normal Linux `tgkill` semantics, as does the
 existing stop backend's exited-slot detection. It does not infer exit from a
@@ -347,23 +348,22 @@ Once a signal STOP parks peer threads, task enumeration and mask checks use
 fixed buffers and raw procfs syscalls. Batch workspace disposal waits until
 those threads resume, so a parked peer cannot hold a libc allocator lock that
 the controller needs to release it.
-This changes no application signal API, policy lease, helper backend or fatal
-path. Fixed before-pin and after-pin tests pause a genuine owned handler,
+Fixed before-pin and after-pin tests pause a genuine owned handler,
 observe timeout and a later allocation's payload, then qualify real physical
 detach/reattach after the old frame returns. They do not test kernel-selected
 pre-entry frames or native disposition handoff.
 
-These changes repair recovery after a canceled stop without replacing the
-signal backend or narrowing normal detach/reattach eligibility. Existing signal
-policy, retry budgets and patch/release failure handling remain unchanged; no
-new application API rejection or fatal path is introduced. This does not make
-arbitrary blocked-signal windows succeed. Native disposition handoff while an
-old owned packet is still pending also remains a separate limitation: if an
-application replaces the PEAK action before delivery, the packet may enter its
-native handler and bypass the receipt ledger. Receipt recognition cannot fix
-that case, and reader pins do not prove that old handler text can be unloaded.
-See the [focused recovery regressions](../test/detach_controller/README.md) for
-the exact tested transitions and remaining boundaries.
+An operation that requires migrating the reserved signal fails with
+`EINVAL` while a successfully sent, unconsumed STOP on that signal might
+still reach an application thread. Under the existing migration mutex, PEAK
+checks the receipt ledger before changing the old signal disposition. The
+caller can retry once the receipt has been consumed or a native
+`tgkill(tgid, tid, 0)` confirms the target is gone with `ESRCH`. PEAK keeps
+the old handler during the refusal and leaves the kernel queue intact. If
+the same numeric TID has already been reused in the process, the existence
+probe succeeds and PEAK conservatively keeps the receipt.
+See the [focused recovery regressions](../test/detach_controller/README.md)
+for the tested transitions and remaining boundaries.
 
 PEAK virtualizes the reserved-signal disposition for normal user introspection:
 wrapped `sigaction(signum, NULL, oldact)` and wrapped
@@ -378,10 +378,9 @@ Signal masks that contain no real-time signal cannot collide with the RT-only
 reservation and bypass the migration mutex. This includes ordinary mask
 changes made by an application signal handler. Dynamic raw-mask wrappers
 inspect the Linux kernel mask once, preserving native handling of invalid
-arguments and forwarding calls whose input cannot be inspected. The RT
-reservation migration and native disposition handoff semantics are unchanged.
-This does not serialize concurrent RT disposition or mask changes through the
-native operation, or fix reentry from a handler that needs the RT reservation.
+arguments and forwarding calls whose input cannot be inspected. Concurrent RT
+disposition or mask changes through the native operation and RT handler
+reentry remain outside this receipt check.
 
 If a TID has the reserved signal truly blocked, strict signal mutation fails
 closed before any patch write. A short mask recheck distinguishes that condition

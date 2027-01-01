@@ -3561,10 +3561,10 @@ def check_signal_backend_strict_invariants(repo_root):
             "reaping must reject current/live/unproven tasks before a tagged reclamation")
     ordered(reserve_receipt, ("retry_allocation:", "for (uint32_t i = 0; i < capacity; i++)",
                               "if (!retried_capacity)", "retried_capacity = TRUE;",
-                              "peak_detach_controller_signal_receipts_reap_exited()",
+                              "peak_detach_controller_signal_receipts_reap_exited(0, NULL)",
                               "goto retry_allocation;"),
             "healthy allocation must avoid probes and each allocation may sweep/retry only once")
-    require(reserve_receipt.count("peak_detach_controller_signal_receipts_reap_exited()") == 1,
+    require(reserve_receipt.count("peak_detach_controller_signal_receipts_reap_exited(0, NULL)") == 1,
             "allocation must have exactly one pressure-sweep call site")
     for name, body in (
             ("peak_detach_controller_signal_receipt_add_flags", extract_function(

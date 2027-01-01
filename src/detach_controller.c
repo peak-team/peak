@@ -2679,16 +2679,12 @@ peak_detach_controller_signal_receipt_capacity(void)
 }
 
 static int
-peak_detach_controller_signal_receipts_reap_exited(void)
+peak_detach_controller_signal_receipts_reap_exited(int filter_signum, int* pending)
 {
 #if defined(__linux__)
     int saved_errno = errno;
     int reaped = 0;
     pid_t tgid = (pid_t)peak_exec_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-    if (tgid <= 0) {
-        errno = saved_errno;
-        return 0;
-    }
     int active_epoch = atomic_load_explicit(&signal_hold_epoch, memory_order_acquire);
     for (uint32_t i = 0; i < signal_receipt_high_water; i++) {
         PeakDetachSignalReceipt* receipt = &signal_receipts[i];
@@ -2701,7 +2697,14 @@ peak_detach_controller_signal_receipts_reap_exited(void)
         int epoch = atomic_load_explicit(&receipt->epoch, memory_order_relaxed);
         pid_t tid = (pid_t)atomic_load_explicit(&receipt->tid, memory_order_relaxed);
         int signum = atomic_load_explicit(&receipt->signum, memory_order_relaxed);
-        if (epoch <= 0 || epoch == active_epoch || tid <= 0) {
+        if (filter_signum != 0 && signum != filter_signum) {
+            continue;
+        }
+        if (tgid <= 0 || epoch <= 0 || epoch == active_epoch || tid <= 0) {
+            if (pending != NULL) {
+                *pending = 1;
+                break;
+            }
             continue;
         }
         /* For native Linux syscall semantics, ESRCH after a completed
@@ -2713,10 +2716,14 @@ peak_detach_controller_signal_receipts_reap_exited(void)
                                         0, 0, 0, 0);
         int probe_errno = errno;
         if (rc != -1 || probe_errno != ESRCH) {
+            if (pending != NULL) {
+                *pending = 1;
+                break;
+            }
             continue;
         }
-        /* The mutation guard excludes allocation. Still compare the entire
-         * tagged state so a handler's concurrent SEEN update is not lost. */
+        /* The mutation guard or migration mutex excludes allocation. Compare
+         * the tagged state against a handler's concurrent SEEN update. */
         if (!atomic_compare_exchange_strong_explicit(&receipt->state, &state, 0,
                                                      memory_order_acq_rel,
                                                      memory_order_acquire)) {
@@ -2731,15 +2738,27 @@ peak_detach_controller_signal_receipts_reap_exited(void)
             peak_test_signal_receipt_reaped(epoch, tid, signum);
             errno = hook_errno;
         }
-#else
-        (void)signum;
 #endif
     }
     errno = saved_errno;
     return reaped;
 #else
+    (void)filter_signum;
+    (void)pending;
     return 0;
 #endif
+}
+
+int
+peak_detach_controller_signal_migration_blocked(int signum)
+{
+    /* The migration mutex excludes new receipt publishers. Existing handlers
+     * can still consume retired receipts while we check. */
+    int pending = 0;
+    if (signal_receipt_high_water != 0) {
+        (void)peak_detach_controller_signal_receipts_reap_exited(signum, &pending);
+    }
+    return pending;
 }
 
 #ifdef PEAK_ENABLE_TEST_HOOKS
@@ -2748,7 +2767,7 @@ peak_detach_controller_test_reap_exited_receipts(void)
 {
     int saved_errno = errno;
     peak_detach_controller_lock_mutation_guard();
-    int reaped = peak_detach_controller_signal_receipts_reap_exited();
+    int reaped = peak_detach_controller_signal_receipts_reap_exited(0, NULL);
     peak_detach_controller_unlock_mutation_guard();
     errno = saved_errno;
     return reaped;
@@ -2822,7 +2841,7 @@ retry_allocation:
      * new publishers, and this sweep can only remove retired records. */
     if (!retried_capacity) {
         retried_capacity = TRUE;
-        if (peak_detach_controller_signal_receipts_reap_exited() != 0) {
+        if (peak_detach_controller_signal_receipts_reap_exited(0, NULL) != 0) {
             goto retry_allocation;
         }
     }
@@ -2981,7 +3000,12 @@ peak_detach_controller_signal_handler(int signo, siginfo_t* info, void* context)
         return;
     }
 
-    (void)peak_detach_controller_signal_receipt_note_seen(signo, tid, info, FALSE);
+    /* A current cookie acknowledges STOP only after claiming its receipt. */
+    if (!peak_detach_controller_signal_receipt_note_seen(signo, tid, info, FALSE)) {
+        peak_signal_policy_note_unexpected_delivery();
+        errno = saved_errno;
+        return;
+    }
     PeakDetachSignalSlot* slot =
         peak_detach_controller_signal_pin_slot(tid, epoch);
     if (slot == NULL) {

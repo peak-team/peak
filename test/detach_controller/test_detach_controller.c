@@ -3692,7 +3692,9 @@ peak_test_after_signal_mask_preflight(int epoch)
     preflight_seen_epoch = epoch;
     pid_t tid = atomic_load(&preflight_worker_tid);
     int signo = peak_detach_controller_test_signal_backend_signum();
-    unsigned long cookie = peak_signal_policy_cookie_for(epoch - 1, tid);
+    int packet_epoch = getenv("PEAK_TEST_PREFLIGHT_ACTIVE_COOKIE") != NULL
+        ? epoch : epoch - 1;
+    unsigned long cookie = peak_signal_policy_cookie_for(packet_epoch, tid);
     preflight_injection_rc = __real_peak_signal_policy_send_thread_signal(
         tid, signo, cookie);
     double deadline = preflight_now() + 2.0;
@@ -3702,10 +3704,10 @@ peak_test_after_signal_mask_preflight(int epoch)
            preflight_now() < deadline)
         usleep(1000);
     fprintf(stderr,
-            "preflight-injection epoch=%d wrong_epoch=%d tid=%d signum=%d "
+            "preflight-injection epoch=%d packet_epoch=%d tid=%d signum=%d "
             "si_code=%d cookie=0x%lx rc=%d unexpected_before=%d "
             "unexpected_after=%d handler_returned=%d\n",
-            epoch, epoch - 1, tid, signo, SI_QUEUE, cookie,
+            epoch, packet_epoch, tid, signo, SI_QUEUE, cookie,
             preflight_injection_rc, preflight_unexpected_before,
             peak_signal_policy_unexpected_delivery_count(),
             atomic_load(&preflight_handler_returned));
@@ -4073,6 +4075,7 @@ static atomic_int supported_native_tid;
 static atomic_int supported_native_signum;
 static atomic_int supported_native_code;
 static atomic_int supported_native_value;
+static atomic_int supported_native_sender;
 static int supported_replay_before;
 static int supported_replay_rc;
 static int supported_signum;
@@ -4149,6 +4152,8 @@ supported_native_handler(int signo, siginfo_t* info, void* context)
     atomic_store_explicit(&supported_native_value,
                           info != NULL ? info->si_value.sival_int : 0,
                           memory_order_relaxed);
+    atomic_store_explicit(&supported_native_sender, info != NULL ? info->si_pid : 0,
+                          memory_order_relaxed);
     atomic_fetch_add_explicit(&supported_native_calls, 1, memory_order_release);
     errno = saved_errno;
 }
@@ -4190,6 +4195,19 @@ supported_timed_join(pthread_t worker)
         return errno;
     deadline.tv_sec += 2;
     return pthread_timedjoin_np(worker, NULL, &deadline);
+}
+
+static gboolean
+supported_child_succeeded(pid_t child)
+{
+    if (child <= 0)
+        return FALSE;
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 static void
@@ -4365,7 +4383,20 @@ run_supported_handler_recovery(void)
         return EXIT_FAILURE;
     }
     action.sa_handler = supported_application_handler;
-    sigfillset(&action.sa_mask);
+    int (*native_sigaction)(int, const struct sigaction*, struct sigaction*) =
+        (int (*)(int, const struct sigaction*, struct sigaction*))
+            dlsym(RTLD_NEXT, "sigaction");
+    int handoff_with_debt = g_getenv("PEAK_TEST_SUPPORTED_DEBT_HANDOFF") != NULL;
+    struct sigaction native_action = { .sa_sigaction = supported_native_handler,
+                                       .sa_flags = SA_SIGINFO };
+    sigemptyset(&native_action.sa_mask);
+    sigaddset(&native_action.sa_mask, SIGUSR2);
+    if (handoff_with_debt) {
+        sigemptyset(&action.sa_mask);
+        sigaddset(&action.sa_mask, supported_signum);
+    } else {
+        sigfillset(&action.sa_mask);
+    }
     action.sa_flags = 0;
     errno = 0;
     int action_rc = sigaction(SIGUSR1, &action, &previous);
@@ -4491,6 +4522,59 @@ run_supported_handler_recovery(void)
                    pending == 1);
         check_int("receipt sweep preserves caller errno", sweep_errno, E2BIG);
     }
+    if (handoff_with_debt) {
+        struct sigaction native_before = {0}, native_after = {0};
+        int queried_before = native_sigaction != NULL
+            ? native_sigaction(supported_signum, NULL, &native_before) : -1;
+        errno = 0;
+        int action_rc = sigaction(supported_signum, &native_action, NULL);
+        int action_errno = errno;
+        native_action_installed = action_rc == 0;
+        fprintf(stderr, "supported-debt-native-install rc=%d errno=%d old=%d reserved=%d\n",
+                action_rc, action_errno, supported_signum,
+                peak_signal_policy_reserved_signal());
+        check_true("pending owned packet blocks native handoff",
+                   action_rc == -1 && action_errno == EINVAL &&
+                   peak_signal_policy_reserved_signal() == supported_signum);
+        if (!failures) {
+            uint64_t mask_before = 0, mask_after = 0;
+            long read_before = peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_BLOCK,
+                0, (long)(uintptr_t)&mask_before, sizeof(mask_before), 0, 0);
+            sigset_t block;
+            sigemptyset(&block);
+            sigaddset(&block, supported_signum);
+            int mask_rc = pthread_sigmask(SIG_BLOCK, &block, NULL);
+            long read_after = peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_BLOCK,
+                0, (long)(uintptr_t)&mask_after, sizeof(mask_after), 0, 0);
+            check_true("pending STOP blocks mask migration and preserves native mask",
+                       read_before == 0 && read_after == 0 && mask_rc == EINVAL &&
+                       (mask_before & (UINT64_C(1) << (supported_signum - 1))) == 0 &&
+                       mask_before == mask_after &&
+                       peak_signal_policy_reserved_signal() == supported_signum);
+        }
+        int queried_after = native_sigaction != NULL
+            ? native_sigaction(supported_signum, NULL, &native_after) : -1;
+        check_true("handoff refusal preserves the native STOP disposition",
+                   queried_before == 0 && queried_after == 0 &&
+                   (native_before.sa_flags & SA_SIGINFO) != 0 &&
+                   native_before.sa_sigaction == native_after.sa_sigaction &&
+                   native_before.sa_flags == native_after.sa_flags &&
+                   memcmp(&native_before.sa_mask, &native_after.sa_mask,
+                          sizeof(uint64_t)) == 0);
+        if (!exited_target && !failures) {
+            pid_t child = fork();
+            if (child == 0) {
+                alarm(2);
+                int rc = sigaction(supported_signum, &native_action, NULL);
+                _exit(rc == 0 && peak_signal_policy_reserved_signal() != supported_signum
+                      ? EXIT_SUCCESS : EXIT_FAILURE);
+            }
+            check_true("fork child can migrate without inheriting thread-directed STOP",
+                       supported_child_succeeded(child));
+            check_int("fork leaves parent reservation in place",
+                      peak_signal_policy_reserved_signal(), supported_signum);
+        }
+    }
     supported_release_handler();
     if (exited_target) {
         exited_tid = atomic_load(&supported_tid);
@@ -4533,6 +4617,13 @@ run_supported_handler_recovery(void)
                   peak_signal_policy_unexpected_delivery_count(), 0);
         if (failures != 0)
             goto cleanup;
+        if (handoff_with_debt) {
+            native_action_installed = sigaction(supported_signum, &native_action, NULL) == 0;
+            check_true("kernel-confirmed target exit permits migration",
+                       native_action_installed &&
+                       peak_signal_policy_reserved_signal() != supported_signum &&
+                       atomic_load(&receipt_reaped_count) == 1);
+        }
         atomic_store_explicit(&supported_exit_from_handler, 0, memory_order_release);
         atomic_store(&supported_tid, 0);
         atomic_store(&supported_returned, 0);
@@ -4557,6 +4648,12 @@ run_supported_handler_recovery(void)
         while (!atomic_load(&supported_returned) && supported_now() < deadline)
             usleep(1000);
         int unexpected_after = peak_signal_policy_unexpected_delivery_count();
+        if (handoff_with_debt) {
+            fprintf(stderr, "supported-debt-native-delivery calls=%d consumed=%d\n",
+                    atomic_load(&supported_native_calls), atomic_load(&receipt_consumed_count));
+            check_int("old STOP never enters application handler",
+                      atomic_load(&supported_native_calls), 0);
+        }
         fprintf(stderr, "supported-real-late-delivery handler_returned=%d unexpected=%d\n",
                 atomic_load(&supported_returned), unexpected_after);
         fprintf(stderr, "supported-genuine-consume count=%d epoch=%d tid=%d S=%d cookie=0x%lx\n",
@@ -4601,9 +4698,8 @@ run_supported_handler_recovery(void)
             check_int("live target's receipt is consumed instead of reaped",
                       atomic_load(&receipt_reaped_count), 0);
     }
-    if (g_getenv("PEAK_TEST_SUPPORTED_NO_DEBT_HANDOFF") != NULL) {
-        /* This positive migration case starts only after O has been consumed.
-         * It does not cover replacing the native action while O is pending. */
+    if ((!exited_target && handoff_with_debt) ||
+        g_getenv("PEAK_TEST_SUPPORTED_NO_DEBT_HANDOFF") != NULL) {
         if (failures != 0)
             goto cleanup;
         check_int("native handoff starts with no pending owned packet",
@@ -4611,18 +4707,11 @@ run_supported_handler_recovery(void)
                                        supported_signum), 0);
         check_true("native handoff uses a real-time signal",
                    supported_signum >= SIGRTMIN && supported_signum <= SIGRTMAX);
-        int (*native_sigaction)(int, const struct sigaction*, struct sigaction*) =
-            (int (*)(int, const struct sigaction*, struct sigaction*))
-                dlsym(RTLD_NEXT, "sigaction");
         check_true("resolve native sigaction for read-only verification",
                    native_sigaction != NULL);
         if (failures != 0)
             goto cleanup;
-        struct sigaction native_action = {0}, native_query = {0};
-        sigemptyset(&native_action.sa_mask);
-        sigaddset(&native_action.sa_mask, SIGUSR2);
-        native_action.sa_sigaction = supported_native_handler;
-        native_action.sa_flags = SA_SIGINFO;
+        struct sigaction native_query = {0};
         int install_rc = sigaction(supported_signum, &native_action, NULL);
         native_action_installed = install_rc == 0;
         int native_query_rc = native_sigaction(supported_signum, NULL, &native_query);
@@ -4678,6 +4767,33 @@ run_supported_handler_recovery(void)
                    native_query.sa_sigaction == supported_native_handler);
         check_int("migrated control packets do not enter the native handler",
                   atomic_load(&supported_native_calls), 1);
+        if (handoff_with_debt && !failures) {
+            pid_t parent = getpid();
+            const union sigval external_value = { .sival_int = 0x73bc };
+            pid_t sender = fork();
+            if (sender == 0) {
+                alarm(2);
+                _exit(sigqueue(parent, supported_signum, external_value) == 0
+                      ? EXIT_SUCCESS : EXIT_FAILURE);
+            }
+            check_true("external child queues application payload",
+                       supported_child_succeeded(sender));
+            deadline = supported_now() + 2.0;
+            while (atomic_load_explicit(&supported_native_calls, memory_order_acquire) < 2 &&
+                   supported_now() < deadline)
+                usleep(1000);
+            fprintf(stderr, "supported-external-delivery child=%d sender=%d calls=%d "
+                    "signum=%d code=%d payload=0x%x\n",
+                    sender, atomic_load(&supported_native_sender),
+                    atomic_load(&supported_native_calls), atomic_load(&supported_native_signum),
+                    atomic_load(&supported_native_code), atomic_load(&supported_native_value));
+            check_true("native handler receives external payload exactly once",
+                       atomic_load_explicit(&supported_native_calls, memory_order_acquire) == 2 &&
+                       atomic_load(&supported_native_sender) == sender &&
+                       atomic_load(&supported_native_signum) == supported_signum &&
+                       atomic_load(&supported_native_code) == SI_QUEUE &&
+                       atomic_load(&supported_native_value) == external_value.sival_int);
+        }
         check_int("native application delivery leaves owned consumption unchanged",
                   atomic_load(&receipt_consumed_count), 1);
         check_int("native handoff and physical recovery leave unexpected zero",

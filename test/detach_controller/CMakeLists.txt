@@ -679,11 +679,14 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
   target_link_options(test_detach_controller PRIVATE
     -Wl,--wrap=peak_signal_policy_send_thread_signal
     -Wl,--wrap=fopen,--wrap=snprintf,--wrap=malloc,--wrap=calloc,--wrap=free)
-  foreach(preflight_case scalar batch clean_scalar clean_batch clean_migration clean_recycled_signal clean_parked_scalar clean_parked_batch)
+  foreach(preflight_case scalar batch active_cookie clean_scalar clean_batch clean_migration clean_recycled_signal clean_parked_scalar clean_parked_batch)
     set(preflight_env
       "PEAK_TARGET=strict_helper_target;PEAK_SAFE_DETACH_MODE=signal;PEAK_DETACH_BACKEND=signal;PEAK_DETACH_HELPER=/no/such/peak_detach_helper")
     if(preflight_case MATCHES "batch")
       list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_BATCH=1")
+    endif()
+    if(preflight_case STREQUAL "active_cookie")
+      list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_ACTIVE_COOKIE=1")
     endif()
     if(preflight_case MATCHES "clean")
       list(APPEND preflight_env "PEAK_TEST_PREFLIGHT_CLEAN=1")
@@ -705,7 +708,7 @@ endif()
 
 if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
    PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
-  foreach(recovery_case scalar batch consumed_replay no_debt_handoff reap_live exited_target)
+  foreach(recovery_case scalar batch consumed_replay no_debt_handoff debt_handoff reap_live exited_target exited_handoff)
     set(recovery_env "PEAK_TARGET=strict_helper_target;PEAK_SAFE_DETACH_MODE=signal;PEAK_DETACH_BACKEND=signal;PEAK_DETACH_HELPER=/no/such/peak_detach_helper")
     if(recovery_case STREQUAL "batch")
       list(APPEND recovery_env "PEAK_TEST_SUPPORTED_BATCH=1")
@@ -719,7 +722,10 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
     if(recovery_case STREQUAL "reap_live")
       list(APPEND recovery_env "PEAK_TEST_SUPPORTED_REAP_LIVE=1")
     endif()
-    if(recovery_case STREQUAL "exited_target")
+    if(recovery_case MATCHES "^(debt|exited)_handoff$")
+      list(APPEND recovery_env "PEAK_TEST_SUPPORTED_DEBT_HANDOFF=1")
+    endif()
+    if(recovery_case MATCHES "^exited_")
       list(APPEND recovery_env "PEAK_TEST_SUPPORTED_EXITED_TARGET=1")
     endif()
     add_test(NAME test_detach_controller_supported_owned_recovery_${recovery_case}
