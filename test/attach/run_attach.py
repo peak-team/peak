@@ -187,7 +187,8 @@ parser.add_argument("--fixture", type=Path)
 parser.add_argument("--require-injection", action="store_true")
 parser.add_argument("--reserve-keys", action="store_true")
 parser.add_argument("--mode", choices=("cli", "runtime", "memory", "calibration",
-                                       "memory_failure", "calloc_guard", "calloc_guard_mixed"),
+                                       "memory_filtered", "memory_failure",
+                                       "calloc_guard", "calloc_guard_mixed"),
                     required=True)
 args = parser.parse_args()
 env = {k: v for k, v in os.environ.items()
@@ -218,6 +219,8 @@ else:
         if args.mode == "calibration":
             fixture_command.append("--single-thread")
         fixture_args = ["--reserve-keys"] if args.reserve_keys else []
+        if args.mode == "memory_filtered":
+            fixture_args.append("--filtered-memory")
         calloc_guard = args.mode in ("calloc_guard", "calloc_guard_mixed")
         target = subprocess.Popen(fixture_command + fixture_args,
                                   env=env, stdin=subprocess.PIPE, stdout=log, stderr=log,
@@ -342,11 +345,13 @@ else:
                        PEAK_DETACH_BACKEND="signal", PEAK_REQUIRE_SAFE_DETACH="1",
                        PEAK_DETACH_TRACE_PATH=str(root / "detach.csv"),
                        PEAK_OUTPUT_AGGREGATION="local", PEAK_TEXT_OUTPUT="false")
-            if args.mode == "memory":
-                env.update(PEAK_MEMORY_PROFILE="TRUE", PEAK_MEMORY_TRACK_ALL="TRUE",
+            if args.mode in ("memory", "memory_filtered"):
+                env.update(PEAK_MEMORY_PROFILE="TRUE",
                            PEAK_MEMLOG_PATH=str(root / "memlog"),
                            PEAK_ENABLE_PER_TARGET_HEARTBEAT="0",
                            PEAK_ENABLE_GLOBAL_HEARTBEAT="0")
+            if args.mode == "memory":
+                env["PEAK_MEMORY_TRACK_ALL"] = "TRUE"
             if sys.platform == "darwin":
                 # Exercise the libSystem-only loader before any PEAK runtime
                 # state exists. A failed dlopen must leave this target usable
@@ -495,8 +500,12 @@ else:
                 for path in memory_logs:
                     with path.open() as stream:
                         memory_events.extend(csv.DictReader(stream))
-                allocated = [row for row in memory_events if int(row["delta"]) == 256]
-                freed = [row for row in memory_events if int(row["delta"]) == -256]
+                size = 257 if args.mode == "memory_filtered" else 256
+                allocated = [row for row in memory_events if int(row["delta"]) == size]
+                freed = [row for row in memory_events if int(row["delta"]) == -size]
+                if args.mode == "memory_filtered":
+                    assert all(abs(int(row["delta"])) != 256 for row in memory_events), (
+                        memory_events[:20], (root / "fixture.log").read_text())
                 assert allocated and freed, (memory_events[:20], (root / "fixture.log").read_text())
                 assert len({row["tid"] for row in allocated}) >= 3, allocated[:20]
             # Unresolved selectors remain available for future dlopen activity.

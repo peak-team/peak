@@ -62,6 +62,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             --cli $<TARGET_FILE:peak_attach> --agent $<TARGET_FILE:peak_attach_agent>
             --fixture $<TARGET_FILE:test_attach_fixture> --mode memory)
     set_tests_properties(test_attach_memory PROPERTIES TIMEOUT 100 SKIP_RETURN_CODE 77)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        add_test(NAME test_attach_memory_filtered
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_attach.py
+                --cli $<TARGET_FILE:peak_attach> --agent $<TARGET_FILE:peak_attach_agent>
+                --fixture $<TARGET_FILE:test_attach_fixture> --mode memory_filtered)
+        set_tests_properties(test_attach_memory_filtered PROPERTIES
+            TIMEOUT 100 SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME test_attach_memory_guard_high_keys
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_attach.py
             --cli $<TARGET_FILE:peak_attach> --agent $<TARGET_FILE:peak_attach_agent>
