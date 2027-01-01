@@ -547,10 +547,8 @@ int main(void) {
             template = saturation/'template.so'
             build('saturation-target.c', r'''int collector_saturation_target(void){__asm__ volatile(".rept 32; nop; .endr");return 7;}
 #if defined(__aarch64__)
-/* The four-byte entry patch can relocate a single RET on Arm64.
- * Use a live IP0 value, as in the Arm64 unsafe-prologue fixture. */
-#define UNSAFE_BODY "mov x16, #0\n1:\nldr w8, [x0, x16]\nstr w8, [x1, x16]\n" \
-                    "add x16, x16, #4\ncmp x16, #256\nb.lo 1b\nret\n"
+/* The conservative Arm64 policy rejects prefixes using both IP registers. */
+#define UNSAFE_BODY "mov x16, #1\nmov x17, #2\nadd x0, x16, x17\nret\n"
 #else
 #define UNSAFE_BODY "ret\n"
 #endif
@@ -653,6 +651,8 @@ print("collector_saturation_originals_ok")
             saturation_env = env.copy()
             saturation_env.update(PEAK_PROFILE_INTERPRETERS='1',
                                   PEAK_TARGET_FILE=str(saturation_targets))
+            if platform.machine().lower() in ('aarch64', 'arm64'):
+                saturation_env['PEAK_UNSAFE_GUM_PROLOGUE_POLICY'] = 'conservative'
             saturation_report = run([sys.executable, saturation_script],
                                     env=saturation_env, combined=True, timeout=40)
             assert 'collector_saturation_originals_ok' in saturation_report, saturation_report
