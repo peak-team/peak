@@ -1877,14 +1877,24 @@ _gum_function_context_begin_invocation(
      * abandoned by earlier listeners. Guard their first TLS access so an
      * allocator replacement cannot recursively allocate its own context. */
     if (g_atomic_pointer_get(&function_ctx->replacement_function) != NULL) {
-        gpointer guard = peak_gum_metadata_guard_enter(function_ctx->interceptor);
-        if (guard != function_ctx->interceptor) {
+        gpointer guard = gum_tls_key_get_value(peak_gum_interceptor_guard_key);
+        if (guard == function_ctx->interceptor)
+            return _gum_function_context_begin_invocation_peak_original(
+                function_ctx, cpu_context, caller_ret_addr, next_hop);
+        gum_tls_key_set_value(peak_gum_interceptor_guard_key,
+                              function_ctx->interceptor);
+        guint unwind_depth = *(volatile guint *) &peak_uw_internal;
+        if (unwind_depth == 0) {
             gpointer *stack_slot = (gpointer *)(uintptr_t)cpu_context->sp;
             peak_uw_reap(function_ctx->interceptor, stack_slot, caller_ret_addr);
             peak_gum_invocation_stack_reap_unwound(function_ctx->interceptor,
                                                    stack_slot);
         }
-        peak_gum_metadata_guard_leave(guard);
+        gum_tls_key_set_value(peak_gum_interceptor_guard_key, guard);
+        if ((unwind_depth & PEAK_GUM_FORK_GUARD) != 0) {
+            *next_hop = function_ctx->on_invoke_trampoline;
+            return FALSE;
+        }
         return _gum_function_context_begin_invocation_peak_original(
             function_ctx, cpu_context, caller_ret_addr, next_hop);
     }
