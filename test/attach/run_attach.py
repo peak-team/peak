@@ -221,7 +221,7 @@ else:
         calloc_guard = args.mode in ("calloc_guard", "calloc_guard_mixed")
         target = subprocess.Popen(fixture_command + fixture_args,
                                   env=env, stdin=subprocess.PIPE, stdout=log, stderr=log,
-                                  cwd=root if calloc_guard or args.mode == "memory_failure" else None,
+                                  cwd=root,
                                   start_new_session=True)
         target.peak_started_at = time.time()
         try:
@@ -503,7 +503,7 @@ else:
             other_progress = root / "missing-progress"
             other = subprocess.Popen([str(args.fixture.resolve()), str(other_progress)],
                                      env=env, stdin=subprocess.PIPE, stdout=log,
-                                     stderr=log, start_new_session=True)
+                                     stderr=log, cwd=root, start_new_session=True)
             try:
                 wait_for(lambda: counter(other_progress) > 20)
                 code, output = run([cli, str(other.pid)] + agent_options + ["--target",

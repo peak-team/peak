@@ -1114,21 +1114,50 @@ peak_general_listener_note_runtime_start(double start_time)
         memory_order_relaxed);
 }
 
-static void
-peak_general_controller_trace_mutation_detail(size_t hook_id,
-                                              PeakDetachOperation operation,
-                                              const char* result,
-                                              gboolean physical,
-                                              PeakDetachStatus status,
-                                              unsigned int retry_count,
-                                              double pending_age_s,
-                                              unsigned int batch_size,
-                                              double stop_window_us,
-                                              unsigned int batch_id,
-                                              PeakDetachStatus last_retry_status,
-                                              const char* failure_reason_override)
+static FILE*
+peak_general_controller_trace_open(void)
 {
     const char* path = peak_controller_trace_path;
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+
+    pthread_mutex_lock(&detach_trace_mutex);
+    FILE* fp = fopen(path, "a");
+    if (fp == NULL) {
+        pthread_mutex_unlock(&detach_trace_mutex);
+    }
+    return fp;
+}
+
+static void
+peak_general_controller_trace_close(FILE* fp)
+{
+    if (fp != NULL) {
+        fclose(fp);
+        pthread_mutex_unlock(&detach_trace_mutex);
+    }
+}
+
+static void
+peak_general_controller_trace_mutation_row(FILE* fp,
+                                           size_t hook_id,
+                                           PeakDetachOperation operation,
+                                           const char* result,
+                                           gboolean physical,
+                                           PeakDetachStatus status,
+                                           unsigned int retry_count,
+                                           double pending_age_s,
+                                           unsigned int batch_size,
+                                           double stop_window_us,
+                                           unsigned int batch_id,
+                                           PeakDetachStatus last_retry_status,
+                                           const char* failure_reason_override)
+{
+    if (fp == NULL) {
+        return;
+    }
+
     const PeakDetachFailureDetail* failure_detail = failure_reason_override == NULL
         ? peak_detach_controller_last_failure_detail() : NULL;
     const char* failure_reason = failure_reason_override != NULL
@@ -1148,11 +1177,6 @@ peak_general_controller_trace_mutation_detail(size_t hook_id,
     double accounting_ratio = 0.0;
     PeakDetachAccountingSnapshot detach_accounting;
     gboolean accounting_valid;
-    FILE* fp;
-
-    if (path == NULL || path[0] == '\0') {
-        return;
-    }
 
     if (hook_id < peak_hook_address_count) {
         if (peak_hook_pending_request_source != NULL) {
@@ -1189,49 +1213,65 @@ peak_general_controller_trace_mutation_detail(size_t hook_id,
     accounting_wall_s = (double)accounting_wall_ns / 1e9;
     accounting_ratio = accounting_wall_s / trace_elapsed_time;
 
-    pthread_mutex_lock(&detach_trace_mutex);
-    fp = fopen(path, "a");
-    if (fp != NULL) {
-        fprintf(fp,
-                "%.9f,%lu,%s,%s,%s,%d,%s,%u,%.9f,%u,%.3f,%u,%s,%s,%ld,0x%llx,0x%llx,%s,%lu,%.12f,%.9f,%.9f,%.9f,%llu,%.9f,%.9f,%d,%llu\n",
-                trace_now,
-                (unsigned long)hook_id,
-                hook_id < peak_hook_address_count && peak_hook_strings != NULL &&
-                        peak_hook_strings[hook_id] != NULL
-                    ? peak_hook_strings[hook_id]
-                    : "<unknown>",
-                peak_detach_controller_operation_string(operation),
-                result != NULL ? result : "<unknown>",
-                physical ? 1 : 0,
-                peak_detach_controller_status_string(status),
-                retry_count,
-                pending_age_s,
-                batch_size,
-                stop_window_us,
-                batch_id,
-                peak_detach_controller_status_string(last_retry_status),
-                failure_reason,
-                failure_detail != NULL ? failure_detail->tid : 0,
-                (unsigned long long)(failure_detail != NULL ? failure_detail->pc : 0),
-                (unsigned long long)(failure_detail != NULL ? failure_detail->aux : 0),
-                peak_hook_request_source_string(request_source),
-                request_calls,
-                request_ratio,
-                request_global_overhead,
-                request_total_time,
-                request_rate,
-                (unsigned long long)
-                    peak_general_listener_control_window_count_since_heartbeat(
-                        &detach_accounting),
-                accounting_wall_s,
-                accounting_ratio,
-                accounting_valid ? 1 : 0,
-                (unsigned long long)
-                    peak_general_listener_failed_window_count_since_heartbeat(
-                        &detach_accounting));
-        fclose(fp);
-    }
-    pthread_mutex_unlock(&detach_trace_mutex);
+    fprintf(fp,
+            "%.9f,%lu,%s,%s,%s,%d,%s,%u,%.9f,%u,%.3f,%u,%s,%s,%ld,0x%llx,0x%llx,%s,%lu,%.12f,%.9f,%.9f,%.9f,%llu,%.9f,%.9f,%d,%llu\n",
+            trace_now,
+            (unsigned long)hook_id,
+            hook_id < peak_hook_address_count && peak_hook_strings != NULL &&
+                    peak_hook_strings[hook_id] != NULL
+                ? peak_hook_strings[hook_id]
+                : "<unknown>",
+            peak_detach_controller_operation_string(operation),
+            result != NULL ? result : "<unknown>",
+            physical ? 1 : 0,
+            peak_detach_controller_status_string(status),
+            retry_count,
+            pending_age_s,
+            batch_size,
+            stop_window_us,
+            batch_id,
+            peak_detach_controller_status_string(last_retry_status),
+            failure_reason,
+            failure_detail != NULL ? failure_detail->tid : 0,
+            (unsigned long long)(failure_detail != NULL ? failure_detail->pc : 0),
+            (unsigned long long)(failure_detail != NULL ? failure_detail->aux : 0),
+            peak_hook_request_source_string(request_source),
+            request_calls,
+            request_ratio,
+            request_global_overhead,
+            request_total_time,
+            request_rate,
+            (unsigned long long)
+                peak_general_listener_control_window_count_since_heartbeat(
+                    &detach_accounting),
+            accounting_wall_s,
+            accounting_ratio,
+            accounting_valid ? 1 : 0,
+            (unsigned long long)
+                peak_general_listener_failed_window_count_since_heartbeat(
+                    &detach_accounting));
+}
+
+static void
+peak_general_controller_trace_mutation_detail(size_t hook_id,
+                                              PeakDetachOperation operation,
+                                              const char* result,
+                                              gboolean physical,
+                                              PeakDetachStatus status,
+                                              unsigned int retry_count,
+                                              double pending_age_s,
+                                              unsigned int batch_size,
+                                              double stop_window_us,
+                                              unsigned int batch_id,
+                                              PeakDetachStatus last_retry_status,
+                                              const char* failure_reason_override)
+{
+    FILE* fp = peak_general_controller_trace_open();
+    peak_general_controller_trace_mutation_row(
+        fp, hook_id, operation, result, physical, status, retry_count,
+        pending_age_s, batch_size, stop_window_us, batch_id, last_retry_status,
+        failure_reason_override);
+    peak_general_controller_trace_close(fp);
 }
 
 static void
@@ -4551,6 +4591,9 @@ peak_general_controller_process_pending_batch_unlocked(void)
         stop_window_us = peak_detach_controller_last_stop_window_us();
         peak_gum_module_mutation_end();
 
+        /* The controller has released peers. Share one append stream for
+         * these rows and close it before retry handling can emit its own. */
+        FILE* trace = peak_general_controller_trace_open();
         for (size_t i = 0; i < candidate_count; i++) {
             if (!results[i].prepared) {
                 continue;
@@ -4564,7 +4607,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
                     candidates[i].hook_id);
                 peak_general_controller_set_state_unlocked(candidates[i].hook_id,
                                                            PEAK_HOOK_DETACHED);
-                peak_general_controller_trace_mutation_detail(
+                peak_general_controller_trace_mutation_row(
+                    trace,
                     candidates[i].hook_id,
                     candidates[i].operation,
                     "success",
@@ -4587,7 +4631,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
                            peak_hook_strings[candidates[i].hook_id] != NULL ?
                                peak_hook_strings[candidates[i].hook_id] : "<unknown>",
                            attach_status[i]);
-                peak_general_controller_trace_mutation_detail(
+                peak_general_controller_trace_mutation_row(
+                    trace,
                     candidates[i].hook_id,
                     candidates[i].operation,
                     "gum-failed",
@@ -4613,7 +4658,8 @@ peak_general_controller_process_pending_batch_unlocked(void)
                                                        PEAK_HOOK_ATTACHED);
             peak_general_listener_note_reattach_success_unlocked(
                 candidates[i].hook_id);
-            peak_general_controller_trace_mutation_detail(
+            peak_general_controller_trace_mutation_row(
+                trace,
                 candidates[i].hook_id,
                 candidates[i].operation,
                 "success",
@@ -4628,6 +4674,7 @@ peak_general_controller_process_pending_batch_unlocked(void)
                 NULL);
             peak_general_controller_reset_retry_unlocked(candidates[i].hook_id);
         }
+        peak_general_controller_trace_close(trace);
     } else {
         peak_gum_module_mutation_end();
     }

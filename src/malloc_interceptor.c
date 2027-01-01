@@ -349,10 +349,8 @@ static int peak_log_backtrace_malloc() {
     GumReturnAddressArray retaddrs;
     gum_backtracer_generate(backtracer, cpu_context, &retaddrs);
     for (guint i = 0; i != retaddrs.len; i++) {
-        const gchar *sym = gum_symbol_name_from_address(retaddrs.items[i]);
-        if (!sym || !*sym) continue;
-
-        gchar *symbol_name = strdup(sym);
+        g_autofree gchar *symbol_name = gum_symbol_name_from_address(retaddrs.items[i]);
+        if (!symbol_name || !*symbol_name) continue;
         removeTrailingOffset(symbol_name);
         char *demangledName = cxa_demangle(symbol_name);
         char *func          = extract_function_name(demangledName);
@@ -369,7 +367,6 @@ static int peak_log_backtrace_malloc() {
         pthread_mutex_unlock(&caller_mutex);
 
         free(func);
-        free(symbol_name);
         free(demangledName);
 
         if (flag) {

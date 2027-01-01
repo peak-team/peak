@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "internal/exec_memory.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -398,19 +400,18 @@ make_call_specific_optin_env(const char* marker)
 }
 
 static char**
-make_unterminated_nonpeak_env(void)
+make_overlong_parent_env(void)
 {
-    const size_t entry_count = 256;
+    const size_t entry_count = PEAK_EXEC_MAX_ENV_ENTRIES + 1u;
     char** envp = calloc(entry_count + 1, sizeof(char*));
-    char name[64];
+    static char padding[] = "PARENT_PAD=x";
 
     if (envp == NULL) {
         perror("calloc");
         exit(100);
     }
     for (size_t index = 0; index < entry_count; index++) {
-        snprintf(name, sizeof(name), "PARENT_PAD_%04zu", index);
-        envp[index] = make_env_entry(name, "x");
+        envp[index] = padding;
     }
     return envp;
 }
@@ -2704,6 +2705,9 @@ run_postfork_custom_env(const char* self,
         make_minimal_child_env(disable_chain ? "postfork-custom-disabled" :
                                              "postfork-custom");
     size_t child_env_count = 0;
+    char** guarded_parent_env = NULL;
+    void* guarded_mapping = MAP_FAILED;
+    size_t guarded_size = 0;
     pid_t pid;
     int child_status;
 
@@ -2719,13 +2723,53 @@ run_postfork_custom_env(const char* self,
         child_env[child_env_count] = NULL;
     }
 
+    if (!use_vfork && getenv("EXEC_CHAIN_TEST_GUARD_PARENT_ENV") != NULL) {
+        static char padding[] = "PARENT_PAD=x";
+        size_t entries = 0;
+        while (environ[entries] != NULL) {
+            entries++;
+        }
+        if (entries > PEAK_EXEC_MAX_ENV_ENTRIES) {
+            return 192;
+        }
+        size_t slots = PEAK_EXEC_MAX_ENV_ENTRIES + 1u;
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) {
+            return 192;
+        }
+        size_t page = (size_t)page_size;
+        size_t bytes = slots * sizeof(*environ);
+        size_t accessible = ((bytes + page - 1) / page) * page;
+        guarded_size = accessible + page;
+        guarded_mapping = mmap(NULL, guarded_size, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (guarded_mapping == MAP_FAILED ||
+            mprotect((char*)guarded_mapping + accessible, page, PROT_NONE) != 0) {
+            perror("guarded parent environment");
+            return 192;
+        }
+        guarded_parent_env = (char**)((char*)guarded_mapping + accessible - bytes);
+        size_t padding_count = PEAK_EXEC_MAX_ENV_ENTRIES - entries;
+        for (size_t i = 0; i < padding_count; i++) {
+            guarded_parent_env[i] = padding;
+        }
+        memcpy(guarded_parent_env + padding_count, environ,
+               (entries + 1) * sizeof(*environ));
+    }
+
     pid = use_vfork ? vfork() : fork();
     if (pid < 0) {
         perror("postfork-custom-env");
+        if (guarded_mapping != MAP_FAILED) {
+            munmap(guarded_mapping, guarded_size);
+        }
         free(parent_preload_copy);
         return 192;
     }
     if (pid == 0) {
+        if (guarded_parent_env != NULL) {
+            environ = guarded_parent_env;
+        }
         if (use_execle) {
             execle(child,
                    child,
@@ -2740,6 +2784,9 @@ run_postfork_custom_env(const char* self,
         _exit(193);
     }
 
+    if (guarded_mapping != MAP_FAILED) {
+        munmap(guarded_mapping, guarded_size);
+    }
     child_status = wait_for_child(pid);
     if (child_status != 0) {
         fprintf(stderr, "postfork_custom_child_status=%d\n", child_status);
@@ -2808,7 +2855,7 @@ run_fork_parent_env_exhaustion(const char* self)
         return 231;
     }
     if (pid == 0) {
-        environ = make_unterminated_nonpeak_env();
+        environ = make_overlong_parent_env();
         execve(child, child_argv, child_env);
         _exit(232);
     }

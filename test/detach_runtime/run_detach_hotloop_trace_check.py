@@ -666,8 +666,10 @@ def detach_count_report_invariant(args, sample, output):
 def trace_transition_counts(args, sample):
     rows = read_trace_rows(args, sample)
     counts = {
-        "detach": {"classify_failed": 0, "prepare_failed": 0, "gum_failed": 0, "success": 0},
-        "reattach": {"classify_failed": 0, "prepare_failed": 0, "gum_failed": 0, "success": 0},
+        "detach": {"classify_failed": 0, "prepare_failed": 0,
+                    "gum_failed": 0, "success": 0},
+        "reattach": {"classify_failed": 0, "prepare_failed": 0,
+                     "gum_failed": 0, "success": 0},
     }
     if rows is None:
         return counts
@@ -682,8 +684,11 @@ def trace_transition_counts(args, sample):
         operation = fields[3]
         if operation not in counts:
             continue
-        if fields[6] == "classify-failed" or (
-                len(fields) >= 13 and fields[12] == "classify-failed"):
+        # A successful retry carries the failed prior retry status in column
+        # 12. Count the actual failed row from its current status only; the
+        # success row is diagnostic context for that same refusal.
+        if (fields[4] == "prepare-failed" and
+                fields[6] == "classify-failed"):
             counts[operation]["classify_failed"] += 1
         if fields[4] == "prepare-failed":
             counts[operation]["prepare_failed"] += 1
@@ -718,20 +723,39 @@ def trace_has_helper_unavailable(args, sample):
 
 def trace_transition_limits_ok(args, sample):
     counts = trace_transition_counts(args, sample)
+    strict_transition_skips = args.fail_on_transition_skips
+    detach_classify_limit = args.max_detach_classify_failed
+    reattach_classify_limit = args.max_reattach_classify_failed
+    if strict_transition_skips:
+        if (not args.spawn_transient_threads or
+                detach_classify_limit < 0):
+            detach_classify_limit = 0
+        reattach_classify_limit = 0
     limits = (
         ("all", "classify_failed", args.max_classify_failed),
-        ("detach", "classify_failed", args.max_detach_classify_failed),
-        ("reattach", "classify_failed", args.max_reattach_classify_failed),
+        ("detach", "classify_failed", detach_classify_limit),
+        ("reattach", "classify_failed", reattach_classify_limit),
         ("reattach", "success", args.max_reattach_success),
     )
     ok = True
 
-    if args.fail_on_transition_skips:
-        limits = limits + (
-            ("all", "classify_failed", 0),
-            ("all", "prepare_failed", 0),
-            ("all", "gum_failed", 0),
+    if strict_transition_skips:
+        # A transient spawner may be inside the target entry while detach is
+        # attempted. The explicit detach bound permits only that retry; all
+        # reattach classification and other prepare/Gum failures stay strict.
+        limits = limits + (("all", "gum_failed", 0),)
+        other_prepare_failed = (
+            trace_transition_count(counts, "all", "prepare_failed") -
+            trace_transition_count(counts, "all", "classify_failed")
         )
+        if other_prepare_failed > 0:
+            print(
+                f"trace transition limit exceeded sample={sample} "
+                f"operation=all other_prepare_failed={other_prepare_failed} "
+                "limit=0",
+                file=sys.stderr,
+            )
+            ok = False
 
     for operation, name, limit in limits:
         if limit < 0:
