@@ -281,9 +281,10 @@ handler returns, subsequent generations can use the existing physical detach
 and reattach paths. A timeout does not disable profiling or reattachment for
 the remainder of the process. In the canceled/late fallback,
 never-sent identities, wrong cookies, and a duplicate of an already consumed
-identity receive no receipt exception and retain the contamination guard. The
-current active-generation path keeps main's existing matching rules; this does
-not impose a new per-send-credit condition on that path.
+identity receive no receipt exception and retain the contamination guard. An
+active-generation handler must claim the receipt matching its STOP before
+pinning a physical slot. The genuine signal may reach the handler before the
+sender publishes its SENT flag.
 
 The ledger has 4096 records and a controller-only static reservation mapping;
 on the current 64-bit ABI they occupy 98,304 and 65,536 bytes respectively
@@ -313,8 +314,9 @@ makes at most one pressure sweep and retries at most once; a later reservation
 in the same window has its own budget. Healthy windows do not pay for these existence probes. Capacity
 or identity-budget exhaustion still returns unsupported before sending the
 initial cohort when the sweep cannot provide enough space. Fork children drop
-copied receipt debt while keeping counters monotonic. An active signal
-handler must claim its receipt before pinning a physical slot. A matching
+copied receipt debt while keeping counters monotonic. An active STOP requires
+the handler to claim its matching receipt before pinning a physical slot; the
+real signal may arrive before the sender publishes the SENT flag. A matching
 cookie by itself cannot acknowledge a STOP.
 
 The negative-existence proof uses normal Linux `tgkill` semantics, as does the

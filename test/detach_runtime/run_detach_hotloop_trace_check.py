@@ -706,6 +706,69 @@ def trace_transition_count(counts, operation, name):
     return counts[operation][name]
 
 
+def transient_detach_classify_allowance(rows, enabled=True):
+    """Return the one narrowly permitted interior-PC refusal, if any."""
+    if not enabled:
+        return 0
+    failed = []
+    for index, fields in enumerate(rows):
+        if (len(fields) >= 14 and fields[2] == TARGET_SYMBOL and
+                fields[3] == "detach" and fields[4] == "prepare-failed" and
+                fields[6] == "classify-failed"):
+            failed.append((index, fields))
+    if len(failed) != 1:
+        return 0
+    index, refusal = failed[0]
+    if refusal[13] != "detach-patch-interior-pc":
+        return 0
+    hook_id = refusal[1]
+    for fields in rows[index + 1:]:
+        if (len(fields) >= 7 and fields[1] == hook_id and
+                fields[2] == TARGET_SYMBOL and fields[3] == "detach" and
+                fields[4] == "success" and fields[5] == "1" and
+                fields[6] == "safe"):
+            return 1
+    return 0
+
+
+def run_transient_classify_allowance_self_test():
+    def row(result, status, reason="none", hook_id="7", physical="0"):
+        fields = ["0", hook_id, TARGET_SYMBOL, "detach", result, physical,
+                  status, "0", "0", "1", "1", "1", "safe", reason]
+        return fields
+
+    cases = (
+        ("expected-reason-and-later-success", [
+            row("prepare-failed", "classify-failed",
+                "detach-patch-interior-pc"),
+            row("success", "safe", physical="1"),
+        ], 1),
+        ("wrong-reason", [
+            row("prepare-failed", "classify-failed", "entry-patch-live-pc"),
+            row("success", "safe", physical="1"),
+        ], 0),
+        ("missing-later-success", [
+            row("prepare-failed", "classify-failed",
+                "detach-patch-interior-pc"),
+        ], 0),
+        ("allowance-disabled", [
+            row("prepare-failed", "classify-failed",
+                "detach-patch-interior-pc"),
+            row("success", "safe", physical="1"),
+        ], 0, False),
+    )
+    for case in cases:
+        name, rows, expected = case[:3]
+        enabled = case[3] if len(case) > 3 else True
+        actual = transient_detach_classify_allowance(rows, enabled)
+        if actual != expected:
+            print(f"transient classify self-test failed: {name}: "
+                  f"expected {expected}, observed {actual}", file=sys.stderr)
+            return 1
+    print("detach_hotloop_transient_classify_allowance_ok")
+    return 0
+
+
 def trace_has_helper_unavailable(args, sample):
     rows = read_trace_rows(args, sample)
     if rows is None:
@@ -723,16 +786,24 @@ def trace_has_helper_unavailable(args, sample):
 
 def trace_transition_limits_ok(args, sample):
     counts = trace_transition_counts(args, sample)
+    rows = read_trace_rows(args, sample)
+    allowed_transient_classify = (
+        transient_detach_classify_allowance(
+            rows or [], enabled=(args.max_detach_classify_failed == 1))
+        if args.fail_on_transition_skips and args.spawn_transient_threads
+        else 0
+    )
     strict_transition_skips = args.fail_on_transition_skips
     detach_classify_limit = args.max_detach_classify_failed
     reattach_classify_limit = args.max_reattach_classify_failed
     if strict_transition_skips:
-        if (not args.spawn_transient_threads or
-                detach_classify_limit < 0):
-            detach_classify_limit = 0
+        classify_limit = 0
+        detach_classify_limit = 0
         reattach_classify_limit = 0
+    else:
+        classify_limit = args.max_classify_failed
     limits = (
-        ("all", "classify_failed", args.max_classify_failed),
+        ("all", "classify_failed", classify_limit),
         ("detach", "classify_failed", detach_classify_limit),
         ("reattach", "classify_failed", reattach_classify_limit),
         ("reattach", "success", args.max_reattach_success),
@@ -740,9 +811,11 @@ def trace_transition_limits_ok(args, sample):
     ok = True
 
     if strict_transition_skips:
-        # A transient spawner may be inside the target entry while detach is
-        # attempted. The explicit detach bound permits only that retry; all
-        # reattach classification and other prepare/Gum failures stay strict.
+        if allowed_transient_classify:
+            counts["detach"]["classify_failed"] -= 1
+            counts["detach"]["prepare_failed"] -= 1
+        # Only a matching interior-PC refusal followed by a same-hook physical
+        # detach success can be discounted. All other failures stay strict.
         limits = limits + (("all", "gum_failed", 0),)
         other_prepare_failed = (
             trace_transition_count(counts, "all", "prepare_failed") -
@@ -992,6 +1065,8 @@ def main():
         return run_lifecycle_parser_self_test()
     if sys.argv[1:] == ["--self-test-controller-output-contract"]:
         return run_controller_output_contract_self_test()
+    if sys.argv[1:] == ["--self-test-transient-classify-allowance"]:
+        return run_transient_classify_allowance_self_test()
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True)
