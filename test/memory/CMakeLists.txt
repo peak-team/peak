@@ -1,8 +1,5 @@
 
 add_executable(test_memory test_memory.cpp)
-set_target_properties(test_memory PROPERTIES
-    ENABLE_EXPORTS ON
-    CXX_VISIBILITY_PRESET default)
 target_link_libraries(test_memory PRIVATE Threads::Threads)
 
 add_executable(test_memlog_safety test_memlog_safety.c)

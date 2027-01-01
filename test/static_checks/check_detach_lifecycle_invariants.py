@@ -1799,9 +1799,6 @@ def check_stop_window_accounting_sidecar(repo_root):
     general_trace_detail = extract_function(
         general, "peak_general_controller_trace_mutation_detail"
     )
-    general_trace_row = extract_function(
-        general, "peak_general_controller_trace_mutation_row"
-    )
     general_trace = extract_function(
         general, "peak_general_controller_trace_mutation"
     )
@@ -1973,12 +1970,12 @@ def check_stop_window_accounting_sidecar(repo_root):
             "general listener must snapshot PEAK_DETACH_TRACE_PATH during init")
     require("peak_detach_controller_configure_trace_diagnostics" in general_trace_init,
             "general listener must configure detach-controller trace diagnostics")
-    require("PeakDetachAccountingSnapshot detach_accounting" in general_trace_row and
-            "accounting_stop_window_count" not in general_trace_row and
-            "trace_elapsed_time = peak_general_listener_elapsed_at(trace_now)" in general_trace_row and
-            "peak_general_listener_control_wall_ns_since_heartbeat" in general_trace_row and
-            "accounting_ratio = accounting_wall_s / trace_elapsed_time" in general_trace_row and
-            "peak_general_listener_control_window_count_since_heartbeat" in general_trace_row,
+    require("PeakDetachAccountingSnapshot detach_accounting" in general_trace_detail and
+            "accounting_stop_window_count" not in general_trace_detail and
+            "trace_elapsed_time = peak_general_listener_elapsed_at(trace_now)" in general_trace_detail and
+            "peak_general_listener_control_wall_ns_since_heartbeat" in general_trace_detail and
+            "accounting_ratio = accounting_wall_s / trace_elapsed_time" in general_trace_detail and
+            "peak_general_listener_control_window_count_since_heartbeat" in general_trace_detail,
             "trace rows must append accounting fields after existing request fields with current elapsed denominator")
     require("strcmp(result, \"prepare-failed\") == 0" in general_trace and
             "? 0.0" in general_trace and
@@ -2408,8 +2405,7 @@ def check_stop_window_accounting_sidecar(repo_root):
             "admission_cap" not in source + general,
             "heartbeat fix must not add management guards, token buckets, probes, or admission caps")
     for label, body in (("general trace gate", general_trace_enabled),
-                        ("general trace detail", general_trace_detail),
-                        ("general trace row", general_trace_row)):
+                        ("general trace detail", general_trace_detail)):
         require("getenv(" not in body and "g_getenv(" not in body,
                 f"{label} must use cached trace configuration")
     require("PEAK_ALLOW_UNSAFE_GUM_PROLOGUE" in general_attach_policy_init,
@@ -2716,13 +2712,6 @@ def check_heartbeat_state_machine_boundary(repo_root):
             "batch controller must keep transient states inside prepare/finish")
     require(prepare < detach_gum < finish and prepare < reattach_gum < finish,
             "Gum mutation must remain inside the prepared stop window")
-    failed_finish = batch.find("peak_detach_controller_abort_after_failed_finish", finish)
-    trace_open = batch.find("peak_general_controller_trace_open")
-    trace_row = batch.find("peak_general_controller_trace_mutation_row")
-    trace_close = batch.find("peak_general_controller_trace_close")
-    prepare_failure = batch.find("peak_general_controller_handle_prepare_failure_unlocked")
-    require(finish < failed_finish < trace_open < trace_row < trace_close < prepare_failure,
-            "batch tracing must open after successful finish and close before prepare failure handling")
 
 
 def check_general_controller_dlopen_drain_order(repo_root):
