@@ -53,4 +53,4 @@ peak_allocator_prepare_attach_window(const PeakDetachRequest* requests,
     return prepared;
 }
 
-#endif
+#endif /* PEAK_ALLOCATOR_ATTACH_WINDOW_H */

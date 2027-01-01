@@ -115,11 +115,18 @@ def check_late_attach_support_windows(repo_root):
     require(0 <= attach_backend < helper < publish,
             "late attach must force ptrace rather than claiming preload signal interposition")
     memory_attach = extract_function(memory, "malloc_interceptor_attach")
-    prepare = memory_attach.find("peak_detach_controller_prepare_hook_mutation_batch")
+    prepare = memory_attach.find("peak_allocator_prepare_attach_window")
     transaction = memory_attach.find("gum_interceptor_begin_transaction")
+    allocator_window = read_source(
+        repo_root, "include/internal/allocator_attach_window.h"
+    )
     require(0 <= prepare < transaction and
             "prepared_count != G_N_ELEMENTS(requests)" in
             memory_attach[prepare:transaction] and
+            "peak_detach_controller_prepare_hook_mutation_batch" in allocator_window and
+            "entry-patch-live-pc" in allocator_window and
+            "peak_gum_module_mutation_end()" in allocator_window and
+            "peak_gum_module_mutation_begin()" in allocator_window and
             memory_attach.count("peak_detach_controller_finish_hook_mutation_batch") == 3 and
             "#undef PEAK_MALLOC_REPLACE_FAST" in memory,
             "late memory attach must prepare every allocator atomically, finish "
