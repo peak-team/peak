@@ -3656,7 +3656,11 @@ def check_signal_backend_strict_invariants(repo_root):
             "peak_signal_policy_syscall_dispatch" in syscall_trampoline and
             "peak_signal_policy_safe_read" in signal_policy and
             "/proc/self/maps" not in signal_policy and
-            "SYS_pread64" in signal_policy and
+            "/proc/self/mem" not in signal_policy and
+            "SYS_pipe2" in signal_policy and
+            "O_CLOEXEC | O_NONBLOCK" in signal_policy and
+            "SYS_write" in signal_policy and
+            "SYS_read" in signal_policy and
             "SYS_process_vm_readv" in signal_policy and
             "syscall:rt_sigprocmask" in signal_policy and
             "syscall:rt_sigaction" in signal_policy and

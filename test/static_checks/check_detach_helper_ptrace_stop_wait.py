@@ -6,8 +6,10 @@ import sys
 
 
 def function_body(source: str, name: str) -> str:
-    start = source.index(f"{name}(")
-    open_brace = source.index("{", start)
+    definition = re.search(r"(?m)^" + re.escape(name) + r"\([^;{}]*\)\s*\{", source)
+    if definition is None:
+        raise ValueError(f"missing function definition {name}")
+    open_brace = definition.end() - 1
     depth = 0
     for index in range(open_brace, len(source)):
         if source[index] == "{":
@@ -29,7 +31,11 @@ def main() -> int:
     if "sigtimedwait(" not in body or "SIGCHLD" not in body:
         print("ptrace stop wait must wait for SIGCHLD", file=sys.stderr)
         return 1
-    initial_wait = body.find("waitpid(tid, &status, __WALL | WNOHANG)")
+    collect_body = function_body(source, "collect_stop_event")
+    if not re.search(r"waitpid\(held->tid,\s*&status,\s*__WALL\s*\|\s*WNOHANG\)", collect_body):
+        print("ptrace stop wait must collect only its owned task", file=sys.stderr)
+        return 1
+    initial_wait = body.find("collect_stop_event(")
     signal_wait = body.find("sigtimedwait(")
     if initial_wait < 0 or signal_wait < 0 or initial_wait > signal_wait:
         print("ptrace stop wait must recheck waitpid before waiting for SIGCHLD", file=sys.stderr)
@@ -44,7 +50,7 @@ def main() -> int:
             "tv_sec" not in body or "tv_nsec" not in body):
         print("ptrace stop wait must derive sigtimedwait timeout from deadline", file=sys.stderr)
         return 1
-    if not re.search(r"errno\s*==\s*EAGAIN\s*\)\s*\{\s*errno\s*=\s*ETIMEDOUT",
+    if not re.search(r"errno\s*==\s*EAGAIN\s*\)\s*(?:\{\s*)?errno\s*=\s*ETIMEDOUT",
                      body):
         print("ptrace stop wait must map timed signal waits to ETIMEDOUT", file=sys.stderr)
         return 1
