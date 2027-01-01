@@ -31,6 +31,10 @@ def run(argv, ok=True, timeout=30, env=None, combined=False, cwd=None, text=True
 
 
 def main():
+    # Start the fixtures with a neutral loader scope. Tests for preloading and
+    # auditing supply their own libraries explicitly.
+    os.environ.pop('LD_PRELOAD', None)
+    os.environ.pop('LD_AUDIT', None)
     parser = argparse.ArgumentParser()
     parser.add_argument('--collector', required=True)
     parser.add_argument('--cc', default='cc')
