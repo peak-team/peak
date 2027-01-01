@@ -1872,6 +1872,13 @@ _gum_function_context_begin_invocation(
     gpointer * caller_ret_addr,
     gpointer * next_hop)
 {
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
+    /* Replacements have no PEAK unwind frame. Their allocator callbacks can
+     * enter before the attach DSO's per-thread TLS has been initialized. */
+    if (g_atomic_pointer_get(&function_ctx->replacement_function) != NULL)
+        return _gum_function_context_begin_invocation_peak_original(
+            function_ctx, cpu_context, caller_ret_addr, next_hop);
+#endif
 #if defined(__linux__) && !defined(PEAK_GUM_DYNAMIC_TLS)
     guint unwind_depth = peak_uw_internal;
     if (G_UNLIKELY(unwind_depth != 0)) {
@@ -2022,6 +2029,13 @@ _gum_function_context_end_invocation(
     GumCpuContext * cpu_context,
     gpointer * next_hop)
 {
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
+    if (g_atomic_pointer_get(&function_ctx->replacement_function) != NULL) {
+        _gum_function_context_end_invocation_peak_original(
+            function_ctx, cpu_context, next_hop);
+        return;
+    }
+#endif
     GumPeakFastListener * fast_listener =
         peak_gum_context_fast_listener(function_ctx);
     gpointer stack_address;
