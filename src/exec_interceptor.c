@@ -444,15 +444,14 @@ peak_exec_child_pid(void)
 }
 
 static int
-peak_exec_child_read(const void* remote, void* local, size_t length)
+peak_exec_child_read_iov(struct iovec* local, struct iovec* remote,
+                         size_t remote_count, size_t length)
 {
-    struct iovec local_iov = {local, length};
-    struct iovec remote_iov = {(void*)remote, length};
     long copied;
 
 #if defined(__linux__) && defined(SYS_process_vm_readv) && defined(__x86_64__)
-    register long r10 __asm__("r10") = (long)&remote_iov;
-    register long r8 __asm__("r8") = 1L;
+    register long r10 __asm__("r10") = (long)remote;
+    register long r8 __asm__("r8") = (long)remote_count;
     register long r9 __asm__("r9") = 0L;
 
     /* Do not let a failed probe update vfork-shared errno. */
@@ -460,7 +459,7 @@ peak_exec_child_read(const void* remote, void* local, size_t length)
                      : "=a"(copied)
                      : "a"((long)SYS_process_vm_readv),
                        "D"(peak_exec_child_pid()),
-                       "S"((long)&local_iov),
+                       "S"((long)local),
                        "d"(1L),
                        "r"(r10),
                        "r"(r8),
@@ -470,15 +469,23 @@ peak_exec_child_read(const void* remote, void* local, size_t length)
     copied = peak_aarch64_raw_syscall6_raw(
         (long)SYS_process_vm_readv,
         peak_exec_child_pid(),
-        (long)&local_iov,
+        (long)local,
         1L,
-        (long)&remote_iov,
-        1L,
+        (long)remote,
+        (long)remote_count,
         0L);
 #else
     copied = -1;
 #endif
     return copied == (ssize_t)length ? 0 : -1;
+}
+
+static int
+peak_exec_child_read(const void* remote, void* local, size_t length)
+{
+    struct iovec local_iov = {local, length};
+    struct iovec remote_iov = {(void*)remote, length};
+    return peak_exec_child_read_iov(&local_iov, &remote_iov, 1, length);
 }
 
 static int
@@ -492,6 +499,69 @@ peak_exec_child_read_pointer(char* const envp[], size_t index, const char** entr
     }
     offset = base + index * sizeof(*envp);
     return peak_exec_child_read((const void*)offset, entry, sizeof(*entry));
+}
+
+#define PEAK_EXEC_PARENT_BATCH_SLOTS 32u
+#define PEAK_EXEC_PARENT_PREFIX_SIZE (sizeof("PEAK_") - 1)
+
+typedef struct {
+    const char* entries[PEAK_EXEC_PARENT_BATCH_SLOTS];
+    char prefixes[PEAK_EXEC_PARENT_BATCH_SLOTS][PEAK_EXEC_PARENT_PREFIX_SIZE];
+    size_t first;
+    size_t end;
+    int prefixes_valid;
+} PeakExecChildParentPointers;
+
+/* Parent scans are sequential. Read ahead within a 4 KiB block, which is
+ * contained in one page on the supported Linux targets. A failed read-ahead
+ * falls back to reading just the requested slot. */
+static int
+peak_exec_child_read_parent_pointer(char* const envp[], size_t index,
+                                   PeakExecChildParentPointers* pointers,
+                                   const char** entry, const char** prefix)
+{
+    *prefix = NULL;
+    if (index >= pointers->end) {
+        uintptr_t base = (uintptr_t)envp;
+        if (index > (UINTPTR_MAX - base) / sizeof(*envp)) {
+            return -1;
+        }
+        uintptr_t address = base + index * sizeof(*envp);
+        size_t remaining = PEAK_EXEC_MAX_ENV_ENTRIES + 1u - index;
+        size_t block_slots = (4096u - address % 4096u) / sizeof(*envp);
+        size_t count = PEAK_EXEC_PARENT_BATCH_SLOTS;
+        if (count > block_slots) {
+            count = block_slots;
+        }
+        if (count > remaining) {
+            count = remaining;
+        }
+        if (count == 0 ||
+            peak_exec_child_read((const void*)address, pointers->entries,
+                                 count * sizeof(*envp)) != 0) {
+            return peak_exec_child_read_pointer(envp, index, entry);
+        }
+        pointers->first = index;
+        pointers->end = index + count;
+        struct iovec remote[PEAK_EXEC_PARENT_BATCH_SLOTS];
+        size_t prefix_count = 0;
+        while (prefix_count < count && pointers->entries[prefix_count] != NULL) {
+            remote[prefix_count].iov_base = (void*)pointers->entries[prefix_count];
+            remote[prefix_count].iov_len = PEAK_EXEC_PARENT_PREFIX_SIZE;
+            prefix_count++;
+        }
+        size_t length = prefix_count * PEAK_EXEC_PARENT_PREFIX_SIZE;
+        struct iovec local = {pointers->prefixes, length};
+        /* Short or unreadable entries use the original per-entry checks, which
+         * need different error handling for name lookup and propagation. */
+        pointers->prefixes_valid = prefix_count != 0 &&
+            peak_exec_child_read_iov(&local, remote, prefix_count, length) == 0;
+    }
+    *entry = pointers->entries[index - pointers->first];
+    if (*entry != NULL && pointers->prefixes_valid) {
+        *prefix = pointers->prefixes[index - pointers->first];
+    }
+    return 0;
 }
 
 static int
@@ -543,15 +613,26 @@ peak_exec_child_env_get(char* const envp[], size_t slots,
     if (envp == NULL) {
         return 1;
     }
+    PeakExecChildParentPointers pointers;
+    pointers.end = 0;
     for (size_t index = 0; index < slots; index++) {
         const char* entry;
+        const char* prefix = NULL;
         int matches;
+        int read_status = slots == PEAK_EXEC_CHILD_ENV_SLOTS
+            ? peak_exec_child_read_pointer(envp, index, &entry)
+            : peak_exec_child_read_parent_pointer(envp, index, &pointers,
+                                                  &entry, &prefix);
 
-        if (peak_exec_child_read_pointer(envp, index, &entry) != 0) {
+        if (read_status != 0) {
             return -1;
         }
         if (entry == NULL) {
             return 1;
+        }
+        if (prefix != NULL &&
+            memcmp(prefix, name, PEAK_EXEC_PARENT_PREFIX_SIZE) != 0) {
+            continue;
         }
         matches = peak_exec_child_entry_matches(entry, name);
         if (matches < 0) {
@@ -833,24 +914,35 @@ peak_exec_child_build_env(char* const envp[],
     }
     if (propagate_peak_env && environ != NULL) {
         int parent_env_terminated = 0;
+        PeakExecChildParentPointers pointers;
+        pointers.end = 0;
+        char** parent_env = environ;
 
         /* Only PEAK_* entries from the parent occupy slots in the child. */
         for (size_t index = 0; index <= PEAK_EXEC_MAX_ENV_ENTRIES; index++) {
             const char* entry;
-            char prefix[5];
+            const char* prefix;
+            char local_prefix[PEAK_EXEC_PARENT_PREFIX_SIZE];
             size_t name_len = 0;
             char name[PEAK_EXEC_CHILD_NAME_CAPACITY];
             int has_name;
 
-            if (peak_exec_child_read_pointer(environ, index, &entry) != 0) {
+            if (peak_exec_child_read_parent_pointer(parent_env, index, &pointers,
+                                                   &entry, &prefix) != 0) {
                 return envp;
             }
             if (entry == NULL) {
                 parent_env_terminated = 1;
                 break;
             }
-            if (peak_exec_child_read(entry, prefix, sizeof(prefix)) != 0 ||
-                memcmp(prefix, "PEAK_", 5) != 0) {
+            if (prefix == NULL) {
+                if (peak_exec_child_read(entry, local_prefix,
+                                         sizeof(local_prefix)) != 0) {
+                    continue;
+                }
+                prefix = local_prefix;
+            }
+            if (memcmp(prefix, "PEAK_", PEAK_EXEC_PARENT_PREFIX_SIZE) != 0) {
                 continue;
             }
             while (name_len + 1 < sizeof(name)) {

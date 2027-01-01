@@ -413,4 +413,18 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
                 FAIL_REGULAR_EXPRESSION "Traceback|AssertionError|exec_chain_check_failed"
                 TIMEOUT 30)
     endforeach()
+
+    add_test(NAME test_fork_custom_env_execve_chain_guarded_parent
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/run_exec_chain_check.py
+                --mode fork_custom_env_execve_chain --large-parent-env
+                --exe $<TARGET_FILE:test_exec_chain>
+                --libpeak $<TARGET_FILE:peak>
+                --execve-observer $<TARGET_FILE:test_execve_observer>
+                --expected-default-bypass-cases ${_PEAK_EXEC_DEFAULT_BYPASS_CASES_ARG})
+    set_tests_properties(test_fork_custom_env_execve_chain_guarded_parent PROPERTIES
+        ENVIRONMENT "EXEC_CHAIN_TEST_GUARD_PARENT_ENV=1"
+        PASS_REGULAR_EXPRESSION "exec_chain_check_ok mode=fork_custom_env_execve_chain"
+        FAIL_REGULAR_EXPRESSION "Traceback|AssertionError|exec_chain_check_failed"
+        TIMEOUT 30)
 endif()
