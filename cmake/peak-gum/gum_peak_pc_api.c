@@ -1757,7 +1757,7 @@ gboolean gum_interceptor_peak_unwind_internal_active(void)
     return peak_uw_internal != 0;
 }
 
-#ifndef PEAK_GUM_DYNAMIC_TLS
+#if !defined(PEAK_GUM_DYNAMIC_TLS) || defined(__aarch64__)
 /* Share the existing unwind TLS read. The high bit marks the atfork
  * window in which even the generic Gum entry would acquire a held lock. */
 #define PEAK_GUM_FORK_GUARD (1u << 31)
@@ -1895,6 +1895,12 @@ _gum_function_context_begin_invocation(
     gum_tls_key_set_value(peak_gum_interceptor_guard_key, function_ctx->interceptor);
     guint unwind_depth = *(volatile guint *) &peak_uw_internal;
     peak_gum_metadata_guard_leave(previous_guard);
+#if defined(__aarch64__)
+    if (G_UNLIKELY((unwind_depth & PEAK_GUM_FORK_GUARD) != 0)) {
+        *next_hop = function_ctx->on_invoke_trampoline;
+        return FALSE;
+    }
+#endif
     if (unwind_depth != 0)
 #elif defined(__linux__)
     /* Lazy Gum context allocation may itself invoke intercepted libc code.

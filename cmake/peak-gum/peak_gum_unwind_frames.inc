@@ -44,6 +44,10 @@ struct PeakUwBlock {
   gsize bytes;
   PeakUwFrame frames[PEAK_UW_SLOTS];
 };
+#if !defined(PEAK_GUM_DYNAMIC_TLS) || defined(__aarch64__)
+#define PEAK_UW_FORK_PROTECTED
+#endif
+
 struct PeakUwThread {
   PeakUwThread *next;
   PeakUwBlock *blocks;
@@ -58,7 +62,7 @@ struct PeakUwThread {
   guint64 pthread_generation;
   pthread_t thread;
   pid_t tid;
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
   pid_t process_pid;
 #endif
   gint retired, pthread_token_valid;
@@ -72,7 +76,7 @@ static GMutex peak_uw_owners_lock;
 static PeakUwThread *peak_uw_owners;
 static guint64 peak_uw_next_cookie;
 static gboolean peak_uw_forked_child;
-#ifndef PEAK_GUM_DYNAMIC_TLS
+#ifdef PEAK_UW_FORK_PROTECTED
 /* Only the forking thread survives in the child. Its inherited TLS and live
  * return trampolines remain valid, but its old kernel TID does not exist in
  * the child's task directory. Publish the new identity before another thread
@@ -102,6 +106,9 @@ static void peak_uw_fork_child(void) {
   peak_gum_fork_unlock();
   if (peak_uw_thread != NULL) {
     peak_uw_thread->tid = getpid();
+#ifdef PEAK_GUM_DYNAMIC_TLS
+    peak_uw_thread->process_pid = peak_uw_thread->tid;
+#endif
     peak_uw_thread->thread = pthread_self();
     g_atomic_int_set(&peak_uw_thread->retired, 0);
   }
@@ -137,7 +144,7 @@ gboolean gum_interceptor_peak_unwind_lifecycle_init(void) {
   if (peak_gum_interceptor_context_private.notify !=
       peak_gum_release_interceptor_thread_context_original)
     return FALSE;
-#ifndef PEAK_GUM_DYNAMIC_TLS
+#ifdef PEAK_UW_FORK_PROTECTED
   if (peak_gum_register_fork_callbacks(peak_uw_fork_prepare, peak_uw_fork_parent,
                      peak_uw_fork_child) != 0)
     return FALSE;
@@ -306,7 +313,7 @@ static void peak_uw_owner_free(PeakUwThread *owner) {
   PeakUwBlock *b = owner->blocks;
   while (b) {
     PeakUwBlock *next = b->next;
-#ifndef PEAK_GUM_DYNAMIC_TLS
+#ifdef PEAK_UW_FORK_PROTECTED
     /* Atfork takes the owners mutex before cloning the process. Libgcc
      * releases registration objects through free, which may be selected
      * as a PEAK target. Suppress nested dispatch while holding the mutex. */
@@ -316,7 +323,7 @@ static void peak_uw_owner_free(PeakUwThread *owner) {
 #endif
     for (guint i = 0; i < PEAK_UW_SLOTS; i++)
       __deregister_frame(b->frames[i].eh);
-#ifndef PEAK_GUM_DYNAMIC_TLS
+#ifdef PEAK_UW_FORK_PROTECTED
     g_mutex_unlock(&peak_uw_owners_lock);
     peak_uw_internal = previous_internal;
 #endif
@@ -342,6 +349,9 @@ void gum_interceptor_peak_unwind_thread_joined(guint64 cookie,
                                                guint64 slot,
                                                guint64 generation) {
   PeakUwThread *dead = NULL;
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
+  pid_t pid = getpid();
+#endif
   /* pthread_join is already the target-thread completion barrier. Settle
    * PEAK's non-owning Gum stack reference directly and leave Frida's queued
    * GPrivate value to its normal collector. Prompting that collector here can
@@ -350,8 +360,8 @@ void gum_interceptor_peak_unwind_thread_joined(guint64 cookie,
   g_mutex_lock(&peak_uw_owners_lock);
   for (PeakUwThread **p = &peak_uw_owners; *p;) {
     PeakUwThread *o = *p;
-#if defined(__aarch64__)
-    if (o->process_pid != getpid()) {
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
+    if (o->process_pid != pid) {
       p = &o->next;
       continue;
     }
@@ -388,20 +398,21 @@ void gum_interceptor_peak_unwind_thread_joined(guint64 cookie,
 }
 static gboolean peak_uw_reap_dead_threads(void) {
   PeakUwThread *dead = NULL;
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
+  pid_t pid = getpid();
+#endif
   g_mutex_lock(&peak_uw_owners_lock);
   for (PeakUwThread **p = &peak_uw_owners; *p;) {
     PeakUwThread *o = *p;
-#if defined(__aarch64__)
-    /* A fork child must not deregister a frame inherited on its live stack. */
-    if (o->process_pid != getpid()) {
-      p = &o->next;
-      continue;
-    }
+    /* On fork, the child callback changes the survivor's process identity
+     * under this lock. Other inherited owners belong to vanished threads.
+     * TID absence proves death within the same process. */
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
+    gboolean vanished = o->process_pid != pid;
+#else
+    gboolean vanished = FALSE;
 #endif
-    /* TID absence is the death proof. retired is only an eager notification
-     * and can be missing when the owner was first created in the final POSIX
-     * destructor pass. */
-    if (peak_uw_tid_is_dead(o->tid)) {
+    if (vanished || peak_uw_tid_is_dead(o->tid)) {
       peak_uw_settle_dead_gum_context(o);
       *p = o->next;
       o->next = dead;
@@ -457,7 +468,7 @@ static gboolean peak_uw_owner_ensure(void) {
     return FALSE;
   o->thread = pthread_self();
   o->tid = syscall(SYS_gettid);
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
   o->process_pid = getpid();
 #endif
   if (pthread_listener_current_thread_token != NULL)
@@ -536,9 +547,9 @@ static _Unwind_Reason_Code peak_uw_walk_frame(struct _Unwind_Context *context,
   for (PeakUwFrame *f = walk->owner ? walk->owner->active : NULL; f;
        f = f->next) {
 #if defined(__aarch64__)
-    /* Each registered return stub has a unique CFA even while executing
-     * later instructions within that stub's FDE range. */
-    if (cfa == (guintptr)&f->caller)
+    /* _Unwind_GetIPInfo reports the actual return stub address. The
+     * virtual CFA also identifies the caller after unwinding the stub. */
+    if (ip - (guintptr)f->pc < 16 || cfa == (guintptr)&f->caller)
 #else
     guintptr caller = peak_invoke_normalize_address(
         (guintptr)peak_uw_canonical_caller(walk->owner, f));
@@ -546,6 +557,7 @@ static _Unwind_Reason_Code peak_uw_walk_frame(struct _Unwind_Context *context,
 #endif
       f->walk_live_epoch = walk->epoch;
   }
+#if !defined(__aarch64__)
   if (walk->gum_stack)
     for (guint i = 0; i < walk->gum_stack->len; i++) {
       PeakGumInvocationStackEntry17 *entry =
@@ -557,6 +569,7 @@ static _Unwind_Reason_Code peak_uw_walk_frame(struct _Unwind_Context *context,
           ip == caller && !before)
         walk->gum_live[i] = 1;
     }
+#endif
   return _URC_NO_REASON;
 }
 gboolean gum_interceptor_peak_unwind_reconcile_current_thread(void) {
@@ -582,6 +595,21 @@ gboolean gum_interceptor_peak_unwind_reconcile_current_thread(void) {
     g_free(gum_live);
     return FALSE;
   }
+#if defined(__aarch64__)
+  /* Generic entries without a paired return frame have no liveness proof
+   * here. Keep them for Gum's regular stack-address reap. */
+  for (guint i = 0; i < gum_count; i++) {
+    PeakGumInvocationStackEntry17 *entry =
+        &g_array_index(gum_stack, PeakGumInvocationStackEntry17, i);
+    gum_live[i] = TRUE;
+    for (PeakUwFrame *f = owner ? owner->active : NULL; f; f = f->next)
+      if (f->generic && f->context == entry->function_ctx &&
+          f->slot == entry->stack_address && f->caller == entry->caller_ret_addr) {
+        gum_live[i] = f->walk_live_epoch == epoch;
+        break;
+      }
+  }
+#endif
   if (owner)
     for (PeakUwFrame **p = &owner->active; *p;) {
       PeakUwFrame *f = *p;
@@ -653,12 +681,12 @@ static gboolean peak_uw_grow(void) {
   }
   /* Cancellation is disabled by prepare until every FDE has an owner.
    * Keep libgcc registration inside the fork snapshot's lock. */
-#ifndef PEAK_GUM_DYNAMIC_TLS
+#ifdef PEAK_UW_FORK_PROTECTED
   g_mutex_lock(&peak_uw_owners_lock);
 #endif
   for (guint i = 0; i < PEAK_UW_SLOTS; i++)
     __register_frame(b->frames[i].eh);
-#ifdef PEAK_GUM_DYNAMIC_TLS
+#ifndef PEAK_UW_FORK_PROTECTED
   g_mutex_lock(&peak_uw_owners_lock);
 #endif
   b->next = peak_uw_thread->blocks;
