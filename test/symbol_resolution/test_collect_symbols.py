@@ -48,8 +48,33 @@ def main():
             path.write_text(source)
             run([compiler or (args.cxx if cxx else args.cc), path, '-o', output, *flags])
 
-        def collect(target, *options, ok=True, env=None, cwd=None):
-            out = run([sys.executable, args.collector, target, *options], ok=ok, env=env, cwd=cwd)
+        def collect(target, *options, ok=True, env=None, cwd=None, synthetic_path=False):
+            command = [sys.executable, args.collector, target, *options]
+            if synthetic_path:
+                # The ELF resolver reads LD_LIBRARY_PATH from os.environ.
+                # Start Python with its normal loader path, then apply the
+                # fixture's exact value before running the collector.
+                restore_path = os.environ.get('LD_LIBRARY_PATH')
+                fixture_path = env.get('LD_LIBRARY_PATH')
+                env = env.copy()
+                if restore_path is None:
+                    env.pop('LD_LIBRARY_PATH', None)
+                else:
+                    env['LD_LIBRARY_PATH'] = restore_path
+                launch = (
+                    'import os, sys\n'
+                    '_, set_path, path, *sys.argv = sys.argv\n'
+                    'sys.path[0] = os.path.dirname(sys.argv[0])\n'
+                    'if set_path == "1":\n'
+                    '    os.environ["LD_LIBRARY_PATH"] = path\n'
+                    'else:\n'
+                    '    os.environ.pop("LD_LIBRARY_PATH", None)\n'
+                    'import runpy\n'
+                    'runpy.run_path(sys.argv[0], run_name="__main__")\n'
+                )
+                command[1:1] = ['-c', launch, '1' if fixture_path is not None else '0',
+                                fixture_path or '']
+            out = run(command, ok=ok, env=env, cwd=cwd)
             lines = out.splitlines()
             if ok:
                 assert lines == sorted(set(lines)), 'output is not sorted and unique'
@@ -68,20 +93,23 @@ def main():
 
         # Loader search must follow the executable's origin, RUNPATH
         # boundaries, and breadth-first reuse of an already selected SONAME.
+        # Build standalone loader fixtures without MPI wrapper link flags.
+        loader_cc = '/usr/bin/cc' if Path('/usr/bin/cc').is_file() else args.cc
         origin = root/'origin'
         (origin/'lib').mkdir(parents=True)
         origin_leaf, origin_mid = origin/'lib/libleaf.so', origin/'lib/libmid.so'
         build('origin-leaf.c', 'int origin_leaf(void){return 7;}', origin_leaf,
-              '-shared', '-fPIC', '-nostdlib', '-Wl,-soname,libleaf.so')
+              '-shared', '-fPIC', '-nostdlib', '-Wl,-soname,libleaf.so', compiler=loader_cc)
         build('origin-mid.c', 'extern int origin_leaf(void); int origin_mid(void){return origin_leaf();}',
               origin_mid, '-shared', '-fPIC', '-nostdlib', '-L'+str(origin/'lib'),
-              '-lleaf', '-Wl,-soname,libmid.so')
+              '-lleaf', '-Wl,-soname,libmid.so', compiler=loader_cc)
         origin_app = origin/'app'
         build('origin-main.c', 'extern int origin_mid(void); int main(void){return origin_mid()!=7;}',
-              origin_app, '-L'+str(origin/'lib'), '-lmid', '-Wl,-rpath-link,'+str(origin/'lib'))
+              origin_app, '-L'+str(origin/'lib'), '-lmid', '-Wl,-rpath-link,'+str(origin/'lib'),
+              compiler=loader_cc)
         origin_env = os.environ.copy()
         origin_env['LD_LIBRARY_PATH'] = '$ORIGIN/lib'
-        origin_symbols = collect(origin_app, env=origin_env)
+        origin_symbols = collect(origin_app, env=origin_env, synthetic_path=True)
         assert f'{origin_mid}!origin_mid' in origin_symbols
         assert f'{origin_leaf}!origin_leaf' in origin_symbols
         run([origin_app], env=origin_env)
@@ -91,15 +119,14 @@ def main():
             loader_env = os.environ.copy()
             loader_env['LD_LIBRARY_PATH'] = library_path
             run([origin_app], env=loader_env, cwd=origin/'lib')
-            loader_symbols = collect(origin_app, env=loader_env, cwd=origin/'lib')
+            loader_symbols = collect(origin_app, env=loader_env, cwd=origin/'lib', synthetic_path=True)
             assert f'{origin_leaf}!origin_leaf' in loader_symbols
             assert f'{origin_mid}!origin_mid' in loader_symbols
         loader_env['LD_LIBRARY_PATH'] = ''
         run([origin_app], env=loader_env, cwd=origin/'lib', ok=False)
-        collect(origin_app, env=loader_env, cwd=origin/'lib', ok=False)
+        collect(origin_app, env=loader_env, cwd=origin/'lib', ok=False, synthetic_path=True)
 
         # This fixture tests ELF loader inheritance, not MPI wrapper link flags.
-        loader_cc = '/usr/bin/cc' if Path('/usr/bin/cc').is_file() else args.cc
         rpath_plugin = root/'rpath-plugin.so'
         rpath_main = root/'rpath-main'
         def build_rpath_fixture(compiler=None):
@@ -149,7 +176,8 @@ def main():
             tags = run(['readelf', '-W', '-d', empty_tag_app])
             assert re.search(r'\('+tag+r'\).*?\[\]', tags), tags
             assert run([empty_tag_app], cwd=empty_tag_cwd, env=empty_tag_env).strip() == 'REAL_LIBC_OK'
-            empty_tag_symbols = collect(empty_tag_app, cwd=empty_tag_cwd, env=empty_tag_env)
+            empty_tag_symbols = collect(empty_tag_app, cwd=empty_tag_cwd, env=empty_tag_env,
+                                        synthetic_path=True)
             assert not any(symbol.endswith('!fake_libc_marker') for symbol in empty_tag_symbols)
             assert any(symbol.endswith('!puts') for symbol in empty_tag_symbols)
 
@@ -514,7 +542,17 @@ int main(void) {
             saturation.mkdir()
             template = saturation/'template.so'
             build('saturation-target.c', r'''int collector_saturation_target(void){__asm__ volatile(".rept 32; nop; .endr");return 7;}
-__asm__(".text\n.globl collector_saturation_unsafe\n.type collector_saturation_unsafe,%function\ncollector_saturation_unsafe:\nret\n.size collector_saturation_unsafe,.-collector_saturation_unsafe\n");
+#if defined(__aarch64__)
+/* The four-byte entry patch can relocate a single RET on Arm64.
+ * Use a live IP0 value, as in the Arm64 unsafe-prologue fixture. */
+#define UNSAFE_BODY "mov x16, #0\n1:\nldr w8, [x0, x16]\nstr w8, [x1, x16]\n" \
+                    "add x16, x16, #4\ncmp x16, #256\nb.lo 1b\nret\n"
+#else
+#define UNSAFE_BODY "ret\n"
+#endif
+__asm__(".text\n.p2align 2\n.globl collector_saturation_unsafe\n"
+        ".type collector_saturation_unsafe,%function\ncollector_saturation_unsafe:\n"
+        UNSAFE_BODY ".size collector_saturation_unsafe,.-collector_saturation_unsafe\n");
 ''',
                   template, '-shared', '-fPIC', '-nostdlib')
             table = run(['readelf', '--syms', '--wide', template])
@@ -857,7 +895,11 @@ print("collector_saturation_originals_ok")
                                'assert library.alias_leaf()==7\n'
                                '_ctypes.dlclose(library._handle)\n')
         bare_env = os.environ.copy()
-        bare_env['LD_LIBRARY_PATH'] = str(runtime_alias)
+        # Here the real loader resolves the bare library in a new Python
+        # process. Keep its module libraries after the fixture directory.
+        startup_path = bare_env.get('LD_LIBRARY_PATH')
+        bare_env['LD_LIBRARY_PATH'] = (f'{runtime_alias}:{startup_path}'
+                                       if startup_path else str(runtime_alias))
         bare_symbols = collect(bare_script, '--run-python', env=bare_env)
         assert f'{alias_leaf}!alias_leaf' in bare_symbols
 
