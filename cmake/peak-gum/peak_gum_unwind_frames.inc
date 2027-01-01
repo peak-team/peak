@@ -1,6 +1,6 @@
-/* Linux x86-64 return-frame metadata, owned through actual thread termination.
+/* Linux return-frame metadata, owned through actual thread termination.
  */
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 #include <sys/mman.h>
 #include <sys/stat.h>
 extern void __register_frame(void *);
@@ -14,6 +14,11 @@ extern void peak_general_listener_controller_wake(void) __attribute__((weak));
 extern void peak_general_listener_note_dropped_current_thread(void)
     __attribute__((weak));
 #define PEAK_UW_SLOTS 32
+#if defined(__aarch64__)
+# define PEAK_UW_RETURN_OFFSET 4
+#else
+# define PEAK_UW_RETURN_OFFSET 1
+#endif
 
 typedef struct PeakUwFrame PeakUwFrame;
 typedef struct PeakUwBlock PeakUwBlock;
@@ -21,6 +26,9 @@ typedef struct PeakUwThread PeakUwThread;
 struct PeakUwFrame {
   gpointer destination, caller;
   gpointer *slot;
+#if defined(__aarch64__)
+  gpointer stack_pointer;
+#endif
   PeakGumFunctionContext17 *context;
   guint8 *pc;
   gboolean observed, generic, leased;
@@ -43,10 +51,16 @@ struct PeakUwThread {
   gpointer cfi_cache;
   PeakGumInterceptorThreadContext17 *gum_context;
   guint64 cookie, reap_epoch;
+#if defined(__aarch64__)
+  guint64 reconciled_epoch;
+#endif
   gsize pthread_slot;
   guint64 pthread_generation;
   pthread_t thread;
   pid_t tid;
+#if defined(__aarch64__)
+  pid_t process_pid;
+#endif
   gint retired, pthread_token_valid;
 };
 /* Keep the unwind state on the same TLS model as the Gum stack cache. */
@@ -198,26 +212,51 @@ static void peak_uw_frame_cfi(PeakUwFrame *f) {
   peak_uw_b(&p, 0);
   peak_uw_b(&p, 1);
   peak_uw_b(&p, 0x78);
+#if defined(__aarch64__)
+  peak_uw_b(&p, 30);
+#else
   peak_uw_b(&p, 16);
+#endif
   peak_uw_b(&p, 1);
   peak_uw_b(&p, 0);
   peak_uw_b(&p, 0x0c);
+#if defined(__aarch64__)
+  peak_uw_b(&p, 31);
+#else
   peak_uw_b(&p, 7);
+#endif
   peak_uw_b(&p, 0);
   peak_uw_finish(f->eh, &p);
   guint8 *fde = p;
   peak_uw_u32(&p, 0);
   peak_uw_u32(&p, (guint32)(p - f->eh));
   peak_uw_ptr(&p, (guintptr)f->pc);
+#if defined(__aarch64__)
+  peak_uw_ptr(&p, 32);
+  peak_uw_b(&p, 0);
+  /* Arm has no physical return slot. Use this frame's stable data address as
+   * its unique CFA identity, while restoring the real SP and caller LR. */
+  peak_uw_b(&p, 0x0f);
+  peak_uw_b(&p, 9);
+  peak_uw_b(&p, 3);
+  peak_uw_ptr(&p, (guintptr)&f->caller);
+  peak_uw_expr(&p, 0x16, 30, &f->caller, FALSE);
+  peak_uw_expr(&p, 0x16, 31, &f->stack_pointer, FALSE);
+#else
   peak_uw_ptr(&p, 16);
   peak_uw_b(&p, 0);
   peak_uw_expr(&p, 0x0f, 0, &f->slot, FALSE);
   peak_uw_expr(&p, 0x16, 16, &f->caller, FALSE);
   peak_uw_expr(&p, 0x16, 7, &f->slot, TRUE);
+#endif
   peak_uw_finish(fde, &p);
   peak_uw_u32(&p, 0);
 }
 static void peak_uw_cache_clear(PeakUwThread *owner);
+#if defined(__aarch64__)
+/* The relocated-entry CFI cache is x86-only. */
+static void peak_uw_cache_clear(PeakUwThread *owner) { (void)owner; }
+#endif
 /* Called with peak_uw_owners_lock held after thread-death proof. */
 static void peak_uw_settle_dead_gum_context(PeakUwThread *owner) {
   PeakGumInterceptorThreadContext17 *context =
@@ -311,6 +350,12 @@ void gum_interceptor_peak_unwind_thread_joined(guint64 cookie,
   g_mutex_lock(&peak_uw_owners_lock);
   for (PeakUwThread **p = &peak_uw_owners; *p;) {
     PeakUwThread *o = *p;
+#if defined(__aarch64__)
+    if (o->process_pid != getpid()) {
+      p = &o->next;
+      continue;
+    }
+#endif
     gboolean match = o->cookie == cookie && cookie != 0;
     if (!match && cookie == 0 &&
         (guintptr)o->thread == native_thread && token_valid &&
@@ -346,6 +391,13 @@ static gboolean peak_uw_reap_dead_threads(void) {
   g_mutex_lock(&peak_uw_owners_lock);
   for (PeakUwThread **p = &peak_uw_owners; *p;) {
     PeakUwThread *o = *p;
+#if defined(__aarch64__)
+    /* A fork child must not deregister a frame inherited on its live stack. */
+    if (o->process_pid != getpid()) {
+      p = &o->next;
+      continue;
+    }
+#endif
     /* TID absence is the death proof. retired is only an eager notification
      * and can be missing when the owner was first created in the final POSIX
      * destructor pass. */
@@ -405,6 +457,9 @@ static gboolean peak_uw_owner_ensure(void) {
     return FALSE;
   o->thread = pthread_self();
   o->tid = syscall(SYS_gettid);
+#if defined(__aarch64__)
+  o->process_pid = getpid();
+#endif
   if (pthread_listener_current_thread_token != NULL)
     o->pthread_token_valid = pthread_listener_current_thread_token(
         &o->pthread_slot, &o->pthread_generation);
@@ -454,7 +509,7 @@ static gpointer peak_uw_canonical_address(PeakUwThread *owner,
   for (PeakUwFrame *limit = owner->active; limit; limit = limit->next) {
     PeakUwFrame *match = NULL;
     for (PeakUwFrame *f = owner->active; f; f = f->next)
-      if (caller == f->pc + 1) {
+      if (caller == f->pc + PEAK_UW_RETURN_OFFSET) {
         match = f;
         break;
       }
@@ -480,9 +535,15 @@ static _Unwind_Reason_Code peak_uw_walk_frame(struct _Unwind_Context *context,
   guintptr cfa = _Unwind_GetCFA(context);
   for (PeakUwFrame *f = walk->owner ? walk->owner->active : NULL; f;
        f = f->next) {
+#if defined(__aarch64__)
+    /* Each registered return stub has a unique CFA even while executing
+     * later instructions within that stub's FDE range. */
+    if (cfa == (guintptr)&f->caller)
+#else
     guintptr caller = peak_invoke_normalize_address(
         (guintptr)peak_uw_canonical_caller(walk->owner, f));
     if (cfa == (guintptr)f->slot + sizeof(gpointer) && ip == caller && !before)
+#endif
       f->walk_live_epoch = walk->epoch;
   }
   if (walk->gum_stack)
@@ -502,8 +563,13 @@ gboolean gum_interceptor_peak_unwind_reconcile_current_thread(void) {
   PeakUwThread *owner = peak_uw_thread;
   PeakGumInvocationStack17 *gum_stack = peak_gum_invocation_stack(NULL);
   guint gum_count = gum_stack ? gum_stack->len : 0;
-  if ((!owner || !owner->active) && gum_count == 0)
+  if ((!owner || !owner->active) && gum_count == 0) {
+#if defined(__aarch64__)
+    if (owner)
+      owner->reconciled_epoch = ++owner->reap_epoch;
+#endif
     return TRUE;
+  }
   guint8 *gum_live = gum_count ? g_try_malloc0(gum_count) : NULL;
   if (gum_count && gum_live == NULL)
     return FALSE;
@@ -535,6 +601,10 @@ gboolean gum_interceptor_peak_unwind_reconcile_current_thread(void) {
       g_atomic_int_dec_and_test(&entry->function_ctx->trampoline_usage_counter);
       g_array_remove_index(gum_stack, i - 1);
     }
+#if defined(__aarch64__)
+  if (owner)
+    owner->reconciled_epoch = epoch;
+#endif
   g_free(gum_live);
   return TRUE;
 }
@@ -555,14 +625,28 @@ static gboolean peak_uw_grow(void) {
   guint8 *code = (guint8 *)b + data;
   for (guint i = 0; i < PEAK_UW_SLOTS; i++) {
     PeakUwFrame *f = &b->frames[i];
+#if defined(__aarch64__)
+    f->pc = code + i * 32;
+    /* nop; ldr x16, literal; ldr x16, [x16]; ret x16.
+     * The literal names the RW destination cell, not a fixed trampoline. */
+    const guint32 instructions[] = {0xd503201f, 0x58000070,
+                                    0xf9400210, 0xd65f0200};
+    guintptr destination_cell = (guintptr)&f->destination;
+    memcpy(f->pc, instructions, sizeof(instructions));
+    memcpy(f->pc + 16, &destination_cell, sizeof(destination_cell));
+#else
     f->pc = code + i * 16;
     f->pc[0] = 0x90;
     f->pc[1] = 0xff;
     f->pc[2] = 0x25;
     gint32 disp = (guint8 *)&f->destination - (f->pc + 7);
     memcpy(f->pc + 3, &disp, 4);
+#endif
     peak_uw_frame_cfi(f);
   }
+#if defined(__aarch64__)
+  __builtin___clear_cache((char *)code, (char *)code + page);
+#endif
   if (mprotect(code, page, PROT_READ | PROT_EXEC) != 0) {
     munmap(b, bytes);
     return FALSE;
@@ -604,7 +688,8 @@ static void peak_uw_release(PeakUwFrame **link) {
   if (peak_uw_thread->active == NULL)
     peak_uw_cache_clear(peak_uw_thread);
 }
-static void peak_uw_reap(gpointer interceptor, gpointer *slot) {
+static void peak_uw_reap(gpointer interceptor, gpointer *slot,
+                         gpointer *return_slot) {
   if (!peak_uw_thread)
     return;
   ++peak_uw_thread->reap_epoch;
@@ -613,7 +698,8 @@ static void peak_uw_reap(gpointer interceptor, gpointer *slot) {
   while (peak_uw_thread->active) {
     PeakUwFrame *f = peak_uw_thread->active;
     if ((guint8 *)f->slot > (guint8 *)slot ||
-        (f->slot == slot && *slot == f->pc + 1))
+        (f->slot == slot &&
+         *return_slot == f->pc + PEAK_UW_RETURN_OFFSET))
       break;
     if (!guarded) {
       metadata_guard = peak_gum_metadata_guard_enter(interceptor);
@@ -635,6 +721,13 @@ gboolean gum_interceptor_peak_unwind_frame_is_live(gpointer identity,
     if (f->slot == slot &&
         (f->context == identity || f->context->function_address == identity))
       return TRUE;
+#if defined(__aarch64__)
+  /* A completed current-thread walk proves that absent frames were unwound.
+   * The next entry advances reap_epoch before its fast callback runs. */
+  if (peak_uw_thread->reconciled_epoch != 0 &&
+      peak_uw_thread->reconciled_epoch == peak_uw_thread->reap_epoch)
+    return FALSE;
+#endif
   for (PeakUwBlock *b = peak_uw_thread->blocks; b; b = b->next)
     for (guint i = 0; i < PEAK_UW_SLOTS; i++) {
       PeakUwFrame *f = &b->frames[i];
@@ -670,12 +763,16 @@ static void peak_uw_cancel(PeakUwFrame *f) {
   }
 }
 static void peak_uw_enter(PeakUwFrame *f, PeakGumFunctionContext17 *context,
-                          gpointer *slot, gpointer original, gboolean observed,
+                          gpointer *return_slot, gpointer *stack_slot,
+                          gpointer original, gboolean observed,
                           gboolean generic) {
   if (!f)
     return;
   f->context = context;
-  f->slot = slot;
+  f->slot = stack_slot;
+#if defined(__aarch64__)
+  f->stack_pointer = stack_slot;
+#endif
   f->caller = original;
   f->observed = observed;
   f->generic = generic;
@@ -684,14 +781,14 @@ static void peak_uw_enter(PeakUwFrame *f, PeakGumFunctionContext17 *context,
    * release the context. Only paths without that protection need a second
    * per-frame lease here; avoiding it keeps the direct hot path thread-local. */
   f->leased = generic || !observed;
-  f->destination = observed ? *slot : context->on_leave_trampoline;
+  f->destination = observed ? *return_slot : context->on_leave_trampoline;
   if (f->leased)
     g_atomic_int_inc(&context->trampoline_usage_counter);
   f->next = peak_uw_thread->active;
   peak_uw_thread->active = f;
   __atomic_store_n(&f->diagnostic_active, 1, __ATOMIC_RELAXED);
   __atomic_signal_fence(__ATOMIC_RELEASE);
-  *slot = f->pc + 1;
+  *return_slot = f->pc + PEAK_UW_RETURN_OFFSET;
 }
 static gboolean peak_uw_leave(gpointer context, gpointer stack,
                               gpointer *caller) {
@@ -757,13 +854,20 @@ typedef void PeakUwFrame;
 static PeakUwFrame *peak_uw_prepare(gpointer interceptor) { (void)interceptor; return NULL; }
 static void peak_uw_bind_gum_context(gpointer interceptor) { (void)interceptor; }
 static void peak_uw_cancel(PeakUwFrame *f) { (void)f; }
-static void peak_uw_reap(gpointer interceptor, gpointer *slot) { (void)interceptor; (void)slot; }
-static void peak_uw_enter(PeakUwFrame *f, gpointer ctx, gpointer *slot,
+static void peak_uw_reap(gpointer interceptor, gpointer *slot,
+                         gpointer *return_slot) {
+  (void)interceptor;
+  (void)slot;
+  (void)return_slot;
+}
+static void peak_uw_enter(PeakUwFrame *f, gpointer ctx, gpointer *return_slot,
+                          gpointer *stack_slot,
                           gpointer original, gboolean observed,
                           gboolean generic) {
   (void)f;
   (void)ctx;
-  (void)slot;
+  (void)return_slot;
+  (void)stack_slot;
   (void)original;
   (void)observed;
   (void)generic;

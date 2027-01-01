@@ -6,6 +6,7 @@
 #include "internal/allocator_attach_window.h"
 #endif
 #include "internal/gum_module_mutation.h"
+#include "internal/gum_peak_compat.h"
 #include "internal/general_listener/output_identity.h"
 #include "internal/general_listener/report_snapshot.h"
 #include "logging.h"
@@ -357,6 +358,10 @@ peak_arm_collect_frame(struct _Unwind_Context *context, void *user_data)
 #endif
 
 static int peak_log_backtrace_malloc() {
+#if defined(__linux__) && defined(__aarch64__)
+    /* FDE registration may allocate while libgcc holds its unwind tree. */
+    if (gum_interceptor_peak_unwind_internal_active()) return 0;
+#endif
     if (peak_memory_track_all) return 1; // Track all memory allocation events
 
     if (in_backtrace) return 0; // prevent recursion

@@ -1746,11 +1746,16 @@ guint gum_interceptor_peak_unwind_frame_api_version(void) { return GUM_PEAK_UNWI
 
 static guintptr peak_invoke_normalize_address(guintptr pc);
 
-#if defined(__x86_64__) || !defined(PEAK_GUM_DYNAMIC_TLS)
+#if defined(__x86_64__) || defined(__aarch64__) || !defined(PEAK_GUM_DYNAMIC_TLS)
 static _Thread_local guint peak_uw_internal PEAK_GUM_TLS_MODEL;
 #else
 static const guint peak_uw_internal;
 #endif
+
+gboolean gum_interceptor_peak_unwind_internal_active(void)
+{
+    return peak_uw_internal != 0;
+}
 
 #ifndef PEAK_GUM_DYNAMIC_TLS
 /* Share the existing unwind TLS read. The high bit marks the atfork
@@ -1901,18 +1906,31 @@ _gum_function_context_begin_invocation(
 #endif
         return _gum_function_context_begin_invocation_peak_original(function_ctx, cpu_context, caller_ret_addr, next_hop);
     gpointer peak_original_return = *caller_ret_addr;
-    peak_uw_reap(function_ctx->interceptor, caller_ret_addr);
-#if defined(__x86_64__)
-    peak_gum_invocation_stack_reap_unwound(function_ctx->interceptor, caller_ret_addr);
+#if defined(__aarch64__)
+    gpointer *peak_stack_slot = (gpointer *)(uintptr_t)cpu_context->sp;
 #else
-    (void)peak_gum_invocation_stack(function_ctx->interceptor);
+    gpointer *peak_stack_slot = caller_ret_addr;
 #endif
+    peak_uw_reap(function_ctx->interceptor, peak_stack_slot, caller_ret_addr);
+    peak_gum_invocation_stack_reap_unwound(function_ctx->interceptor,
+                                          peak_stack_slot);
     GumPeakFastListener * fast_listener =
         peak_gum_context_fast_listener_for_enter(function_ctx);
     PeakUwFrame *peak_reserved = NULL;
+#if defined(__x86_64__) || defined(__aarch64__)
+    gboolean peak_needs_frame =
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
+        /* Staged attach uses Gum's generic listener. All recursive calls to
+         * an instrumented function otherwise share one leave PC, so Gum
+         * cannot pick the right caller FDE during exception propagation. */
+        (fast_listener != NULL || (function_ctx->has_on_leave_listener &&
+            g_atomic_pointer_get(&function_ctx->replacement_function) == NULL)) &&
+#else
+        fast_listener != NULL &&
+#endif
 #if defined(__x86_64__)
-    gboolean peak_needs_frame = fast_listener != NULL &&
         function_ctx->function_address != (gpointer)_Unwind_Find_FDE &&
+#endif
         function_ctx->function_address != (gpointer)_Unwind_GetIP &&
         function_ctx->function_address != (gpointer)_Unwind_GetIPInfo &&
         function_ctx->function_address != (gpointer)_Unwind_GetRegionStart &&
@@ -1948,15 +1966,6 @@ _gum_function_context_begin_invocation(
 # error "Unsupported PEAK Gum fast-listener architecture"
 #endif
 
-        /*
-         * Gum normally performs this synchronization in its generic begin
-         * path. Direct dispatch must do the same before snapshotting the live
-         * generic boundary, otherwise PEAK's TLS stack can lag behind Gum's
-         * independently reaped invocation stack.
-         */
-#if !defined(__x86_64__)
-        peak_gum_invocation_stack_reap_unwound(function_ctx->interceptor, stack_address);
-#endif
         gum_stack_depth = peak_gum_invocation_stack_depth(function_ctx->interceptor);
         result = fast_listener->on_enter(fast_listener->user_data,
                                          function_ctx,
@@ -1968,6 +1977,7 @@ _gum_function_context_begin_invocation(
                 function_ctx, cpu_context, caller_ret_addr, next_hop);
             peak_uw_bind_gum_context(function_ctx->interceptor);
             peak_uw_enter(peak_reserved, function_ctx, caller_ret_addr,
+                          peak_stack_slot,
                           peak_original_return, invoke, TRUE);
             return invoke || peak_reserved != NULL;
         }
@@ -1976,9 +1986,11 @@ _gum_function_context_begin_invocation(
         if (result == GUM_PEAK_FAST_ENTER_INVOKE) {
             *caller_ret_addr = function_ctx->on_leave_trampoline;
             peak_uw_enter(peak_reserved, function_ctx, caller_ret_addr,
+                          peak_stack_slot,
                           peak_original_return, TRUE, FALSE);
         }
         else peak_uw_enter(peak_reserved, function_ctx, caller_ret_addr,
+                           peak_stack_slot,
                            peak_original_return, FALSE, FALSE);
         return result == GUM_PEAK_FAST_ENTER_INVOKE || peak_reserved != NULL;
     }
@@ -1986,7 +1998,14 @@ _gum_function_context_begin_invocation(
     gboolean invoke = _gum_function_context_begin_invocation_peak_original(
         function_ctx, cpu_context, caller_ret_addr, next_hop);
     peak_uw_bind_gum_context(function_ctx->interceptor);
+#if defined(__aarch64__) && defined(PEAK_GUM_DYNAMIC_TLS)
+    if (!invoke) {
+        peak_uw_cancel(peak_reserved);
+        peak_reserved = NULL;
+    }
+#endif
     peak_uw_enter(peak_reserved, function_ctx, caller_ret_addr,
+                  peak_stack_slot,
                   peak_original_return, invoke, TRUE);
     return invoke || peak_reserved != NULL;
 }
@@ -2015,6 +2034,11 @@ _gum_function_context_end_invocation(
 #elif defined(__aarch64__)
     /* AArch64 returns through LR without changing SP. */
     stack_address = (gpointer)(uintptr_t)cpu_context->sp;
+    gpointer peak_caller = NULL;
+    if (peak_uw_leave(function_ctx, stack_address, &peak_caller)) {
+        *next_hop = peak_caller;
+        return;
+    }
 #else
 # error "Unsupported PEAK Gum fast-listener architecture"
 #endif

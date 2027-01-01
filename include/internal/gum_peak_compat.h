@@ -135,6 +135,12 @@ gum_interceptor_peak_unwind_reconcile_current_thread(void)
     return FALSE;
 }
 
+static inline gboolean
+gum_interceptor_peak_unwind_internal_active(void)
+{
+    return FALSE;
+}
+
 static inline guint64
 gum_interceptor_peak_unwind_thread_cookie(guintptr native_thread)
 {
