@@ -7,6 +7,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Cache the pinned OTF2 source archive
+        uses: actions/cache@v4
+        with:
+          path: bootstrap/otf2/src/otf2-*.tar.gz
+          key: otf2-source-${{ hashFiles('cmake/otf2-download.cmake') }}
       - name: Bootstrap pinned development dependencies
         run: >
           cmake -S . -B bootstrap
