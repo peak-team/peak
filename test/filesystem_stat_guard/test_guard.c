@@ -162,19 +162,27 @@ static void *jump_then_cancel(void *async)
     (void)nanosleep(&delay, NULL);
     assert(0);
 }
+static _Atomic int wait_gate_reopened;
 static void *jump_during_wait(void *unused)
 {
     (void)unused;
     struct statfs value;
-    if (!sigsetjmp(abandoned_query, 1)) {
-        proxy_signal_on_yield(SIGUSR2);
-        (void)statfs("/waiting", &value);
-        assert(0);
+    /* Exceed the reservation capacity on the same worker. */
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!sigsetjmp(abandoned_query, 1)) {
+            proxy_signal_on_yield(SIGUSR2);
+            (void)statfs("/waiting", &value);
+            assert(0);
+        }
     }
     int previous;
     assert(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous) == 0);
     assert(previous == PTHREAD_CANCEL_ENABLE);
     assert(pthread_setcancelstate(previous, NULL) == 0);
+    atomic_store(&started, 1);
+    while (!atomic_load(&wait_gate_reopened))
+        sched_yield();
+    assert(statfs("/after-wait", &value) == 0);
     return NULL;
 }
 static void check_nonlocal(const char *scenario)
@@ -187,9 +195,12 @@ static void check_nonlocal(const char *scenario)
         assert(peak_filesystem_stat_guard_try_stop());
         unsigned long before = proxy_calls();
         assert(pthread_create(&worker, NULL, jump_during_wait, NULL) == 0);
-        assert(pthread_join(worker, NULL) == 0);
+        while (!atomic_load(&started)) usleep(100);
         assert(proxy_calls() == before);
         peak_filesystem_stat_guard_resume();
+        atomic_store(&wait_gate_reopened, 1);
+        assert(pthread_join(worker, NULL) == 0);
+        assert(proxy_calls() == before + 1);
         assert(peak_filesystem_stat_guard_try_stop());
         peak_filesystem_stat_guard_resume();
     } else {

@@ -269,6 +269,12 @@ enter_region(unsigned *token)
         uint64_t previous;
         int blocked = block_signals(&previous);
         int entered = enter_region_once(token);
+        /* A nonlocal exit while waiting must leave no unadmitted reservation. */
+        if (entered <= 0 && *token)
+        {
+            atomic_store_explicit(&tokens[*token - 1], 0, memory_order_seq_cst);
+            *token = 0;
+        }
         if (blocked) restore_signals(&previous);
         if (entered > 0) return;
         if (entered < 0)
