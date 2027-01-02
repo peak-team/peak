@@ -102,6 +102,8 @@ typedef struct {
 } PeakMemoryTargetRange;
 
 static GArray* memory_target_ranges;
+static gsize memory_target_max_size;
+static _Atomic gboolean memory_has_target_ranges;
 static gboolean memory_has_legacy_targets;
 extern gboolean peak_memory_profile;
 
@@ -375,6 +377,42 @@ memory_target_range_clear(gpointer entry)
     g_object_unref(range->module);
 }
 
+static gint
+memory_target_range_compare(gconstpointer left, gconstpointer right)
+{
+    const PeakMemoryTargetRange* a = left;
+    const PeakMemoryTargetRange* b = right;
+    return (a->start > b->start) - (a->start < b->start);
+}
+
+/* caller_mutex protects the sorted array and its maximum span. */
+static GumModule*
+memory_target_find_range(GumAddress pc, GumModule* owner)
+{
+    guint first = 0;
+    guint end = memory_target_ranges->len;
+
+    while (first < end) {
+        guint middle = first + (end - first) / 2;
+        const PeakMemoryTargetRange* range = &g_array_index(
+            memory_target_ranges, PeakMemoryTargetRange, middle);
+        if (range->start <= pc)
+            first = middle + 1;
+        else
+            end = middle;
+    }
+    while (first != 0) {
+        const PeakMemoryTargetRange* range = &g_array_index(
+            memory_target_ranges, PeakMemoryTargetRange, --first);
+        GumAddress offset = pc - range->start;
+        if (offset >= memory_target_max_size)
+            break;
+        if (offset < range->size && (owner == NULL || range->module == owner))
+            return range->module;
+    }
+    return NULL;
+}
+
 void
 peak_memory_register_target_range(const char* selector, gpointer address,
                                   gsize size, const char* module_path)
@@ -403,6 +441,10 @@ peak_memory_register_target_range(const char* selector, gpointer address,
                 GUM_ADDRESS(address), size, g_steal_pointer(&module)
             };
             g_array_append_val(memory_target_ranges, range);
+            g_array_sort(memory_target_ranges, memory_target_range_compare);
+            memory_target_max_size = MAX(memory_target_max_size, size);
+            atomic_store_explicit(&memory_has_target_ranges, TRUE,
+                                  memory_order_release);
             pthread_mutex_unlock(&caller_mutex);
         }
     }
@@ -415,22 +457,11 @@ memory_target_range_matches(const GumReturnAddressArray* frames)
     GumModule* expected[G_N_ELEMENTS(frames->items)] = {0};
 
     pthread_mutex_lock(&caller_mutex);
-    if (memory_target_ranges == NULL) {
-        pthread_mutex_unlock(&caller_mutex);
-        return FALSE;
-    }
     for (guint i = 0; i < frames->len; ++i) {
         GumAddress pc = GUM_ADDRESS(frames->items[i]);
-        if (pc == 0)
-            continue;
-        --pc; /* Unwind frames contain the return address after the call. */
-        for (guint j = memory_target_ranges->len; j != 0; --j) {
-            const PeakMemoryTargetRange* range =
-                &g_array_index(memory_target_ranges, PeakMemoryTargetRange, j - 1);
-            if (pc >= range->start && pc - range->start < range->size) {
-                expected[i] = range->module;
-                break;
-            }
+        if (pc != 0) {
+            /* Unwind frames contain the return address after the call. */
+            expected[i] = memory_target_find_range(pc - 1, NULL);
         }
     }
     pthread_mutex_unlock(&caller_mutex);
@@ -444,6 +475,15 @@ memory_target_range_matches(const GumReturnAddressArray* frames)
             GUM_ADDRESS(frames->items[i]) - 1);
         if (current == expected[i])
             return TRUE;
+        if (current != NULL) {
+            /* A retained range can overlap a newer mapping's range. */
+            pthread_mutex_lock(&caller_mutex);
+            gboolean matches = memory_target_find_range(
+                GUM_ADDRESS(frames->items[i]) - 1, current) != NULL;
+            pthread_mutex_unlock(&caller_mutex);
+            if (matches)
+                return TRUE;
+        }
     }
     return FALSE;
 }
@@ -469,7 +509,8 @@ static int peak_log_backtrace_malloc() {
     GumReturnAddressArray retaddrs;
     gum_backtracer_generate(backtracer, cpu_context, &retaddrs);
 #endif
-    if (memory_target_range_matches(&retaddrs)) {
+    if (atomic_load_explicit(&memory_has_target_ranges, memory_order_acquire) &&
+        memory_target_range_matches(&retaddrs)) {
         in_backtrace--;
         return 1;
     }
@@ -1602,7 +1643,9 @@ static void
 malloc_interceptor_release_tracking_tables(void)
 {
     tracking_tables_release();
+    atomic_store_explicit(&memory_has_target_ranges, FALSE, memory_order_release);
     g_clear_pointer(&memory_target_ranges, g_array_unref);
+    memory_target_max_size = 0;
     if (memory_caller_target_table != NULL) {
         gum_metal_hash_table_unref(memory_caller_target_table);
         memory_caller_target_table = NULL;
@@ -2000,7 +2043,7 @@ malloc_interceptor_attach(void)
     pthread_once(&malloc_tid_cache_once, malloc_tid_cache_initialize);
     atomic_store_explicit(&cleanup_in_progress, 0, memory_order_release);
     if (!init_table()) {
-        g_clear_pointer(&memory_target_ranges, g_array_unref);
+        malloc_interceptor_release_tracking_tables();
         return PEAK_MALLOC_ATTACH_PREPARE_FAILED;
     }
     peak_memlog_open();
