@@ -3104,10 +3104,6 @@ peak_detach_controller_forward_unhandled_trap(int signo,
                                              siginfo_t* info,
                                              void* context)
 {
-    if (previous_trap_action.sa_handler == SIG_IGN) {
-        return;
-    }
-
     if (previous_trap_action.sa_handler == SIG_DFL ||
         previous_trap_action.sa_handler == NULL) {
         (void)sigaction(SIGTRAP, &previous_trap_action, NULL);
@@ -3126,14 +3122,15 @@ peak_detach_controller_forward_unhandled_trap(int signo,
     /* Our trampoline's kernel action masks all signals. Before invoking an
      * application handler, reproduce the native action's signal mask, including
      * SA_NODEFER. The interrupted mask in ucontext remains unchanged. */
-    uint64_t mask, action_mask;
+    uint64_t mask, action_mask, discarded;
     memcpy(&mask, &((ucontext_t*)context)->uc_sigmask, sizeof(mask));
     memcpy(&action_mask, &previous_trap_action.sa_mask, sizeof(action_mask));
     mask |= action_mask;
     if ((previous_trap_action.sa_flags & SA_NODEFER) == 0)
         mask |= UINT64_C(1) << (SIGTRAP - 1);
     if (peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK,
-                              (long)(uintptr_t)&mask, 0, sizeof(mask), 0, 0) != 0)
+                              (long)(uintptr_t)&mask, (long)(uintptr_t)&discarded,
+                              sizeof(mask), 0, 0) != 0)
         peak_detach_controller_mark_helper_fatal(
             "signal trap application mask restoration", PEAK_DETACH_STATUS_UNSUPPORTED);
 
@@ -3265,30 +3262,33 @@ peak_detach_controller_install_signal_trap_handler(int candidate)
         return FALSE;
     }
     if (!signal_trap_handler_installed) {
-        /* The optional masked trap handler must be able to restore the
-         * application handler's execution mask. Probe an actual no-change
-         * mask write before installing it, not just a mask query. Ordinary
-         * STOP is still available if this syscall is prohibited. */
-        uint64_t mask;
+        /* Probe the same kernel operation and argument shape used to restore
+         * the application handler's execution mask. */
+        uint64_t mask, discarded;
         if (peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK, 0,
                                    (long)(uintptr_t)&mask, sizeof(mask), 0, 0) != 0 ||
             peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK,
-                                   (long)(uintptr_t)&mask, 0, sizeof(mask), 0, 0) != 0)
+                                   (long)(uintptr_t)&mask, (long)(uintptr_t)&discarded,
+                                   sizeof(mask), 0, 0) != 0)
             return FALSE;
         memset(&previous_trap_action, 0, sizeof(previous_trap_action));
         peak_signal_policy_enter_internal();
         int trap_query_rc = sigaction(SIGTRAP, NULL, &previous_trap_action);
         peak_signal_policy_leave_internal();
-        if (trap_query_rc != 0) {
+        /* The kernel must reset one-shot actions on delivery. Catching an
+         * ignored signal would also make it capable of interrupting a syscall.
+         * Keep ordinary STOP available with either native disposition. */
+        if (trap_query_rc != 0 || previous_trap_action.sa_handler == SIG_IGN ||
+            (previous_trap_action.sa_flags & SA_RESETHAND) != 0)
             return FALSE;
-        }
     }
 
     struct sigaction trap_action;
     memset(&trap_action, 0, sizeof(trap_action));
     memset(&trap_action.sa_mask, 0xff, sizeof(trap_action.sa_mask));
     trap_action.sa_sigaction = peak_detach_controller_signal_trap_handler;
-    trap_action.sa_flags = SA_SIGINFO | SA_RESTART;
+    trap_action.sa_flags = SA_SIGINFO |
+        (previous_trap_action.sa_flags & (SA_ONSTACK | SA_RESTART));
     peak_signal_policy_enter_internal();
     int trap_install_rc = sigaction(SIGTRAP, &trap_action, NULL);
     peak_signal_policy_leave_internal();

@@ -419,6 +419,10 @@ instruction is written. An unrelated SIGTRAP during the evacuation parks the
 thread again, waits for verified restoration of the temporary breakpoint and
 controller release, then forwards the original signal information and context
 to the saved application action using its mask and SA_NODEFER semantics.
+Pending signals can run once this mask is restored and the transaction has
+released the thread. The trampoline preserves SA_ONSTACK and SA_RESTART.
+With SIG_IGN or SA_RESETHAND, PEAK leaves the native SIGTRAP disposition in
+place and disables optional breakpoint evacuation. Ordinary STOP is available.
 If the controller cannot perform a real no-change kernel mask write (for
 example, seccomp denies `rt_sigprocmask(SIG_SETMASK)`), optional breakpoint
 evacuation is unavailable but ordinary STOP remains supported. A per-thread or

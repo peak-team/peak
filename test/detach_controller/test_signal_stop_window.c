@@ -20,6 +20,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <ucontext.h>
 
 extern gboolean peak_detach_controller_test_signal_window(
     gboolean (*body)(const PeakDetachHelperThreadSnapshot*, uint32_t, void*),
@@ -33,60 +34,75 @@ static uint64_t final_mask;
 static int mode, effects, fatal_witness_fd = -1;
 static pthread_t peer;
 enum { NORMAL, EVACUATE, FOREIGN_TRAP, BLOCKED_TRAP, CANCEL,
-       MASK_DENIED_INITIAL, MASK_DENIED_LATE };
+       MASK_DENIED_INITIAL, MASK_DENIED_LATE, MASK_REQUIRES_READBACK,
+       TRAP_ONSTACK, TRAP_RESET, TRAP_IGNORE };
+static unsigned char trap_stack[65536] __attribute__((aligned(16)));
+static volatile sig_atomic_t trap_used_altstack;
 
 extern const unsigned char peak_mask_spin_begin[], peak_mask_spin_end[];
-__attribute__((naked, noinline)) static void spin(atomic_int* flag __attribute__((unused)),
-                                                atomic_int* entered __attribute__((unused)))
-{
+extern void peak_mask_spin(atomic_int* flag, atomic_int* entered);
+
+/* Keep the sampled range independent of compiler-generated prologues. */
+asm(".pushsection .text\n"
+    ".p2align 4\n"
+    ".global peak_mask_spin\n"
+    ".type peak_mask_spin,%function\n"
+    ".global peak_mask_spin_begin\n"
+    ".global peak_mask_spin_end\n"
+    "peak_mask_spin:\n"
+    "peak_mask_spin_begin:\n"
 #if defined(__x86_64__)
-    asm volatile(".global peak_mask_spin_begin\n"
-                 "peak_mask_spin_begin: movl $1,(%rsi)\n"
-                 "1: cmpl $0,(%rdi)\n"
-                 "jne 1b\n"
-                 ".global peak_mask_spin_end\n"
-                 "peak_mask_spin_end: ret\n");
+    "movl $1,(%rsi)\n"
+    "1: cmpl $0,(%rdi)\n"
+    "jne 1b\n"
 #elif defined(__aarch64__)
-    asm volatile(".global peak_mask_spin_begin\n"
-                 "peak_mask_spin_begin: mov w2,#1\n"
-                 "stlr w2,[x1]\n"
-                 "1: ldar w2,[x0]\n"
-                 "cbnz w2,1b\n"
-                 ".global peak_mask_spin_end\n"
-                 "peak_mask_spin_end: ret\n");
+    "mov w2,#1\n"
+    "stlr w2,[x1]\n"
+    "1: ldar w2,[x0]\n"
+    "cbnz w2,1b\n"
 #else
 #error unsupported architecture
 #endif
-}
+    "peak_mask_spin_end: ret\n"
+    ".size peak_mask_spin,.-peak_mask_spin\n"
+    ".popsection\n");
 
 static int read_mask(uint64_t* out)
 {
     return (int)syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, out, sizeof(*out));
 }
 
-/* Deny only actual SIG_SETMASK writes on this thread; mask queries still work. */
-static gboolean deny_setmask(void)
+/* Allow mask queries. Restrict writes either completely or to calls that
+ * also request the old mask, as in a readback-required filter. */
+static gboolean restrict_setmask(gboolean require_readback)
 {
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_rt_sigprocmask, 0, 7),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_rt_sigprocmask, 0, 11),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_SETMASK, 0, 5),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_SETMASK, 0, 9),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]) + 4),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 5, 0),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, require_readback ? 3 : 2),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]) + 4),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, require_readback ? 1 : 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
     struct sock_fprog program = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };
-    uint64_t mask;
+    uint64_t mask, old_mask;
     return read_mask(&mask) == 0 &&
         prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) == 0 &&
         prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0 &&
         syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &mask, sizeof(mask)) == 0 &&
         syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, sizeof(mask)) == -1 &&
-        errno == EPERM;
+        errno == EPERM &&
+        (!require_readback ||
+         (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, &old_mask, sizeof(mask)) == 0 &&
+          old_mask == mask));
 }
 
 void peak_test_fatal_release(const char* reason, PeakDetachStatus status)
@@ -108,10 +124,18 @@ static void usr1_handler(int sig)
 static void trap_handler(int sig, siginfo_t* info, void* context)
 {
     int saved = errno;
-    (void)sig; (void)context;
-    uint64_t mask = 0;
-    uint64_t expected = atomic_load(&original_mask) | (UINT64_C(1) << (SIGUSR2 - 1));
-    atomic_store(&trap_mask_ok, read_mask(&mask) == 0 && mask == expected);
+    (void)sig;
+    if (mode == TRAP_ONSTACK) {
+        const uintptr_t stack_address = (uintptr_t)&saved;
+        trap_used_altstack = stack_address >= (uintptr_t)trap_stack &&
+            stack_address < (uintptr_t)trap_stack + sizeof(trap_stack);
+    }
+    uint64_t mask = 0, interrupted_mask;
+    const uint64_t original = atomic_load(&original_mask);
+    const uint64_t expected = original | (UINT64_C(1) << (SIGALRM - 1));
+    memcpy(&interrupted_mask, &((ucontext_t*)context)->uc_sigmask, sizeof(interrupted_mask));
+    atomic_store(&trap_mask_ok,
+        read_mask(&mask) == 0 && mask == expected && interrupted_mask == original);
     atomic_store(&trap_code, info->si_code);
     atomic_fetch_add(&trap_count, 1);
     errno = saved;
@@ -130,11 +154,12 @@ static void* worker(void* unused)
     uint64_t mask;
     if (pthread_sigmask(SIG_BLOCK, &block, NULL) || read_mask(&mask))
         abort();
-    if (mode == MASK_DENIED_LATE && !deny_setmask())
+    if ((mode == MASK_DENIED_LATE || mode == MASK_REQUIRES_READBACK) &&
+        !restrict_setmask(mode == MASK_REQUIRES_READBACK))
         abort();
     atomic_store(&original_mask, mask);
     atomic_store_explicit(&tid, (int)syscall(SYS_gettid), memory_order_release);
-    spin(&running, &ready);
+    peak_mask_spin(&running, &ready);
     if (read_mask(&final_mask))
         abort();
     return NULL;
@@ -208,12 +233,14 @@ static gboolean run_parked(const PeakDetachHelperThreadSnapshot* snapshots,
     if (syscall(SYS_tgkill, getpid(), t, SIGUSR1) != 0 || blocked != 1 ||
         status_bit(t, "SigPnd:", SIGUSR1) != 1 || atomic_load(&usr1_count) != 0)
         return FALSE;
-    if (mode == NORMAL || mode == MASK_DENIED_INITIAL)
+    if (mode == NORMAL || mode == MASK_DENIED_INITIAL ||
+        mode == TRAP_ONSTACK || mode == TRAP_RESET || mode == TRAP_IGNORE)
         return TRUE;
 
     unsigned char before[4];
     memcpy(before, peak_mask_spin_end, sizeof(before));
-    if ((mode == FOREIGN_TRAP || mode == MASK_DENIED_LATE) &&
+    if ((mode == FOREIGN_TRAP || mode == MASK_DENIED_LATE ||
+         mode == MASK_REQUIRES_READBACK) &&
         (syscall(SYS_tgkill, getpid(), t, SIGTRAP) != 0 ||
          status_bit(t, "SigPnd:", SIGTRAP) != 1))
         return FALSE;
@@ -240,6 +267,10 @@ int main(int argc, char** argv)
     else if (strcmp(argv[1], "cancel") == 0) mode = CANCEL;
     else if (strcmp(argv[1], "mask-denied-initial") == 0) mode = MASK_DENIED_INITIAL;
     else if (strcmp(argv[1], "mask-denied-late") == 0) mode = MASK_DENIED_LATE;
+    else if (strcmp(argv[1], "mask-requires-readback") == 0) mode = MASK_REQUIRES_READBACK;
+    else if (strcmp(argv[1], "trap-onstack") == 0) mode = TRAP_ONSTACK;
+    else if (strcmp(argv[1], "trap-reset") == 0) mode = TRAP_RESET;
+    else if (strcmp(argv[1], "trap-ignore") == 0) mode = TRAP_IGNORE;
     else return EXIT_FAILURE;
     if (mode == MASK_DENIED_LATE) {
         int witness[2];
@@ -266,22 +297,35 @@ int main(int argc, char** argv)
     if (sigaction(SIGUSR1, &action, NULL)) return EXIT_FAILURE;
     action.sa_sigaction = trap_handler;
     action.sa_flags = SA_SIGINFO | SA_NODEFER;
-    sigaddset(&action.sa_mask, SIGUSR2);
+    sigaddset(&action.sa_mask, SIGALRM);
+    if (mode == TRAP_ONSTACK) {
+        stack_t stack = { .ss_sp = trap_stack, .ss_size = sizeof(trap_stack) };
+        if (sigaltstack(&stack, NULL)) return EXIT_FAILURE;
+        action.sa_flags |= SA_ONSTACK;
+    } else if (mode == TRAP_RESET) {
+        action.sa_flags |= SA_RESETHAND;
+    } else if (mode == TRAP_IGNORE) {
+        action.sa_handler = SIG_IGN;
+        action.sa_flags = 0;
+    }
     if (sigaction(SIGTRAP, &action, NULL)) return EXIT_FAILURE;
     peak_detach_controller_configure_mpi_process(FALSE);
     peak_detach_controller_note_thread_creation_gate_installed(TRUE);
-    if (mode != MASK_DENIED_INITIAL && peak_detach_controller_test_signal_backend_signum() <= 0)
+    if (mode != MASK_DENIED_INITIAL && mode != MASK_REQUIRES_READBACK &&
+        peak_detach_controller_test_signal_backend_signum() <= 0)
         return EXIT_FAILURE;
     if (pthread_create(&peer, NULL, worker, NULL)) return EXIT_FAILURE;
     while (!atomic_load_explicit(&ready, memory_order_acquire))
         sched_yield();
-    if (mode == MASK_DENIED_INITIAL) {
+    if (mode == MASK_DENIED_INITIAL || mode == MASK_REQUIRES_READBACK) {
         /* Existing peer: do not create threads under a filter denying libc's
-         * own mask restoration. The ordinary STOP backend must still work,
-         * and SIGTRAP's native action must not have been replaced. */
+         * own mask restoration. Ordinary STOP must work with both filters.
+         * Only the readback filter allows PEAK's optional trap action. */
         struct sigaction actual;
-        if (!deny_setmask() || peak_detach_controller_test_signal_backend_signum() <= 0 ||
-            sigaction(SIGTRAP, NULL, &actual) || actual.sa_sigaction != trap_handler)
+        if (!restrict_setmask(mode == MASK_REQUIRES_READBACK) ||
+            peak_detach_controller_test_signal_backend_signum() <= 0 ||
+            sigaction(SIGTRAP, NULL, &actual) ||
+            (actual.sa_sigaction == trap_handler) != (mode == MASK_DENIED_INITIAL))
             return EXIT_FAILURE;
     }
     /* The assembly publishes readiness from within the known spin range. */
@@ -293,9 +337,24 @@ int main(int argc, char** argv)
         printf("STOP cancel: pending=%d canceled=%d\n", ok, result == PTHREAD_CANCELED);
         return ok && result == PTHREAD_CANCELED ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    if (mode == TRAP_ONSTACK || mode == TRAP_RESET || mode == TRAP_IGNORE) {
+        struct sigaction actual;
+        if (raise(SIGTRAP) || sigaction(SIGTRAP, NULL, &actual))
+            return EXIT_FAILURE;
+        gboolean native_delivery;
+        if (mode == TRAP_ONSTACK)
+            native_delivery = trap_used_altstack && (actual.sa_flags & SA_RESTART) == 0;
+        else
+            native_delivery = actual.sa_handler == (mode == TRAP_RESET ? SIG_DFL : SIG_IGN);
+        printf("STOP %s: parked=%d native_delivery=%d\n", argv[1], ok, native_delivery);
+        return ok && native_delivery && atomic_load(&usr1_count) == 1 &&
+            atomic_load(&trap_count) == (mode == TRAP_IGNORE ? 0 : 1) ?
+            EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    gboolean foreign = mode == FOREIGN_TRAP || mode == MASK_REQUIRES_READBACK;
     gboolean delivered = atomic_load(&usr1_count) == 1 &&
-        atomic_load(&trap_count) == (mode == FOREIGN_TRAP ? 1 : 0);
-    if (mode == FOREIGN_TRAP)
+        atomic_load(&trap_count) == (foreign ? 1 : 0);
+    if (foreign)
         delivered = delivered && atomic_load(&trap_code) == SI_TKILL &&
                     atomic_load(&trap_mask_ok);
     printf("STOP %s: parked=%d signal_delivery=%d original_mask=%llx final_mask=%llx effects=%d\n",

@@ -907,7 +907,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
     $<TARGET_PROPERTY:test_detach_controller,COMPILE_OPTIONS>)
   target_link_libraries(test_signal_stop_window PRIVATE
     $<TARGET_PROPERTY:test_detach_controller,LINK_LIBRARIES>)
-  foreach(stop_case normal evacuate foreign-trap blocked-trap cancel mask-denied-initial mask-denied-late)
+  foreach(stop_case normal evacuate foreign-trap blocked-trap cancel mask-denied-initial mask-denied-late
+                    mask-requires-readback trap-onstack trap-reset trap-ignore)
     add_test(NAME test_signal_stop_window_${stop_case}
       COMMAND test_signal_stop_window ${stop_case})
     set_tests_properties(test_signal_stop_window_${stop_case} PROPERTIES
