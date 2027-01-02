@@ -47,3 +47,32 @@ memory row. Gum's libdwarf backend can return a short debug name where the
 selector contains an ELF linkage name. The Vista fixture log did not record
 the name and PC of each frame, so the precise failing lookup remains
 unconfirmed. This is separate from a full-workload overhead measurement.
+
+The Vista collector diagnostic observed the intended stack frames as `leaf`
+and `target`. The raw-selector table contained
+`_ZN13selector_test6targetEm`, so the lookup failed even though the stack
+included the target.
+
+## Physical detach and reattach
+
+Use the helper alongside the matching test library:
+
+```sh
+PEAK_DETACH_HELPER=/path/to/peak_detach_helper \
+  test/memory/qualified_selector/run_detach.sh /path/to/libpeak.so correct
+```
+
+The test requires consecutive safe physical detach and reattach successes for
+the exact same selector. It compares allocation and free timestamps against
+that interval on the shared monotonic clock, excluding the reattach stop
+window and a boundary margin. It also requires the final CPU count to exceed
+the reattach request count. The unique allocation size identifies a nested
+call through the selected DSO.
+
+On local x86-64 with the helper backend, the frozen baseline recorded 0
+detached allocation/free pairs and its CPU call count increased from 52 to
+948. The audit library recorded 64 pairs and its CPU call count increased
+from 52 to 932. The latter is a positive control for this fixture only.
+It still fails the separate ambiguous-target regression, and physical
+detach attribution on Arm64 awaits a corrected library. Local signal-backend
+runs did not produce a complete detach/reattach interval.
