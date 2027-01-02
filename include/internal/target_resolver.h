@@ -119,6 +119,10 @@ gchar* peak_target_resolver_format_display_name(const char* selector,
 gboolean peak_target_resolver_full_signature_matches(const char* selector,
                                                       const char* demangled);
 
+/* Matches a qualified C++ function name without its parameter list. */
+gboolean peak_target_resolver_qualified_name_matches(const char* selector,
+                                                      const char* demangled);
+
 void peak_target_resolution_clear(PeakTargetResolution* resolution);
 
 gboolean peak_target_resolver_module_matches(const char* requested,

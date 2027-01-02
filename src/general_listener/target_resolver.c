@@ -690,6 +690,30 @@ peak_target_demangled_function_start(const char* demangled)
     return space + 1;
 }
 
+static gchar*
+peak_target_qualified_name_key(const char* demangled)
+{
+    if (peak_target_is_artificial_prefix(demangled)) {
+        return NULL;
+    }
+
+    const char* start = peak_target_demangled_function_start(demangled);
+    const char* end = peak_target_final_parameter_open(start);
+    g_autofree gchar* qualified =
+        end != NULL ? g_strndup(start, (gsize)(end - start)) : NULL;
+    return qualified != NULL ? peak_target_without_space(qualified) : NULL;
+}
+
+gboolean
+peak_target_resolver_qualified_name_matches(const char* selector,
+                                             const char* demangled)
+{
+    g_autofree gchar* candidate = peak_target_qualified_name_key(demangled);
+    g_autofree gchar* normalized =
+        candidate != NULL ? peak_target_without_space(selector) : NULL;
+    return candidate != NULL && strcmp(normalized, candidate) == 0;
+}
+
 static gboolean
 peak_target_declarator_boundary(const char* begin, const char* cursor)
 {
@@ -1197,22 +1221,12 @@ peak_target_collect_batch_symbol(const GumSymbolDetails* details,
             g_free(key);
         }
     }
-    if (g_hash_table_size(batch->legacy_qualified) != 0 &&
-        !peak_target_is_artificial_prefix(demangled)) {
-        const char* start = peak_target_demangled_function_start(demangled);
-        const char* end = peak_target_final_parameter_open(start);
-        gchar* qualified = end != NULL
-            ? g_strndup(start, (gsize)(end - start))
-            : NULL;
-        gchar* normalized = qualified != NULL
-            ? peak_target_without_space(qualified)
-            : NULL;
+    if (g_hash_table_size(batch->legacy_qualified) != 0) {
+        g_autofree gchar* normalized = peak_target_qualified_name_key(demangled);
         peak_target_collect_legacy_matches(
             details, normalized != NULL
                 ? g_hash_table_lookup(batch->legacy_qualified, normalized) : NULL,
             details->name, demangled, batch->current_module);
-        g_free(normalized);
-        g_free(qualified);
     }
     if (g_hash_table_size(batch->legacy_short) != 0) {
         char* short_name = extract_function_name(demangled);

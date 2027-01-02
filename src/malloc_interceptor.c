@@ -7,6 +7,7 @@
 #endif
 #include "internal/gum_module_mutation.h"
 #include "internal/gum_peak_compat.h"
+#include "internal/target_resolver.h"
 #include "internal/general_listener/output_identity.h"
 #include "internal/general_listener/report_snapshot.h"
 #include "logging.h"
@@ -94,6 +95,9 @@ static PeakAccountingShard accounting_shards[PEAK_ACCOUNTING_SHARD_COUNT];
 static PeakTrackingRadixNode tracking_root;
 static _Atomic int         tracking_tables_active = 0;
 static GumMetalHashTable*  memory_caller_target_table = NULL;
+/* Built before allocator hooks are published and released after quiescence. */
+static GHashTable*         memory_qualified_target_modules = NULL;
+static GArray*             memory_qualified_signatures = NULL;
 static _Atomic int         cleanup_in_progress = 0;
 static PeakHookActivityShard hook_activity_shards[PEAK_HOOK_ACTIVITY_SHARD_COUNT];
 static _Atomic gulong      max_memory = 0;
@@ -357,6 +361,80 @@ peak_arm_collect_frame(struct _Unwind_Context *context, void *user_data)
 }
 #endif
 
+typedef struct {
+    gchar* module;
+    gchar* signature;
+    gboolean name_only;
+} PeakQualifiedMemorySignature;
+
+static void
+memory_qualified_signature_clear(gpointer data)
+{
+    PeakQualifiedMemorySignature* selector = data;
+
+    g_free(selector->module);
+    g_free(selector->signature);
+}
+
+static gboolean
+memory_qualified_signature_matches(const char* demangled, gpointer address)
+{
+    g_autoptr(GumModule) module = NULL;
+
+    for (guint i = 0; i < memory_qualified_signatures->len; ++i) {
+        const PeakQualifiedMemorySignature* selector =
+            &g_array_index(memory_qualified_signatures,
+                           PeakQualifiedMemorySignature, i);
+        gboolean matches = selector->name_only
+            ? peak_target_resolver_qualified_name_matches(selector->signature,
+                                                         demangled)
+            : peak_target_resolver_full_signature_matches(selector->signature,
+                                                          demangled);
+        if (!matches) {
+            continue;
+        }
+        if (module == NULL) {
+            module = gum_process_find_module_by_address(GUM_ADDRESS(address));
+            if (module == NULL) {
+                return FALSE;
+            }
+        }
+        if (peak_target_resolver_module_matches(selector->module,
+                                               gum_module_get_path(module))) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static gboolean
+memory_qualified_target_matches(const char* symbol, gpointer address)
+{
+    if (memory_qualified_target_modules == NULL) {
+        return FALSE;
+    }
+
+    const GPtrArray* modules =
+        g_hash_table_lookup(memory_qualified_target_modules, symbol);
+    if (modules == NULL) {
+        return FALSE;
+    }
+
+    g_autoptr(GumModule) module = gum_process_find_module_by_address(
+        GUM_ADDRESS(address));
+    if (module == NULL) {
+        return FALSE;
+    }
+
+    for (guint i = 0; i < modules->len; ++i) {
+        if (peak_target_resolver_module_matches(g_ptr_array_index(modules, i),
+                                               gum_module_get_path(module))) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static int peak_log_backtrace_malloc() {
 #if defined(__linux__) && defined(__aarch64__)
     /* FDE registration may allocate while libgcc holds its unwind tree. */
@@ -367,6 +445,8 @@ static int peak_log_backtrace_malloc() {
     if (in_backtrace) return 0; // prevent recursion
     int flag = 0;
     in_backtrace++;
+    const gboolean has_unqualified_targets =
+        gum_metal_hash_table_size(memory_caller_target_table) != 0;
 
 #if defined(__linux__) && defined(__aarch64__)
     /* Gum's private Arm64 unwinder faults on a 64 KiB-page startup stack. */
@@ -382,8 +462,28 @@ static int peak_log_backtrace_malloc() {
         g_autofree gchar *symbol_name = gum_symbol_name_from_address(retaddrs.items[i]);
         if (!symbol_name || !*symbol_name) continue;
         removeTrailingOffset(symbol_name);
-        char *demangledName = cxa_demangle(symbol_name);
-        char *func          = extract_function_name(demangledName);
+        /* Qualified targets retain their exact symbol and module identity. */
+        if (memory_qualified_target_matches(symbol_name, retaddrs.items[i])) {
+            flag = 1;
+            break;
+        }
+        const gboolean check_signature = memory_qualified_signatures != NULL &&
+            g_str_has_prefix(symbol_name, "_Z");
+        if (!has_unqualified_targets && !check_signature) {
+            continue;
+        }
+        char* demangledName = cxa_demangle(symbol_name);
+        if (check_signature &&
+            memory_qualified_signature_matches(demangledName, retaddrs.items[i])) {
+            free(demangledName);
+            flag = 1;
+            break;
+        }
+        if (!has_unqualified_targets) {
+            free(demangledName);
+            continue;
+        }
+        char *func = extract_function_name(demangledName);
 
         // lookup peak CPU target string map
         // if found in map, add this memory profile to entry
@@ -1507,6 +1607,8 @@ static void
 malloc_interceptor_release_tracking_tables(void)
 {
     tracking_tables_release();
+    g_clear_pointer(&memory_qualified_target_modules, g_hash_table_unref);
+    g_clear_pointer(&memory_qualified_signatures, g_array_unref);
     if (memory_caller_target_table != NULL) {
         gum_metal_hash_table_unref(memory_caller_target_table);
         memory_caller_target_table = NULL;
@@ -1533,9 +1635,45 @@ init_table(void)
 
     pthread_mutex_lock(&caller_mutex);
     for (size_t i = 0; i < peak_hook_address_count; i++) {
-        gum_metal_hash_table_insert(new_caller_table,
-                                    peak_hook_strings[i],
-                                    peak_hook_strings[i]);
+        const char* selector = peak_hook_strings[i];
+        g_autofree gchar* module = NULL;
+        if (peak_target_resolver_dup_selector_module(selector, &module) &&
+            module != NULL) {
+            const char* symbol = selector + strlen(module) + 1;
+            const gboolean has_parameters = strchr(symbol, '(') != NULL;
+            if (!g_str_has_prefix(symbol, "_Z") &&
+                (has_parameters || strstr(symbol, "::") != NULL)) {
+                PeakQualifiedMemorySignature entry = {
+                    .module = g_steal_pointer(&module),
+                    .signature = g_strdup(symbol),
+                    .name_only = !has_parameters,
+                };
+                if (memory_qualified_signatures == NULL) {
+                    memory_qualified_signatures = g_array_new(
+                        FALSE, FALSE, sizeof(PeakQualifiedMemorySignature));
+                    g_array_set_clear_func(memory_qualified_signatures,
+                                           memory_qualified_signature_clear);
+                }
+                g_array_append_val(memory_qualified_signatures, entry);
+                continue;
+            }
+            if (memory_qualified_target_modules == NULL) {
+                memory_qualified_target_modules = g_hash_table_new_full(
+                    g_str_hash, str_equal_function, g_free,
+                    (GDestroyNotify)g_ptr_array_unref);
+            }
+            GPtrArray* modules =
+                g_hash_table_lookup(memory_qualified_target_modules, symbol);
+            if (modules == NULL) {
+                modules = g_ptr_array_new_with_free_func(g_free);
+                g_hash_table_insert(memory_qualified_target_modules,
+                                    g_strdup(symbol), modules);
+            }
+            g_ptr_array_add(modules, g_steal_pointer(&module));
+        } else {
+            gum_metal_hash_table_insert(new_caller_table, (gpointer)selector,
+                                       (gpointer)selector);
+        }
     }
     pthread_mutex_unlock(&caller_mutex);
     memory_caller_target_table = new_caller_table;
@@ -2057,13 +2195,7 @@ malloc_interceptor_detach(void)
         return;
     }
 
-    tracking_tables_release();
-    pthread_mutex_lock(&caller_mutex);
-    if (memory_caller_target_table != NULL) {
-        gum_metal_hash_table_unref(memory_caller_target_table);
-        memory_caller_target_table = NULL;
-    }
-    pthread_mutex_unlock(&caller_mutex);
+    malloc_interceptor_release_tracking_tables();
 
     g_object_unref(malloc_interceptor);
     malloc_interceptor = NULL;
