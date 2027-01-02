@@ -1,4 +1,5 @@
 #include "general_listener.h"
+#include "malloc_interceptor.h"
 #include "detach_controller.h"
 #include "internal/general_listener_internal.h"
 #include "internal/general_listener/fork_profile.h"
@@ -12,6 +13,17 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+/* This standalone listener test does not link the memory interceptor. */
+void
+peak_memory_register_target_range(const char* selector, gpointer address,
+                                  gsize size, const char* module_path)
+{
+    (void)selector;
+    (void)address;
+    (void)size;
+    (void)module_path;
+}
 
 #ifdef PEAK_HAVE_FORK_PROFILE
 bool peak_fork_report_immediate_exit(void) { abort(); }

@@ -45,6 +45,10 @@
 #include "utils/cxx_utils.h"
 #include "utils/mpi_utils.h"
 
+/* Publish a uniquely resolved CPU symbol for full-stack allocation filtering. */
+void peak_memory_register_target_range(const char* selector, gpointer address,
+                                       gsize size, const char* module_path);
+
 /** @name Binary memory-log records
  * @{ */
 

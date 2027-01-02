@@ -6,6 +6,7 @@
 
 #include "general_listener.h"
 #include "dlopen_interceptor.h"
+#include "malloc_interceptor.h"
 #include "detach_controller.h"
 #include "pthread_listener.h"
 #include "logging.h"
@@ -104,6 +105,8 @@ typedef struct {
 typedef struct {
     const char* name;
     gpointer address;
+    gpointer memory_range_start;
+    gsize memory_range_size;
     char* demangled;
     gboolean selector_applicable;
     gboolean ordinary_symbol_fallback;
@@ -3218,6 +3221,8 @@ dlopen_interceptor_attach_from_request(PeakDlopenDynamicAttachRequest* request,
                     if (dlopen_interceptor_symbol_matches_candidate_module(
                             candidate->symbol_address, candidate, request)) {
                         resolved_targets[i].address = candidate->address;
+                        resolved_targets[i].memory_range_start = candidate->symbol_address;
+                        resolved_targets[i].memory_range_size = candidate->size;
                         if (!resolved_targets[i].ordinary_symbol_fallback)
                             resolved_targets[i].demangled =
                                 peak_target_resolver_format_display_name(
@@ -3439,8 +3444,23 @@ publish_resolved_targets:
          */
         completed_fftw_scan = TRUE;
     }
+    for (size_t i = 0; i < target_count; ++i) {
+        if (resolved_targets[i].memory_range_start != NULL &&
+            (hook_address[i] != resolved_targets[i].address ||
+             array_listener[i] == NULL)) {
+            resolved_targets[i].memory_range_start = NULL;
+        }
+    }
     dlopen_interceptor_refresh_unresolved_non_fftw_unlocked();
     peak_general_listener_controller_unlock();
+    for (size_t i = 0; i < target_count; ++i) {
+        if (resolved_targets[i].memory_range_start != NULL) {
+            peak_memory_register_target_range(resolved_targets[i].name,
+                                              resolved_targets[i].memory_range_start,
+                                              resolved_targets[i].memory_range_size,
+                                              request->filename);
+        }
+    }
 #ifdef PEAK_HAVE_FORK_PROFILE
     if (resolved_count != 0)
         peak_gum_module_mutation_end();

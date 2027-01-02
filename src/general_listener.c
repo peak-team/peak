@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "general_listener.h"
+#include "malloc_interceptor.h"
 #include "internal/general_listener/fork_profile.h"
 #include "dlopen_interceptor.h"
 #include "internal/target_resolver.h"
@@ -8771,6 +8772,15 @@ peak_general_listener_attach()
         peak_detach_controller_strict_batch_supported();
 #endif
     for (size_t i = 0; i < peak_hook_address_count; i++) {
+        if (startup_resolutions != NULL &&
+            startup_resolutions[i].result == PEAK_TARGET_RESOLVE_UNIQUE) {
+            const PeakTargetSymbolCandidate* candidate = g_ptr_array_index(
+                startup_resolutions[i].resolution.candidates, 0);
+            peak_memory_register_target_range(peak_hook_strings[i],
+                                              candidate->symbol_address,
+                                              candidate->size,
+                                              candidate->module);
+        }
         const PeakSupportTarget* support = peak_general_listener_support_target(
             peak_hook_strings[i],
             startup_resolutions != NULL ? &startup_resolutions[i] : NULL);
