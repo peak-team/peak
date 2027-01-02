@@ -8,6 +8,9 @@ case "$expect" in
     *) echo "usage: $0 /path/to/libpeak.so [baseline|correct]" >&2; exit 2 ;;
 esac
 run=$(mktemp -d)
+if [[ ${PEAK_SELECTOR_CTEST:-0} == 1 ]]; then
+    trap 'rm -rf -- "$run"' EXIT
+fi
 printf 'Results in %s\n' "$run"
 cd -- "$run"
 cxx=${CXX:-c++}

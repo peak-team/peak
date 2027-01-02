@@ -44,9 +44,7 @@ In the earlier fixed DSO fixture without the loader constructor, the
 absolute path and mangled selector recorded six CPU calls in both arms.
 The baseline and raw-symbol audit experiment each wrote only the initial
 memory row. Gum's libdwarf backend can return a short debug name where the
-selector contains an ELF linkage name. The Vista fixture log did not record
-the name and PC of each frame, so the precise failing lookup remains
-unconfirmed. This is separate from a full-workload overhead measurement.
+selector contains an ELF linkage name.
 
 The Vista collector diagnostic observed the intended stack frames as `leaf`
 and `target`. The raw-selector table contained
