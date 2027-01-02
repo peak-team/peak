@@ -173,8 +173,6 @@ initialize(void)
         return;
 
     int saved = errno;
-    uint64_t previous;
-    int blocked = block_signals(&previous);
     struct statfs_delegates found;
     atomic_store_explicit(&resolving, &found, memory_order_relaxed);
 #ifdef PEAK_ATTACH_RUNTIME
@@ -185,11 +183,14 @@ initialize(void)
     void *scope = RTLD_NEXT;
 #endif
     /* A constructor can call statfs while holding the loader lock. Resolve
-     * before acquiring the once so a peer waiting on dlsym cannot block it. */
+     * before acquiring the once so a peer waiting on dlsym cannot block it.
+     * Leave signals enabled across lookup, which can wait on the loader lock. */
     found.statfs = dlsym(scope, "statfs");
     found.fstatfs = dlsym(scope, "fstatfs");
     found.statfs64 = dlsym(scope, "statfs64");
     found.fstatfs64 = dlsym(scope, "fstatfs64");
+    uint64_t previous;
+    int blocked = block_signals(&previous);
     (void)pthread_once(&resolve_once, publish_functions);
     atomic_store_explicit(&resolving, NULL, memory_order_relaxed);
     if (blocked) restore_signals(&previous);
