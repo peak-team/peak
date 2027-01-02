@@ -43,6 +43,14 @@ add_test(NAME test_attach_runtime_calibration
 set_tests_properties(test_attach_runtime_calibration PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test_allocator_attach_window allocator_attach_window.c)
+    target_include_directories(test_allocator_attach_window PRIVATE
+        ${PROJECT_SOURCE_DIR}/include ${FRIDA_GUM_INCLUDE_DIRS})
+    target_compile_definitions(test_allocator_attach_window PRIVATE PEAK_HAVE_GUM_PEAK_PC_API=1)
+    target_compile_options(test_allocator_attach_window PRIVATE -UNDEBUG)
+    add_test(NAME test_allocator_attach_window COMMAND test_allocator_attach_window)
+    set_tests_properties(test_allocator_attach_window PROPERTIES TIMEOUT 10)
+
     if(CMAKE_READELF)
         add_test(NAME test_attach_dynamic_tls COMMAND
             ${CMAKE_READELF} -d $<TARGET_FILE:peak_attach_agent>)
@@ -54,6 +62,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             --cli $<TARGET_FILE:peak_attach> --agent $<TARGET_FILE:peak_attach_agent>
             --fixture $<TARGET_FILE:test_attach_fixture> --mode memory)
     set_tests_properties(test_attach_memory PROPERTIES TIMEOUT 100 SKIP_RETURN_CODE 77)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        add_test(NAME test_attach_memory_filtered
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_attach.py
+                --cli $<TARGET_FILE:peak_attach> --agent $<TARGET_FILE:peak_attach_agent>
+                --fixture $<TARGET_FILE:test_attach_fixture> --mode memory_filtered)
+        set_tests_properties(test_attach_memory_filtered PROPERTIES
+            TIMEOUT 100 SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME test_attach_memory_guard_high_keys
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_attach.py
             --cli $<TARGET_FILE:peak_attach> --agent $<TARGET_FILE:peak_attach_agent>
@@ -131,9 +147,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(_peak_attach_readelf)
         add_library(test_attach_collector_targets SHARED collector_targets.c)
         target_link_options(test_attach_collector_targets PRIVATE -nostdlib)
+        add_library(test_attach_collector_exception_target SHARED collector_exception_target.cpp)
         add_executable(test_attach_collector_fixture collector_fixture.cpp)
         target_link_libraries(test_attach_collector_fixture PRIVATE
-            test_attach_collector_targets Threads::Threads)
+            test_attach_collector_targets test_attach_collector_exception_target Threads::Threads)
         add_test(NAME test_attach_collector
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_collector.py
                 ${PROJECT_SOURCE_DIR}/tools/peak-collect-targets
@@ -142,6 +159,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 $<TARGET_FILE:peak_attach>
                 $<TARGET_FILE:peak_attach_agent>)
         set_tests_properties(test_attach_collector PROPERTIES TIMEOUT 55 SKIP_RETURN_CODE 77)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            add_test(NAME test_attach_collector_exception
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_collector.py
+                    ${PROJECT_SOURCE_DIR}/tools/peak-collect-targets
+                    $<TARGET_FILE:test_attach_collector_fixture>
+                    $<TARGET_FILE:test_attach_collector_exception_target>
+                    $<TARGET_FILE:peak_attach>
+                    $<TARGET_FILE:peak_attach_agent> --exception)
+            set_tests_properties(test_attach_collector_exception
+                PROPERTIES TIMEOUT 55 SKIP_RETURN_CODE 77)
+        endif()
     endif()
 endif()
 

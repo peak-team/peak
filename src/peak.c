@@ -833,12 +833,12 @@ peak_exec_checkpoint_wait_for_readers(gboolean* gate_unlock_failed)
                                  memory_order_acquire) &
             PEAK_EXEC_CHECKPOINT_GATE_READERS) != 0) {
 #ifdef PEAK_ENABLE_TEST_HOOKS
-        atomic_store_explicit(&peak_test_fini_waiting_for_reader,
-                              1,
-                              memory_order_release);
         atomic_fetch_add_explicit(&peak_test_fini_checkpoint_wait_count,
                                   1,
                                   memory_order_release);
+        atomic_store_explicit(&peak_test_fini_waiting_for_reader,
+                              1,
+                              memory_order_release);
 #endif
         wait_status = peak_exec_checkpoint_cond_timedwait(&deadline);
         if (wait_status != 0) {

@@ -59,7 +59,10 @@ peak_exec_append_raw_syscall_trampoline(
 if(CMAKE_SYSTEM_NAME MATCHES "Linux" AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
     list(APPEND sources_peak
+        gum_unwind_errno.c
         ${PROJECT_SOURCE_DIR}/cmake/peak-gum/peak_aarch64_raw_syscall.S)
+    set(_peak_gum_unwind_errno_link_option
+        "LINKER:--wrap=_gum_unwind_broker_dispatch_translate")
 endif()
 
 if(PEAK_CUDA_ENABLED)
@@ -85,6 +88,9 @@ list(APPEND sources_peak
 )
 
 add_library(peak SHARED ${sources_peak})
+if(_peak_gum_unwind_errno_link_option)
+    target_link_options(peak PRIVATE "${_peak_gum_unwind_errno_link_option}")
+endif()
 set_target_properties(peak PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR})
@@ -287,6 +293,10 @@ if(PEAK_BUILD_ATTACH)
         list(APPEND _peak_attach_sources $<TARGET_OBJECTS:peak_attach_gum_overlay>)
     endif()
     add_library(peak_attach_agent SHARED ${_peak_attach_sources})
+    if(_peak_gum_unwind_errno_link_option)
+        target_link_options(peak_attach_agent PRIVATE
+            "${_peak_gum_unwind_errno_link_option}")
+    endif()
     set_target_properties(peak_attach_agent PROPERTIES OUTPUT_NAME "peak-attach")
     if(TARGET peak_detach_helper)
         add_dependencies(peak_attach_agent peak_detach_helper)

@@ -605,6 +605,14 @@ peak_signal_policy_migrate_reserved_signal_locked(int old_signum,
         return 0;
     }
 
+    /* Standalone signal-policy tests have no STOP controller or receipt ledger. */
+    extern int peak_detach_controller_signal_migration_blocked(int)
+        __attribute__((weak, visibility("hidden")));
+    if (peak_detach_controller_signal_migration_blocked != NULL &&
+        peak_detach_controller_signal_migration_blocked(old_signum)) {
+        return 0;
+    }
+
     int replacement =
         peak_signal_policy_find_migration_candidate(old_signum, excluded_set);
     if (replacement <= 0) {

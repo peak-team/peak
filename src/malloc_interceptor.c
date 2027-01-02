@@ -2,13 +2,20 @@
 #include "malloc_interceptor.h"
 #include "malloc_otf2.h"
 #include "detach_controller.h"
+#ifdef PEAK_ATTACH_RUNTIME
+#include "internal/allocator_attach_window.h"
+#endif
 #include "internal/gum_module_mutation.h"
+#include "internal/gum_peak_compat.h"
 #include "internal/general_listener/output_identity.h"
 #include "internal/general_listener/report_snapshot.h"
 #include "logging.h"
 #include "utils/env_parser.h"
 #include <stddef.h>
 #include <sched.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <unwind.h>
+#endif
 
 /*=========================
   Types
@@ -337,22 +344,43 @@ gboolean str_equal_function(gconstpointer a, gconstpointer b) {
     return g_strcmp0((const gchar *)a, (const gchar *)b) == 0;
 }
 
+#if defined(__linux__) && defined(__aarch64__)
+static _Unwind_Reason_Code
+peak_arm_collect_frame(struct _Unwind_Context *context, void *user_data)
+{
+    GumReturnAddressArray *frames = user_data;
+    uintptr_t ip = _Unwind_GetIP(context);
+    if (ip == 0 || frames->len == G_N_ELEMENTS(frames->items))
+        return _URC_END_OF_STACK;
+    frames->items[frames->len++] = (gpointer)ip;
+    return _URC_NO_REASON;
+}
+#endif
+
 static int peak_log_backtrace_malloc() {
+#if defined(__linux__) && defined(__aarch64__)
+    /* FDE registration may allocate while libgcc holds its unwind tree. */
+    if (gum_interceptor_peak_unwind_internal_active()) return 0;
+#endif
     if (peak_memory_track_all) return 1; // Track all memory allocation events
 
     if (in_backtrace) return 0; // prevent recursion
     int flag = 0;
     in_backtrace++;
 
+#if defined(__linux__) && defined(__aarch64__)
+    /* Gum's private Arm64 unwinder faults on a 64 KiB-page startup stack. */
+    GumReturnAddressArray retaddrs = {0};
+    (void)_Unwind_Backtrace(peak_arm_collect_frame, &retaddrs);
+#else
     g_autoptr(GumBacktracer) backtracer = gum_backtracer_make_accurate();
     GumCpuContext *cpu_context = NULL; // walk from here
     GumReturnAddressArray retaddrs;
     gum_backtracer_generate(backtracer, cpu_context, &retaddrs);
+#endif
     for (guint i = 0; i != retaddrs.len; i++) {
-        const gchar *sym = gum_symbol_name_from_address(retaddrs.items[i]);
-        if (!sym || !*sym) continue;
-
-        gchar *symbol_name = strdup(sym);
+        g_autofree gchar *symbol_name = gum_symbol_name_from_address(retaddrs.items[i]);
+        if (!symbol_name || !*symbol_name) continue;
         removeTrailingOffset(symbol_name);
         char *demangledName = cxa_demangle(symbol_name);
         char *func          = extract_function_name(demangledName);
@@ -369,7 +397,6 @@ static int peak_log_backtrace_malloc() {
         pthread_mutex_unlock(&caller_mutex);
 
         free(func);
-        free(symbol_name);
         free(demangledName);
 
         if (flag) {
@@ -1793,6 +1820,24 @@ static int custom_posix_memalign(void** memptr, size_t alignment, size_t size) {
   Diagnostics
 =========================*/
 
+#if defined(PEAK_ATTACH_RUNTIME) && defined(__aarch64__)
+gboolean
+peak_malloc_interceptor_note_dropped_replacement(gpointer replacement)
+{
+    if (replacement != (gpointer)custom_malloc &&
+        replacement != (gpointer)custom_free &&
+        replacement != (gpointer)custom_calloc &&
+        replacement != (gpointer)custom_realloc &&
+        replacement != (gpointer)custom_aligned_alloc &&
+        replacement != (gpointer)custom_posix_memalign)
+        return FALSE;
+
+    /* This may run during the allocator's first dynamic TLS access. */
+    peak_report_capability_note_partial(PEAK_CAPABILITY_MEMORY);
+    return TRUE;
+}
+#endif
+
 static void memory_usage_log_print(void) {
     peak_log_info("[peak] Memory allocation interceptors detached and resources cleaned up\n");
     peak_log_report("Max usage (bytes): %lu\n",
@@ -1892,7 +1937,7 @@ malloc_interceptor_attach(void)
         };
     }
     peak_gum_module_mutation_begin();
-    gboolean prepared = peak_detach_controller_prepare_hook_mutation_batch(
+    gboolean prepared = peak_allocator_prepare_attach_window(
         requests, G_N_ELEMENTS(requests), results, &prepared_count, &status);
     if (!prepared || prepared_count != G_N_ELEMENTS(requests)) {
         if (prepared && !peak_detach_controller_finish_hook_mutation_batch(&status)) {

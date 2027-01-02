@@ -281,9 +281,10 @@ handler returns, subsequent generations can use the existing physical detach
 and reattach paths. A timeout does not disable profiling or reattachment for
 the remainder of the process. In the canceled/late fallback,
 never-sent identities, wrong cookies, and a duplicate of an already consumed
-identity receive no receipt exception and retain the contamination guard. The
-current active-generation path keeps main's existing matching rules; this does
-not impose a new per-send-credit condition on that path.
+identity receive no receipt exception and retain the contamination guard. An
+active-generation handler must claim the receipt matching its STOP before
+pinning a physical slot. The genuine signal may reach the handler before the
+sender publishes its SENT flag.
 
 The ledger has 4096 records and a controller-only static reservation mapping;
 on the current 64-bit ABI they occupy 98,304 and 65,536 bytes respectively
@@ -313,8 +314,10 @@ makes at most one pressure sweep and retries at most once; a later reservation
 in the same window has its own budget. Healthy windows do not pay for these existence probes. Capacity
 or identity-budget exhaustion still returns unsupported before sending the
 initial cohort when the sweep cannot provide enough space. Fork children drop
-copied receipt debt while keeping counters monotonic. No application signal API,
-policy lease, handler reservation lifetime, or helper backend is changed.
+copied receipt debt while keeping counters monotonic. An active STOP requires
+the handler to claim its matching receipt before pinning a physical slot; the
+real signal may arrive before the sender publishes the SENT flag. A matching
+cookie by itself cannot acknowledge a STOP.
 
 The negative-existence proof uses normal Linux `tgkill` semantics, as does the
 existing stop backend's exited-slot detection. It does not infer exit from a
@@ -347,23 +350,22 @@ Once a signal STOP parks peer threads, task enumeration and mask checks use
 fixed buffers and raw procfs syscalls. Batch workspace disposal waits until
 those threads resume, so a parked peer cannot hold a libc allocator lock that
 the controller needs to release it.
-This changes no application signal API, policy lease, helper backend or fatal
-path. Fixed before-pin and after-pin tests pause a genuine owned handler,
+Fixed before-pin and after-pin tests pause a genuine owned handler,
 observe timeout and a later allocation's payload, then qualify real physical
 detach/reattach after the old frame returns. They do not test kernel-selected
 pre-entry frames or native disposition handoff.
 
-These changes repair recovery after a canceled stop without replacing the
-signal backend or narrowing normal detach/reattach eligibility. Existing signal
-policy, retry budgets and patch/release failure handling remain unchanged; no
-new application API rejection or fatal path is introduced. This does not make
-arbitrary blocked-signal windows succeed. Native disposition handoff while an
-old owned packet is still pending also remains a separate limitation: if an
-application replaces the PEAK action before delivery, the packet may enter its
-native handler and bypass the receipt ledger. Receipt recognition cannot fix
-that case, and reader pins do not prove that old handler text can be unloaded.
-See the [focused recovery regressions](../test/detach_controller/README.md) for
-the exact tested transitions and remaining boundaries.
+An operation that requires migrating the reserved signal fails with
+`EINVAL` while a successfully sent, unconsumed STOP on that signal might
+still reach an application thread. Under the existing migration mutex, PEAK
+checks the receipt ledger before changing the old signal disposition. The
+caller can retry once the receipt has been consumed or a native
+`tgkill(tgid, tid, 0)` confirms the target is gone with `ESRCH`. PEAK keeps
+the old handler during the refusal and leaves the kernel queue intact. If
+the same numeric TID has already been reused in the process, the existence
+probe succeeds and PEAK conservatively keeps the receipt.
+See the [focused recovery regressions](../test/detach_controller/README.md)
+for the tested transitions and remaining boundaries.
 
 PEAK virtualizes the reserved-signal disposition for normal user introspection:
 wrapped `sigaction(signum, NULL, oldact)` and wrapped
@@ -378,10 +380,9 @@ Signal masks that contain no real-time signal cannot collide with the RT-only
 reservation and bypass the migration mutex. This includes ordinary mask
 changes made by an application signal handler. Dynamic raw-mask wrappers
 inspect the Linux kernel mask once, preserving native handling of invalid
-arguments and forwarding calls whose input cannot be inspected. The RT
-reservation migration and native disposition handoff semantics are unchanged.
-This does not serialize concurrent RT disposition or mask changes through the
-native operation, or fix reentry from a handler that needs the RT reservation.
+arguments and forwarding calls whose input cannot be inspected. Concurrent RT
+disposition or mask changes through the native operation and RT handler
+reentry remain outside this receipt check.
 
 If a TID has the reserved signal truly blocked, strict signal mutation fails
 closed before any patch write. A short mask recheck distinguishes that condition
@@ -449,7 +450,7 @@ The current code implements this Linux x86_64 and Linux Arm64 helper path behind
 the patched-Gum capability check. The default Linux x86_64 and Linux Arm64 CMake
 paths now construct a PEAK-patched Frida Gum devkit by copying the downloaded
 devkit, replacing its native relocator, and appending PEAK's PC API implementation
-to the archive. All providers on these architectures must pass the revision 3
+to the archive. All providers on these architectures must pass the revision 5
 entry-range check at configure time; an old stock devkit is rejected. The helper uses `PTRACE_GETREGS` /
 `PTRACE_SETREGS` on x86_64 and `PTRACE_GETREGSET` / `PTRACE_SETREGSET` with
 `NT_PRSTATUS` on Arm64. When `PR_SET_PTRACER` is unavailable and returns
@@ -1105,16 +1106,15 @@ it does not prove suffix register liveness. There is
 no function-extent metadata lookup or all-hook original-code snapshot.
 
 All Linux x86_64 and Arm64 providers, including supplied and prebuilt devkits,
-must expose checked entry-range revision 3 through a linkable revision query
-and native entry-range classifier. Older
-devkits, including revision 2, fail
-configuration with an update instruction. Supplied devkits are never silently
+must expose checked entry-range revision 5 through a linkable revision query
+and native entry-range classifier. Earlier revisions fail configuration with
+an update instruction. Supplied devkits are never silently
 patched. Header and archive must be updated together; controlled offline
 packages follow the same requirement. Auto-patching verifies the original
 relocator source's pinned SHA-256 and requires that source in the configured
 cache when downloads are disabled. The separate full PEAK PC/unwind API validation, enabled for auto-patched
 providers or by `PEAK_REQUIRE_GUM_PEAK_API`, also verifies the architecture
-fingerprint; entry-range revision 3 alone does not establish that full API. Cross builds use compile/link validation
+fingerprint; entry-range revision 5 alone does not establish that full API. Cross builds use compile/link validation
 where the configure probes cannot execute target code.
 
 The narrow exception is an exported target consisting of one unconditional

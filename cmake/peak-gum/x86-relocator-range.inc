@@ -101,8 +101,31 @@ gum_x86_relocator_can_relocate (gpointer address, guint min_bytes,
     {
       cs_x86_op * op = &x->operands[i];
       if (insn->id == X86_INS_NOP || op->type != X86_OP_MEM ||
-          op->mem.base != X86_REG_RIP) continue;
+          (op->mem.base != X86_REG_RIP && op->mem.base != X86_REG_EIP))
+        continue;
+      /* A register bit index can move the memory access by whole words
+       * in either direction, so the displacement alone gives no bound. */
+      if ((insn->id == X86_INS_BT || insn->id == X86_INS_BTS ||
+           insn->id == X86_INS_BTR || insn->id == X86_INS_BTC) &&
+          x->op_count == 2 && x->operands[1].type == X86_OP_REG)
+      {
+        node->unsupported = TRUE;
+        continue;
+      }
+      /* Address-size override in 64-bit mode truncates the effective IP
+       * address to 32 bits. FS/GS bases are per-thread and unknown at
+       * relocation time; a segmented access can overlap these entry bytes
+       * even if its unsegmented operand appears outside the patch. LEA
+       * computes the address only, and does not use a segment base. */
+      if (insn->id != X86_INS_LEA &&
+          (op->mem.segment == X86_REG_FS || op->mem.segment == X86_REG_GS))
+      {
+        node->unsupported = TRUE;
+        continue;
+      }
       node->data_target = node->pc + node->size + op->mem.disp;
+      if (op->mem.base == X86_REG_EIP)
+        node->data_target = (guint32) node->data_target;
       node->data_size = insn->id == X86_INS_LEA ? 1 :
           (peak_x86_range_state_image (insn->id) ? 0 : op->size);
       node->rip_data = insn->id != X86_INS_LEA || node->data_target != entry;

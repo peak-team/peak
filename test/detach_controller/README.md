@@ -36,11 +36,13 @@ the tests do not shorten the production timeout.
 
 | Group | Required observation |
 | --- | --- |
-| `signal_preflight_scalar/batch` | A delivered unexpected packet recorded during preflight prevents the first owned send and physical mutation. |
+| `signal_preflight_scalar/batch/active_cookie` | An unexpected packet during preflight prevents the first owned send and physical mutation. A current cookie must also have a matching receipt. |
 | `signal_preflight_clean_scalar/clean_batch` | Clean control still performs physical detach and reattach with entry bytes and callbacks checked. |
 | `supported_owned_recovery_scalar/batch` | An ordinary handler masks the reserved signal after preflight; the controller's genuine successful send times out during DETACH; late delivery is recognized; subsequent physical detach and reattach succeed. |
 | `supported_owned_recovery_consumed_replay` | After genuine late consumption and successful recovery, replaying that consumed identity earns no second ownership exception. Only this negative follow-up is synthetic. |
 | `supported_owned_recovery_no_debt_handoff` | After all old owned notifications have been consumed, native application handler installation and an ordinary queued payload succeed on the original worker; physical detach and reattach still work through the migrated reservation. |
+| `supported_owned_recovery_debt_handoff` | Native handler installation and mask changes return `EINVAL` while a live thread has an owned STOP pending. The native disposition and caller mask stay intact. The fork child can migrate its inherited reservation. After the parent consumes the STOP, migration, queued payloads from a thread and from a separate process, and physical detach/reattach succeed. |
+| `supported_owned_recovery_exited_handoff` | Native handler installation fails while the old worker holds the pending STOP and succeeds after join and a native `ESRCH` lookup. Physical detach/reattach then succeeds with a new worker. |
 | `supported_owned_recovery_reap_live` | A pressure sweep retains a genuine pending notification for a live worker; after unmasking, its exact late receipt is consumed and real detach/reattach still succeeds. |
 | `supported_owned_recovery_exited_target` | A worker exits with a genuine owned notification still pending; a one-record ledger recovers that capacity under pressure and completes physical detach/reattach with a new worker. The fixture deliberately uses Linux thread exit from the ordinary handler, not a claim of portable `pthread_exit` semantics inside a signal handler. |
 | `signal_receipt_control_capacity/failed_send` | Insufficient initial-cohort capacity sends nothing; a failed send earns no later ownership credit. |
@@ -63,21 +65,19 @@ sender is observed with a linker wrapper that forwards the notification to the
 production send function. Successful send, the pending bit and exact late
 receipt consumption are checked separately.
 
-The no-debt handoff test is a positive compatibility test. It does **not** cover
-native handoff while an owned packet is still pending. If application handler H
-replaces the PEAK action before that old packet is delivered, the packet can
-bypass the ledger. Likewise, a user-space before-pin pause does not reproduce
-the kernel-selected-handler/pre-user-entry boundary, and reader pins do not
-establish an unload grace period for handler text.
+The handoff fixtures exercise signal disposition changes through the wrapped
+application API. A user-space before-pin pause cannot reproduce the boundary
+between kernel handler selection and user-space handler entry. Reader pins do
+not establish an unload grace period for handler text.
 
-The changes keep main's signal policy, patch/release failure handling, retry
-budgets and supported platforms. Live or unprovable unconsumed receipts and
-unreturned reader pins remain bounded resource debt; exhaustion can still
-decline profiler windows for as long as that debt remains. Capacity recovery
-does not clear a genuine live packet just to make room.
-These focused tests do not qualify every application signal interleaving,
-thread-identity reuse, full handler unload, end-to-end performance or a new
-multi-node deployment.
+Live or unprovable unconsumed receipts and unreturned reader pins remain
+bounded resource debt. Exhaustion can still decline profiler windows for as
+long as that debt remains. Capacity recovery keeps genuine live packets.
+These focused CTests do not force numeric TID reuse. A separate Linux
+experiment used a private PID namespace to reuse a real TID, verified that a
+live replacement still blocked handoff, and observed successful migration
+after a native `ESRCH` lookup. The CTests do not cover all signal interleavings,
+handler text unload, end-to-end performance or multi-node deployments.
 
 ### Why an exited target's receipt can be reclaimed
 
@@ -100,9 +100,9 @@ the same assumption used by main's existing exited-slot detection; a seccomp
 supervisor, tracer or security policy synthesizing ESRCH without the lookup is
 not covered.
 
-## Retained a149 integration and remaining boundary
+## Historical a149 integration
 
-This checkout starts at a1490e9dae9613e5c105edd91581f497b4cad989 and
+The earlier receipt recovery started at a1490e9dae9613e5c105edd91581f497b4cad989 and
 selectively ports the bounded-receipt recovery increment from PR127 commit
 f7145fd2dbcb6c9257cb9c1952f47a7cce258864 relative to ad781. The controller
 is not replaced wholesale. The a149 ordinary-event/scalar and NULL-mask
@@ -128,19 +128,9 @@ can reclaim it later. Same-group numeric TID reuse before the probe gives
 success and conservatively retains debt. Duplicate identity checks still cover
 all published records, including those beyond a test allocation limit.
 
-This increment repairs exited-target capacity loss; it does not solve the
-pending-owned-packet native handoff boundary. Exact81's observed accepted O can
-reach application H (owned_H=1, app_H=1) after a blocked-handler timeout and
-successful native H installation. The unchanged external negative evidence is
-peak-pr123-signal-handoff-20261016/NATIVE-HANDOFF-BASELINE-v1.json, baseline002.
-Commit 07abc3630c0f3a54a47886788838990864733c83 additionally records a focused
-pending-O native-handoff diagnostic; that missing in-tree diagnostic is not a
-new product feature requirement, and it must not be inverted or registered as
-a green handoff qualification. It is not ported by this increment. A no-debt
-positive test is not evidence that pending O was withdrawn or that selected
-old frames can safely outlive unloaded handler code.
-
-No monotone disable, new application-API rejection, helper fallback, additional
-fatal category, or replacement transport is introduced. Performance, native
-platform qualification, CI, and deployment require separate actual receipts;
-this source patch itself claims none of them.
+That increment repaired exited-target capacity loss. Its baseline still allowed an
+owned STOP to reach the application after the old handler disposition changed.
+The earlier negative evidence is
+`peak-pr123-signal-handoff-20261016/NATIVE-HANDOFF-BASELINE-v1.json`,
+baseline002. The current debt-handoff tests check refusal followed by a
+successful retry. Handler text unload requires its own lifetime proof.

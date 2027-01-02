@@ -57,6 +57,44 @@ START peak_x86_prefix_read
  movb peak_x86_prefix_read(%rip),%al
  ret
 END peak_x86_prefix_read
+/* In x86-64, the address-size override forms a zero-extended EIP-relative
+ * address. Run these fixtures in a non-PIE executable below 4 GiB. */
+START peak_x86_prefix_eip_read
+ .byte 0x67,0x0f,0xb6,0x05
+ .long peak_x86_prefix_eip_read - . - 4
+ ret
+END peak_x86_prefix_eip_read
+
+/* The test sets GS.base=4096. This RIP-relative memory operand appears to
+ * address entry-4096 without GS but actually reads the first patch byte. */
+START peak_x86_prefix_gs_read
+ .byte 0x65,0x0f,0xb6,0x05
+ .long -4104
+ ret
+END peak_x86_prefix_gs_read
+
+/* A negative register bit index can reach the first word of the entry. */
+START peak_x86_indexed_bit
+ btl %edi,peak_x86_indexed_bit+16(%rip)
+ setc %al
+ movzbl %al,%eax
+ ret
+ .zero 20
+END peak_x86_indexed_bit
+
+START peak_x86_external_rip_read
+ movzbl outside_data(%rip),%eax
+ ret
+END peak_x86_external_rip_read
+
+START peak_x86_external_eip_read
+ .byte 0x67,0x0f,0xb6,0x05
+ .long outside_data - . - 4
+ ret
+END peak_x86_external_eip_read
+.p2align 5
+outside_data:
+ .byte 37
 /* The apparent RIP memory operand of NOP performs no data access. */
 START peak_x86_rip_nop
  nopl peak_x86_rip_nop(%rip)

@@ -17,6 +17,7 @@
 #endif
 static volatile sig_atomic_t running = 1;
 static _Atomic unsigned long progress;
+static int filtered_memory;
 static _Atomic unsigned long statfs_errors;
 static _Atomic unsigned long statfs_bootstrap_eintr;
 static _Atomic unsigned long statfs_guarded_calls;
@@ -37,6 +38,12 @@ static void check_filesystem_result(int result, int expected_errno,
 }
 __attribute__((noinline, visibility("default")))
 void peak_attach_existing_target(void) {
+    if (filtered_memory) {
+        volatile unsigned char *allocation = calloc(1, 257);
+        if (!allocation) abort();
+        allocation[0] = 17;
+        free((void *)allocation);
+    }
     struct timespec delay = {0, 1000000};
     nanosleep(&delay, NULL);
     atomic_fetch_add_explicit(&progress, 1, memory_order_relaxed);
@@ -97,7 +104,8 @@ static void stop(int sig) { (void)sig; running = 0; }
 int main(int argc, char **argv) {
     int single_thread = argc == 3 && strcmp(argv[2], "--single-thread") == 0;
     int reserve_keys = argc == 3 && strcmp(argv[2], "--reserve-keys") == 0;
-    if (argc != 2 && !single_thread && !reserve_keys) return 2;
+    filtered_memory = argc == 3 && strcmp(argv[2], "--filtered-memory") == 0;
+    if (argc != 2 && !single_thread && !reserve_keys && !filtered_memory) return 2;
     if (reserve_keys) {
         pthread_key_t key;
         for (int i = 0; i < 64; ++i)

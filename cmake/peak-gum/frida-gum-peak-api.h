@@ -21,12 +21,13 @@ typedef struct _GumPeakFunctionContext GumPeakFunctionContext;
 GUM_API guint gum_interceptor_peak_abi_fingerprint(void);
 /* Revision 3 includes bounded Arm64 suffix backedge checks. */
 GUM_API guint gum_interceptor_peak_entry_range_revision(void);
-/* Revision 8 also protects embedded GLib slice locks across fork. */
-#define GUM_PEAK_UNWIND_FRAME_API_VERSION 8
+/* Revision 9 exposes the internal unwind scope to allocator hooks. */
+#define GUM_PEAK_UNWIND_FRAME_API_VERSION 9
 GUM_API gboolean gum_interceptor_peak_unwind_lifecycle_init(void);
 GUM_API gboolean gum_interceptor_peak_unwind_frame_is_live(gpointer context,
                                                            gpointer slot);
 GUM_API guint gum_interceptor_peak_unwind_frame_api_version(void);
+GUM_API gboolean gum_interceptor_peak_unwind_internal_active(void);
 GUM_API gboolean gum_interceptor_peak_unwind_reconcile_current_thread(void);
 GUM_API guint64
 gum_interceptor_peak_unwind_thread_cookie(guintptr native_thread);

@@ -66,7 +66,7 @@ def check_late_attach_support_windows(repo_root):
     fs_prepare = fs_attach.find("peak_detach_controller_prepare_hook_mutation_batch")
     fs_transaction = fs_attach.find("gum_interceptor_begin_transaction")
     fs_replace = fs_attach.find("gum_interceptor_replace")
-    fs_publish = fs_attach.find("next_statfs =")
+    fs_publish = fs_attach.find("next.statfs =")
     fs_commit = fs_attach.find("gum_interceptor_end_transaction")
     fs_finish = fs_attach.find("peak_detach_controller_finish_hook_mutation_batch",
                                fs_commit)
@@ -79,6 +79,23 @@ def check_late_attach_support_windows(repo_root):
             "gum_interceptor_revert" in fs_attach[fs_replace:fs_publish],
             "late filesystem guards must deduplicate aliases, prepare all "
             "entries, publish originals and roll back failures within one held transaction")
+    fs_initialize = extract_function(filesystem, "initialize")
+    fs_publish_once = extract_function(filesystem, "publish_functions")
+    fs_dlsym_last = fs_initialize.rfind("dlsym(scope,")
+    fs_once = fs_initialize.find("pthread_once(&resolve_once, publish_functions)")
+    require("next = *atomic_load_explicit(&resolving, memory_order_relaxed);" in
+            fs_publish_once and
+            "atomic_store_explicit(&resolved, 1, memory_order_release);" in
+            fs_publish_once and
+            fs_initialize.count("pthread_once(&resolve_once, publish_functions)") == 1 and
+            0 <= fs_dlsym_last < fs_once and
+            fs_attach.find("initialize();") < fs_prepare and
+            "next.statfs = (int (*)(const char *, struct statfs *)) originals[owners[0]];" in
+            fs_attach and
+            "next.fstatfs = (int (*)(int, struct statfs *)) originals[owners[1]];" in
+            fs_attach,
+            "filesystem delegates must publish together through one once callback "
+            "after all dlsym lookups, before guard preparation")
     fs_retry = fs_attach[fs_prepare:fs_transaction]
     fs_partial_finish = fs_retry.find("peak_detach_controller_finish_hook_mutation_batch")
     fs_unlock = fs_retry.find("peak_gum_module_mutation_end()")
@@ -92,7 +109,7 @@ def check_late_attach_support_windows(repo_root):
             "return 0;" in fs_retry[fs_unlock:fs_backoff],
             "filesystem attach retry must release partial held windows and "
             "module locks before bounded backoff, and stop on nonretryable failure")
-    resolver = extract_function(filesystem, "resolve_functions")
+    resolver = extract_function(filesystem, "initialize")
     require("#ifdef PEAK_ATTACH_RUNTIME" in resolver and
             "void *scope = RTLD_DEFAULT;" in resolver and
             "void *scope = RTLD_NEXT;" in resolver,
@@ -115,11 +132,18 @@ def check_late_attach_support_windows(repo_root):
     require(0 <= attach_backend < helper < publish,
             "late attach must force ptrace rather than claiming preload signal interposition")
     memory_attach = extract_function(memory, "malloc_interceptor_attach")
-    prepare = memory_attach.find("peak_detach_controller_prepare_hook_mutation_batch")
+    prepare = memory_attach.find("peak_allocator_prepare_attach_window")
     transaction = memory_attach.find("gum_interceptor_begin_transaction")
+    allocator_window = read_source(
+        repo_root, "include/internal/allocator_attach_window.h"
+    )
     require(0 <= prepare < transaction and
             "prepared_count != G_N_ELEMENTS(requests)" in
             memory_attach[prepare:transaction] and
+            "peak_detach_controller_prepare_hook_mutation_batch" in allocator_window and
+            "entry-patch-live-pc" in allocator_window and
+            "peak_gum_module_mutation_end()" in allocator_window and
+            "peak_gum_module_mutation_begin()" in allocator_window and
             memory_attach.count("peak_detach_controller_finish_hook_mutation_batch") == 3 and
             "#undef PEAK_MALLOC_REPLACE_FAST" in memory,
             "late memory attach must prepare every allocator atomically, finish "
@@ -1053,23 +1077,22 @@ def check_fast_listener_unwind_abi(repo_root):
             "peak_gum_cached_invocation_stack" in overlay and
             "gum_interceptor_peak_invocation_stack_entry_matches" in overlay and
             re.search(
-                r"#if defined\(__x86_64__\)\s*"
-                r"peak_gum_invocation_stack_reap_unwound\(function_ctx->interceptor, caller_ret_addr\);\s*"
-                r"#else\s*\(void\)peak_gum_invocation_stack\(function_ctx->interceptor\);",
-                overlay,
-            ) is not None and
-            re.search(
-                r"#if !defined\(__x86_64__\)\s*"
-                r"peak_gum_invocation_stack_reap_unwound\(function_ctx->interceptor, stack_address\);\s*"
-                r"#endif",
+                r"#if defined\(__aarch64__\)\s*"
+                r"gpointer \*peak_stack_slot = \(gpointer \*\)\(uintptr_t\)cpu_context->sp;\s*"
+                r"#else\s*"
+                r"gpointer \*peak_stack_slot = caller_ret_addr;\s*"
+                r"#endif\s*"
+                r"peak_uw_reap\(function_ctx->interceptor, peak_stack_slot, caller_ret_addr\);\s*"
+                r"peak_gum_invocation_stack_reap_unwound\(function_ctx->interceptor,\s*"
+                r"peak_stack_slot\);",
                 overlay,
             ) is not None and
             "gum_stack_depth = peak_gum_invocation_stack_depth(function_ctx->interceptor)"
             in overlay and
             "peak_gum_invocation_stack_reap_to_depth(function_ctx->interceptor, gum_stack_depth)"
             in overlay,
-            "direct dispatch must synchronize Gum's stack once per x86 entry, "
-            "retain the architecture-specific snapshot, and restore its depth")
+            "direct dispatch must reap unwound Gum entries using the architecture-specific "
+            "stack snapshot and restore the captured depth")
     prepare = extract_function(unwind_frames, "peak_uw_prepare")
     reap = extract_function(unwind_frames, "peak_uw_reap")
     require(prepare.find("if (!peak_uw_thread || !peak_uw_thread->free)") != -1 and
@@ -1799,6 +1822,9 @@ def check_stop_window_accounting_sidecar(repo_root):
     general_trace_detail = extract_function(
         general, "peak_general_controller_trace_mutation_detail"
     )
+    general_trace_row = extract_function(
+        general, "peak_general_controller_trace_mutation_row"
+    )
     general_trace = extract_function(
         general, "peak_general_controller_trace_mutation"
     )
@@ -1970,12 +1996,12 @@ def check_stop_window_accounting_sidecar(repo_root):
             "general listener must snapshot PEAK_DETACH_TRACE_PATH during init")
     require("peak_detach_controller_configure_trace_diagnostics" in general_trace_init,
             "general listener must configure detach-controller trace diagnostics")
-    require("PeakDetachAccountingSnapshot detach_accounting" in general_trace_detail and
-            "accounting_stop_window_count" not in general_trace_detail and
-            "trace_elapsed_time = peak_general_listener_elapsed_at(trace_now)" in general_trace_detail and
-            "peak_general_listener_control_wall_ns_since_heartbeat" in general_trace_detail and
-            "accounting_ratio = accounting_wall_s / trace_elapsed_time" in general_trace_detail and
-            "peak_general_listener_control_window_count_since_heartbeat" in general_trace_detail,
+    require("PeakDetachAccountingSnapshot detach_accounting" in general_trace_row and
+            "accounting_stop_window_count" not in general_trace_row and
+            "trace_elapsed_time = peak_general_listener_elapsed_at(trace_now)" in general_trace_row and
+            "peak_general_listener_control_wall_ns_since_heartbeat" in general_trace_row and
+            "accounting_ratio = accounting_wall_s / trace_elapsed_time" in general_trace_row and
+            "peak_general_listener_control_window_count_since_heartbeat" in general_trace_row,
             "trace rows must append accounting fields after existing request fields with current elapsed denominator")
     require("strcmp(result, \"prepare-failed\") == 0" in general_trace and
             "? 0.0" in general_trace and
@@ -2405,7 +2431,8 @@ def check_stop_window_accounting_sidecar(repo_root):
             "admission_cap" not in source + general,
             "heartbeat fix must not add management guards, token buckets, probes, or admission caps")
     for label, body in (("general trace gate", general_trace_enabled),
-                        ("general trace detail", general_trace_detail)):
+                        ("general trace detail", general_trace_detail),
+                        ("general trace row", general_trace_row)):
         require("getenv(" not in body and "g_getenv(" not in body,
                 f"{label} must use cached trace configuration")
     require("PEAK_ALLOW_UNSAFE_GUM_PROLOGUE" in general_attach_policy_init,
@@ -2712,6 +2739,13 @@ def check_heartbeat_state_machine_boundary(repo_root):
             "batch controller must keep transient states inside prepare/finish")
     require(prepare < detach_gum < finish and prepare < reattach_gum < finish,
             "Gum mutation must remain inside the prepared stop window")
+    failed_finish = batch.find("peak_detach_controller_abort_after_failed_finish", finish)
+    trace_open = batch.find("peak_general_controller_trace_open")
+    trace_row = batch.find("peak_general_controller_trace_mutation_row")
+    trace_close = batch.find("peak_general_controller_trace_close")
+    prepare_failure = batch.find("peak_general_controller_handle_prepare_failure_unlocked")
+    require(finish < failed_finish < trace_open < trace_row < trace_close < prepare_failure,
+            "batch tracing must open after successful finish and close before prepare failure handling")
 
 
 def check_general_controller_dlopen_drain_order(repo_root):
@@ -3550,10 +3584,10 @@ def check_signal_backend_strict_invariants(repo_root):
             "reaping must reject current/live/unproven tasks before a tagged reclamation")
     ordered(reserve_receipt, ("retry_allocation:", "for (uint32_t i = 0; i < capacity; i++)",
                               "if (!retried_capacity)", "retried_capacity = TRUE;",
-                              "peak_detach_controller_signal_receipts_reap_exited()",
+                              "peak_detach_controller_signal_receipts_reap_exited(0, NULL)",
                               "goto retry_allocation;"),
             "healthy allocation must avoid probes and each allocation may sweep/retry only once")
-    require(reserve_receipt.count("peak_detach_controller_signal_receipts_reap_exited()") == 1,
+    require(reserve_receipt.count("peak_detach_controller_signal_receipts_reap_exited(0, NULL)") == 1,
             "allocation must have exactly one pressure-sweep call site")
     for name, body in (
             ("peak_detach_controller_signal_receipt_add_flags", extract_function(
