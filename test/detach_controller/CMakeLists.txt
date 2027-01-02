@@ -889,3 +889,29 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
     endforeach()
   endforeach()
 endif()
+
+
+# Kernel delivery and the real receipt-backed STOP/evacuation path without a
+# separate Gum hook or synthetic receipt/slot.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64|ARM64)$" AND
+   PEAK_GUM_PEAK_PC_API_AVAILABLE AND PEAK_DETACH_HELPER_SUPPORTED)
+  get_target_property(_stop_window_sources test_detach_controller SOURCES)
+  list(REMOVE_ITEM _stop_window_sources test_detach_controller.c)
+  add_executable(test_signal_stop_window test_signal_stop_window.c ${_stop_window_sources})
+  target_include_directories(test_signal_stop_window PRIVATE
+    $<TARGET_PROPERTY:test_detach_controller,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(test_signal_stop_window PRIVATE
+    $<TARGET_PROPERTY:test_detach_controller,COMPILE_DEFINITIONS>)
+  target_compile_options(test_signal_stop_window PRIVATE
+    $<TARGET_PROPERTY:test_detach_controller,COMPILE_OPTIONS>)
+  target_link_libraries(test_signal_stop_window PRIVATE
+    $<TARGET_PROPERTY:test_detach_controller,LINK_LIBRARIES>)
+  foreach(stop_case normal evacuate foreign-trap blocked-trap cancel)
+    add_test(NAME test_signal_stop_window_${stop_case}
+      COMMAND test_signal_stop_window ${stop_case})
+    set_tests_properties(test_signal_stop_window_${stop_case} PROPERTIES
+      ENVIRONMENT "PEAK_TARGET=strict_helper_target;PEAK_SAFE_DETACH_MODE=signal;PEAK_DETACH_BACKEND=signal"
+      TIMEOUT 20)
+  endforeach()
+endif()

@@ -395,7 +395,10 @@ appears in `/proc/self/task` during the initial stop verification but was not
 in the first held set, the controller admits it into the same epoch, sends the
 strict signal, waits for its handler to park and report a PC, and includes that
 thread in the snapshot that will be classified. Threads that do arrive park in
-a dependency-free atomic loop inside the signal handler. The handler records
+a dependency-free atomic loop inside the signal handler. The STOP action
+masks ordinary application signals and libc's private cancellation signals;
+a parked thread cannot execute a nested application handler between its
+arrival acknowledgement and release. The handler records
 the interrupted PC from `ucontext_t`; the controller classifies the resulting
 snapshot with the same patched-Gum PC API as the helper path.
 
@@ -408,10 +411,19 @@ lets only the affected signal-held thread return from the parking handler,
 catches the breakpoint in PEAK's SIGTRAP handler, parks the thread again at the
 safe PC, restores the original breakpoint bytes, revalidates the stopped thread
 set, and only then writes the active entry patch. PEAK installs this handler as
-a chain-safe SIGTRAP handler: traps that do not match an active PEAK evacuation
-epoch/TID/breakpoint are forwarded to the previously installed action. Any
-timeout or failed breakpoint restore is fatal because PEAK can no longer prove
-the stopped-thread state. Existing-hook mutations (`detach`, `reattach`, `shutdown`, and `revert`) require
+a chain-safe SIGTRAP handler. The signal evacuation temporarily admits only
+SIGTRAP at the interrupted thread; it retains the original eight-byte Linux
+kernel signal mask and restores that mask on the eventual sigreturn. If the
+original mask already blocked SIGTRAP, evacuation is refused before an
+instruction is written. An unrelated SIGTRAP during the evacuation parks the
+thread again, waits for verified restoration of the temporary breakpoint and
+controller release, then forwards the original signal information and context
+to the saved application action using its mask and SA_NODEFER semantics.
+A verified restoration can abort the current reversible evacuation; previous
+forward effects and unexpected owned-signal contamination retain the existing
+fail-closed behavior. Any timeout or failed breakpoint restore is fatal
+because PEAK can no longer prove the stopped-thread state. This is not a
+general faulting-suffix, non-local-exit or arbitrary signal-migration protocol. Existing-hook mutations (`detach`, `reattach`, `shutdown`, and `revert`) require
 a Gum PC diagnostic snapshot for the target hook before classification; missing
 Gum corridor metadata is `CLASSIFY_FAILED`, not an implicit safe state. Before
 any write, the controller validates every supported `SET_PC` target, validates
