@@ -1,9 +1,39 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/vfs.h>
 #include <time.h>
+/* Exercise an actual user signal while the guard is waiting for admission,
+ * and cancellation requested while admission temporarily masks signals. */
+static _Thread_local int signal_on_yield;
+void proxy_signal_on_yield(int signo)
+{
+    signal_on_yield = signo;
+}
+int peak_guard_test_sched_yield(void)
+{
+    if (signal_on_yield) {
+        int signo = signal_on_yield;
+        signal_on_yield = 0;
+        raise(signo);
+    }
+    return sched_yield();
+}
+static _Thread_local void (*mask_hook)(void);
+void proxy_on_mask(void (*hook)(void))
+{
+    mask_hook = hook;
+}
+void peak_guard_test_signals_blocked(void)
+{
+    if (mask_hook) {
+        void (*hook)(void) = mask_hook;
+        mask_hook = NULL;
+        hook();
+    }
+}
 /* Guard-test builds rename only the guard's clock_gettime calls to this
  * delegate. Delay after capturing the start time to model writer descheduling. */
 static _Thread_local int writer_clock_delay;

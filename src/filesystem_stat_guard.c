@@ -19,7 +19,10 @@
 #include <string.h>
 #include <time.h>
 #if defined(__linux__)
+#include "internal/exec_raw_syscall.h"
 #include <dlfcn.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -30,15 +33,20 @@
  * an admitted thread retain that thread's outer reader, preventing self-wait.
  * Gate reopening still precedes backend release acknowledgements.
  *
- * Wrappers preserve return/errno, never retry EINTR and do not mask user signals.
- * Cancellation unwinds admission; siglongjmp may leak a reader, causing bounded
- * safe deferral. Raw/hidden libc calls and preexisting late aborted private
- * signal delivery remain outside this normal-stop protection.
+ * Wrappers preserve return/errno and never retry EINTR. The delegate runs
+ * with the caller's mask and cancellation state. Short admission/release
+ * transitions block signals (including libc cancellation); signals are not
+ * blocked while waiting for entry. Cancellation unwinds admission; siglongjmp
+ * may leak a reader, causing bounded safe deferral. Raw/hidden libc calls and
+ * preexisting late aborted private signal delivery remain outside this normal-stop protection.
  */
 #define STOP_BIT (UINT64_C(1) << 31)
 #define COUNT_MASK (STOP_BIT - 1)
 #define GENERATION_SHIFT 32
 #define DRAIN_BUDGET_NS 16000000L
+#ifndef __EXCEPTIONS
+#error "filesystem-stat guard requires unwind cleanup (-fexceptions)"
+#endif
 _Static_assert(__atomic_always_lock_free(sizeof(uint64_t), 0),
                "filesystem-stat admission requires lock-free 64-bit atomics");
 _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2,
@@ -120,6 +128,34 @@ uint64_t peak_filesystem_stat_guard_test_state(void)
     return atomic_load_explicit(&regions, memory_order_seq_cst);
 }
 #endif
+/* Use the kernel mask, including libc's private cancellation signal, not
+ * the public signal policy. Both directions use SIG_SETMASK with a nonnull
+ * oldset, so operation/oldset-shape filters treat acquisition and restore
+ * alike. A more restrictive or later filter can still defeat restoration.
+ * When masking is unavailable, continue without changing thread state;
+ * interrupting a partially completed lease may cause conservative deferral. */
+static int
+block_signals(uint64_t *previous)
+{
+    const uint64_t all = UINT64_MAX;
+    int blocked = peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK,
+                                         (long)&all, (long)previous, sizeof(all), 0, 0) == 0;
+#ifdef PEAK_FILESYSTEM_STAT_GUARD_TESTING
+    extern void peak_guard_test_signals_blocked(void);
+    if (blocked) peak_guard_test_signals_blocked();
+#endif
+    return blocked;
+}
+
+static void
+restore_signals(const uint64_t *previous)
+{
+    uint64_t discarded;
+    if (peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK,
+                               (long)previous, (long)&discarded, sizeof(*previous), 0, 0) != 0)
+        abort();
+}
+
 static void
 publish_functions(void)
 {
@@ -147,13 +183,17 @@ initialize(void)
     void *scope = RTLD_NEXT;
 #endif
     /* A constructor can call statfs while holding the loader lock. Resolve
-     * before acquiring the once so a peer waiting on dlsym cannot block it. */
+     * before acquiring the once so a peer waiting on dlsym cannot block it.
+     * Leave signals enabled across lookup, which can wait on the loader lock. */
     found.statfs = dlsym(scope, "statfs");
     found.fstatfs = dlsym(scope, "fstatfs");
     found.statfs64 = dlsym(scope, "statfs64");
     found.fstatfs64 = dlsym(scope, "fstatfs64");
+    uint64_t previous;
+    int blocked = block_signals(&previous);
     (void)pthread_once(&resolve_once, publish_functions);
     atomic_store_explicit(&resolving, NULL, memory_order_relaxed);
+    if (blocked) restore_signals(&previous);
     errno = saved;
 }
 static unsigned
@@ -162,66 +202,91 @@ word_generation(uint64_t word)
     return (unsigned)(word >> GENERATION_SHIFT);
 }
 static int
-enter_region(unsigned index)
+enter_region_once(unsigned *token)
 {
     uint64_t state = atomic_load_explicit(&control, memory_order_seq_cst);
     if ((state & CONTROL_DEPTH_MASK) &&
         (!(state & CONTROL_SATURATED) || (state & CONTROL_WRITER)))
+        return 1;
+    if (!*token) *token = reserve_token();
+    unsigned index = *token;
+    uint64_t old = atomic_load_explicit(&regions, memory_order_seq_cst);
+    unsigned generation = word_generation(old);
+    state = atomic_load_explicit(&control, memory_order_seq_cst);
+    if (!index && (state & CONTROL_POISON) && word_generation(state) == generation)
+        return 1;
+    unsigned head = (unsigned)(state & INDEX_MASK);
+    uint64_t head_token = head ? atomic_load_explicit(
+        &tokens[head - 1], memory_order_seq_cst) : 0;
+    int nested = (head_token & TOKEN_ADMITTED) &&
+                 (unsigned)(head_token & TOKEN_GENERATION_MASK) == generation;
+    /* Exhaustion during normal nesting borrows the counted outer query.
+     * Cancellation unwinds it last; a nonlocal exit leaves its stable
+     * admitted record counted, so even a stale head remains fail closed.
+     * Fork preserves and retags that record before returning to this call. */
+    if (!index && nested)
+        return 1;
+    if (((old & STOP_BIT) && !nested) || (old & COUNT_MASK) == COUNT_MASK)
+        return -1; /* Wait outside the signal-masked transition. */
+    if (!atomic_compare_exchange_weak_explicit(
+            &regions, &old, old + 1, memory_order_seq_cst, memory_order_seq_cst))
         return 0;
+    if (!index)
+    {
+        /* A permanent reader preserves query semantics after nonlocal exits
+         * exhaust records. Later calls reuse it instead of growing count. */
+        update_control(CONTROL_GENERATION_MASK | CONTROL_POISON,
+                       ((uint64_t)generation << GENERATION_SHIFT) | CONTROL_POISON);
+        state = atomic_load_explicit(&control, memory_order_seq_cst);
+        if ((state & CONTROL_POISON) && word_generation(state) == word_generation(
+                atomic_load_explicit(&regions, memory_order_seq_cst)))
+            return 1;
+        return 0;
+    }
+    state = atomic_load_explicit(&control, memory_order_seq_cst);
+    uint64_t metadata = generation | TOKEN_USED | TOKEN_ADMITTED |
+                        ((state & INDEX_MASK) << TOKEN_PREVIOUS_SHIFT);
+    atomic_store_explicit(&tokens[index - 1], metadata, memory_order_seq_cst);
+    update_control(INDEX_MASK, index);
+    /* Child reset preserves published live records; a fork before head
+     * publication invalidates this admission and requires readmission. */
+    metadata = atomic_load_explicit(&tokens[index - 1], memory_order_seq_cst);
+    if ((unsigned)(metadata & TOKEN_GENERATION_MASK) != word_generation(
+            atomic_load_explicit(&regions, memory_order_seq_cst)))
+    {
+        update_control(INDEX_MASK, (metadata >> TOKEN_PREVIOUS_SHIFT) & INDEX_MASK);
+        atomic_fetch_and_explicit(&tokens[index - 1], ~TOKEN_ADMITTED, memory_order_seq_cst);
+        return 0;
+    }
+    return 1;
+}
+
+static void
+enter_region(unsigned *token)
+{
     for (;;)
     {
-        uint64_t old = atomic_load_explicit(&regions, memory_order_seq_cst);
-        unsigned generation = word_generation(old);
-        state = atomic_load_explicit(&control, memory_order_seq_cst);
-        if (!index && (state & CONTROL_POISON) && word_generation(state) == generation)
-            return 1;
-        unsigned head = (unsigned)(state & INDEX_MASK);
-        uint64_t head_token = head ? atomic_load_explicit(
-            &tokens[head - 1], memory_order_seq_cst) : 0;
-        int nested = (head_token & TOKEN_ADMITTED) &&
-                     (unsigned)(head_token & TOKEN_GENERATION_MASK) == generation;
-        /* Exhaustion during normal nesting borrows the counted outer query.
-         * Cancellation unwinds it last; a nonlocal exit leaves its stable
-         * admitted record counted, so even a stale head remains fail closed.
-         * Fork preserves and retags that record before returning to this call. */
-        if (!index && nested)
-            return 1;
-        if (((old & STOP_BIT) && !nested) || (old & COUNT_MASK) == COUNT_MASK)
+        uint64_t previous;
+        int blocked = block_signals(&previous);
+        int entered = enter_region_once(token);
+        /* A nonlocal exit while waiting must leave no unadmitted reservation. */
+        if (entered <= 0 && *token)
         {
-            (void)sched_yield();
-            continue;
+            atomic_store_explicit(&tokens[*token - 1], 0, memory_order_seq_cst);
+            *token = 0;
         }
-        if (!atomic_compare_exchange_weak_explicit(
-                &regions, &old, old + 1, memory_order_seq_cst, memory_order_seq_cst))
-            continue;
-        if (!index)
+        if (blocked) restore_signals(&previous);
+        if (entered > 0) return;
+        if (entered < 0)
         {
-            /* A permanent reader preserves query semantics after nonlocal exits
-             * exhaust records. Later calls reuse it instead of growing count. */
-            update_control(CONTROL_GENERATION_MASK | CONTROL_POISON,
-                           ((uint64_t)generation << GENERATION_SHIFT) | CONTROL_POISON);
-            state = atomic_load_explicit(&control, memory_order_seq_cst);
-            if ((state & CONTROL_POISON) && word_generation(state) == word_generation(
-                    atomic_load_explicit(&regions, memory_order_seq_cst)))
-                return 1;
-            continue;
+            /* A peer waiting here must remain interruptible by the STOP
+             * signal and application handlers. Do not hold the raw mask. */
+            uint64_t state;
+            do {
+                (void)sched_yield();
+                state = atomic_load_explicit(&regions, memory_order_seq_cst);
+            } while ((state & STOP_BIT) || (state & COUNT_MASK) == COUNT_MASK);
         }
-        state = atomic_load_explicit(&control, memory_order_seq_cst);
-        uint64_t metadata = generation | TOKEN_USED | TOKEN_ADMITTED |
-                            ((state & INDEX_MASK) << TOKEN_PREVIOUS_SHIFT);
-        atomic_store_explicit(&tokens[index - 1], metadata, memory_order_seq_cst);
-        update_control(INDEX_MASK, index);
-        /* Child reset preserves published live records; a fork before head
-         * publication invalidates this admission and requires readmission. */
-        metadata = atomic_load_explicit(&tokens[index - 1], memory_order_seq_cst);
-        if ((unsigned)(metadata & TOKEN_GENERATION_MASK) != word_generation(
-                atomic_load_explicit(&regions, memory_order_seq_cst)))
-        {
-            update_control(INDEX_MASK, (metadata >> TOKEN_PREVIOUS_SHIFT) & INDEX_MASK);
-            atomic_fetch_and_explicit(&tokens[index - 1], ~TOKEN_ADMITTED, memory_order_seq_cst);
-            continue;
-        }
-        return 1;
     }
 }
 static void
@@ -446,14 +511,24 @@ _Static_assert(sizeof(struct statfs) == sizeof(struct statfs64),
 #define RAW_STATFS(path, buf) (errno = ENOSYS, -1)
 #define RAW_FSTATFS(fd, buf) (errno = ENOSYS, -1)
 #endif
+/* Cleanup belongs to an unwind-only outer frame, never a glibc
+ * pthread_cleanup_push record that a siglongjmp could leave on a dead stack.
+ * A nonlocal exit can conservatively abandon a reader; it cannot corrupt
+ * the application's later cancellation or modify its cancellation state. */
 static void
-cleanup_region(void *data)
+cleanup_region(unsigned *token)
 {
-    unsigned index = *(unsigned *)data;
+    unsigned index = *token;
     if (!index)
         return;
+    int saved = errno;
+    uint64_t previous;
+    int blocked = block_signals(&previous);
     leave_region(index);
     atomic_store_explicit(&tokens[index - 1], 0, memory_order_seq_cst);
+    *token = 0;
+    if (blocked) restore_signals(&previous);
+    errno = saved;
 }
 #ifdef PEAK_ATTACH_RUNTIME
 #define GUARD_WRAPPER_NAME(name) peak_attach_guard_##name
@@ -463,29 +538,24 @@ cleanup_region(void *data)
 #define GUARD_WRAPPER_SCOPE __attribute__((visibility("default")))
 #endif
 #define WRAP(name, argtype, buftype, raw)                                         \
-    GUARD_WRAPPER_SCOPE int GUARD_WRAPPER_NAME(name)(argtype arg, buftype *buf)     \
-    {                                                                             \
-        int incoming = errno;                                                     \
+    static __attribute__((noinline)) int guarded_##name(                          \
+        argtype arg, buftype *buf, unsigned *token)                               \
+    {                                                                            \
+        int incoming = errno;                                                    \
         int ready = atomic_load_explicit(&resolved, memory_order_acquire);        \
         if (!ready && atomic_load_explicit(&resolving, memory_order_relaxed))     \
-            return raw(arg, buf);                                                 \
-        int old_cancel, end_cancel;                                               \
-        (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);        \
-        if (!ready) initialize();                                                 \
-        unsigned token = reserve_token();                                        \
-        (void)enter_region(token);                                                \
-        int rc, outgoing;                                                         \
-        pthread_cleanup_push(cleanup_region, &token);                              \
-        (void)pthread_setcancelstate(old_cancel, NULL);                           \
-        errno = incoming;                                                         \
-        rc = next.name ? next.name(arg, buf) : raw(arg, buf);                     \
-        outgoing = errno;                                                         \
-        (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &end_cancel);        \
-        cleanup_region(&token);                                                    \
-        pthread_cleanup_pop(0);                                                   \
-        (void)pthread_setcancelstate(end_cancel, NULL);                           \
-        errno = outgoing;                                                         \
-        return rc;                                                                \
+            return raw(arg, buf);                                                \
+        if (!ready) initialize();                                                \
+        enter_region(token);                                                     \
+        errno = incoming;                                                        \
+        int rc = next.name ? next.name(arg, buf) : raw(arg, buf);                 \
+        cleanup_region(token);                                                   \
+        return rc;                                                               \
+    }                                                                            \
+    GUARD_WRAPPER_SCOPE int GUARD_WRAPPER_NAME(name)(argtype arg, buftype *buf)    \
+    {                                                                            \
+        unsigned token __attribute__((cleanup(cleanup_region))) = 0;            \
+        return guarded_##name(arg, buf, &token);                                 \
     }
 WRAP(statfs, const char *, struct statfs, RAW_STATFS)
 WRAP(fstatfs, int, struct statfs, RAW_FSTATFS)

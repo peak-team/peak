@@ -46,6 +46,9 @@ set(sources_peak
     filesystem_stat_guard.c
 )
 
+# The filesystem guard uses unwind-only cleanup for asynchronous cancellation.
+set_source_files_properties(filesystem_stat_guard.c PROPERTIES COMPILE_OPTIONS "-fexceptions")
+
 if(PEAK_ENABLE_OTF2)
     list(APPEND sources_peak malloc_otf2.c)
 else()

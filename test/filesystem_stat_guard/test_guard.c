@@ -2,6 +2,12 @@
 #include "internal/filesystem_stat_guard.h"
 #include <assert.h>
 #include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <pthread.h>
 #include <signal.h>
 #include <setjmp.h>
@@ -21,6 +27,8 @@ proxy_calls(void);
 extern uint64_t peak_filesystem_stat_guard_test_state(void);
 extern void peak_filesystem_stat_guard_test_child_hook(void (*)(void));
 extern void proxy_delay_writer_clock(void);
+extern void proxy_signal_on_yield(int);
+extern void proxy_on_mask(void (*)(void));
 static int child_hook_called;
 static void reset_interruption_hook(void)
 {
@@ -131,9 +139,188 @@ until_entered(void)
         usleep(100);
     assert(proxy_entered());
 }
-int
-main(void)
+/* Do not require nonlocal exits to recover abandoned profiling admissions.
+ * Require only native cancellation state and later cancellation to survive. */
+static void *jump_then_cancel(void *async)
 {
+    if (async)
+        assert(pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL) == 0);
+    struct statfs value;
+    proxy_set_mode(3);
+    if (!sigsetjmp(abandoned_query, 1)) {
+        (void)statfs("/abandoned", &value);
+        assert(0);
+    }
+    proxy_set_mode(0);
+    assert(statfs("/after-abandonment", &value) == 0);
+    int previous;
+    assert(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous) == 0);
+    assert(previous == PTHREAD_CANCEL_ENABLE);
+    assert(pthread_setcancelstate(previous, NULL) == 0);
+    atomic_store(&started, 1);
+    struct timespec delay = {.tv_sec = 10};
+    (void)nanosleep(&delay, NULL);
+    assert(0);
+}
+static _Atomic int wait_gate_reopened;
+static void *jump_during_wait(void *unused)
+{
+    (void)unused;
+    struct statfs value;
+    /* Exceed the reservation capacity on the same worker. */
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!sigsetjmp(abandoned_query, 1)) {
+            proxy_signal_on_yield(SIGUSR2);
+            (void)statfs("/waiting", &value);
+            assert(0);
+        }
+    }
+    int previous;
+    assert(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous) == 0);
+    assert(previous == PTHREAD_CANCEL_ENABLE);
+    assert(pthread_setcancelstate(previous, NULL) == 0);
+    atomic_store(&started, 1);
+    while (!atomic_load(&wait_gate_reopened))
+        sched_yield();
+    assert(statfs("/after-wait", &value) == 0);
+    return NULL;
+}
+static void check_nonlocal(const char *scenario)
+{
+    struct sigaction action = {.sa_handler = jump_handler};
+    sigemptyset(&action.sa_mask);
+    assert(sigaction(SIGUSR2, &action, NULL) == 0);
+    pthread_t worker;
+    if (!strcmp(scenario, "wait-nonlocal")) {
+        assert(peak_filesystem_stat_guard_try_stop());
+        unsigned long before = proxy_calls();
+        assert(pthread_create(&worker, NULL, jump_during_wait, NULL) == 0);
+        while (!atomic_load(&started)) usleep(100);
+        assert(proxy_calls() == before);
+        peak_filesystem_stat_guard_resume();
+        atomic_store(&wait_gate_reopened, 1);
+        assert(pthread_join(worker, NULL) == 0);
+        assert(proxy_calls() == before + 1);
+        assert(peak_filesystem_stat_guard_try_stop());
+        peak_filesystem_stat_guard_resume();
+    } else {
+        int async = !strcmp(scenario, "nonlocal-async");
+        assert(pthread_create(&worker, NULL, jump_then_cancel, async ? (void *)1 : NULL) == 0);
+        while (!atomic_load(&started)) usleep(100);
+        assert(!peak_filesystem_stat_guard_try_stop());
+        assert(pthread_cancel(worker) == 0);
+        void *joined = NULL;
+        assert(pthread_join(worker, &joined) == 0 && joined == PTHREAD_CANCELED);
+        struct statfs value;
+        assert(statfs("/after-cancel", &value) == 0);
+        assert(!peak_filesystem_stat_guard_try_stop());
+    }
+}
+static _Atomic int release_transition;
+static void hold_masked_transition(void)
+{
+    atomic_store(&started, 1);
+    while (!atomic_load(&release_transition)) sched_yield();
+}
+static void *cancel_at_admission(void *unused)
+{
+    (void)unused;
+    assert(pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL) == 0);
+    proxy_on_mask(hold_masked_transition);
+    struct statfs value;
+    assert(statfs("/cancel-at-admission", &value) == 0);
+    assert(0);
+}
+static void check_async_admission(void)
+{
+    assert(peak_filesystem_stat_guard_try_stop());
+    peak_filesystem_stat_guard_resume();
+    pthread_t worker;
+    assert(pthread_create(&worker, NULL, cancel_at_admission, NULL) == 0);
+    while (!atomic_load(&started)) usleep(100);
+    assert(pthread_cancel(worker) == 0);
+    atomic_store(&release_transition, 1);
+    void *joined = NULL;
+    assert(pthread_join(worker, &joined) == 0 && joined == PTHREAD_CANCELED);
+    assert(peak_filesystem_stat_guard_try_stop());
+    peak_filesystem_stat_guard_resume();
+}
+
+/* Exercise real kernel filters denying SIG_SETMASK altogether or requiring
+ * a nonnull oldset. Preserve caller state and native file results. */
+static void check_mask_denied(int warm, int require_readback)
+{
+    if (warm) {
+        struct statfs value;
+        assert(fstatfs(STDOUT_FILENO, &value) == 0);
+    }
+    struct sock_filter rules[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_rt_sigprocmask, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_SETMASK, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+    };
+    struct sock_filter readback_rules[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_rt_sigprocmask, 0, 7),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_SETMASK, 0, 5),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]) + 4),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+    };
+    struct sock_fprog policy = require_readback
+        ? (struct sock_fprog){sizeof(readback_rules) / sizeof(readback_rules[0]), readback_rules}
+        : (struct sock_fprog){sizeof(rules) / sizeof(rules[0]), rules};
+    assert(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+    assert(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &policy) == 0);
+    uint64_t before, after;
+    assert(syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &before, sizeof(before)) == 0);
+    assert(syscall(SYS_rt_sigprocmask, SIG_SETMASK, &before, NULL, sizeof(before)) == -1 &&
+           errno == EPERM);
+    if (require_readback) {
+        uint64_t readback;
+        assert(syscall(SYS_rt_sigprocmask, SIG_SETMASK, &before, &readback,
+                       sizeof(before)) == 0 && readback == before);
+    }
+    struct statfs value;
+    errno = EDOM;
+    assert(fstatfs(STDOUT_FILENO, &value) == 0 && errno == EDOM);
+    assert(fstatfs(-1, &value) == -1 && errno == EBADF);
+    assert(syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &after, sizeof(after)) == 0 &&
+           before == after);
+    int previous;
+    assert(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous) == 0);
+    assert(previous == PTHREAD_CANCEL_ENABLE);
+    assert(pthread_setcancelstate(previous, NULL) == 0);
+    assert(peak_filesystem_stat_guard_try_stop());
+    peak_filesystem_stat_guard_resume();
+}
+int
+main(int argc, char **argv)
+{
+    if (argc == 2) {
+        if (!strcmp(argv[1], "async-admission"))
+            check_async_admission();
+        else if (!strcmp(argv[1], "mask-denied-cold") || !strcmp(argv[1], "mask-denied-warm"))
+            check_mask_denied(!strcmp(argv[1], "mask-denied-warm"), 0);
+        else if (!strcmp(argv[1], "mask-readback-cold") || !strcmp(argv[1], "mask-readback-warm"))
+            check_mask_denied(!strcmp(argv[1], "mask-readback-warm"), 1);
+        else {
+            assert(!strcmp(argv[1], "wait-nonlocal") ||
+                   !strcmp(argv[1], "nonlocal-cancel") ||
+                   !strcmp(argv[1], "nonlocal-async"));
+            check_nonlocal(argv[1]);
+        }
+        return 0;
+    }
+    assert(argc == 1);
+
     struct sigaction action = {.sa_handler = handler};
     sigemptyset(&action.sa_mask);
     assert(sigaction(SIGUSR1, &action, NULL) == 0);

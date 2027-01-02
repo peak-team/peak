@@ -1,3 +1,5 @@
+set_source_files_properties(${PROJECT_SOURCE_DIR}/src/filesystem_stat_guard.c PROPERTIES COMPILE_OPTIONS "-fexceptions")
+
 add_executable(test_detach_controller
   test_detach_controller.c
   ${PROJECT_SOURCE_DIR}/src/detach_controller.c
