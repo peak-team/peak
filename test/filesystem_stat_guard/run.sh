@@ -15,7 +15,7 @@ esac
 "${CC:-cc}" -shared -fPIC -std=gnu11 -Wall -Wextra -Werror -O3 -fexceptions -DPEAK_FILESYSTEM_STAT_GUARD_TESTING -Dclock_gettime=peak_guard_test_clock_gettime -Dsched_yield=peak_guard_test_sched_yield -I"$root/include" "$root/src/filesystem_stat_guard.c" "${raw_syscall[@]}" -ldl -pthread -o "$build/libguard.so"
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I"$root/include" "$root/test/filesystem_stat_guard/test_guard.c" -L"$build" -lguard -lproxy -pthread -Wl,-rpath,"$build" -o "$build/test"
 timeout --kill-after=2s 15s "$build/test"
-for scenario in wait-nonlocal nonlocal-cancel nonlocal-async async-admission mask-denied-cold mask-denied-warm; do
+for scenario in wait-nonlocal nonlocal-cancel nonlocal-async async-admission mask-denied-cold mask-denied-warm mask-readback-cold mask-readback-warm; do
   timeout --kill-after=2s 5s "$build/test" "$scenario"
 done
 

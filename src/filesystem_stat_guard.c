@@ -129,8 +129,9 @@ uint64_t peak_filesystem_stat_guard_test_state(void)
 }
 #endif
 /* Use the kernel mask, including libc's private cancellation signal, not
- * the public signal policy. SIG_SETMASK is used in both directions, so a
- * filter rejecting that operation cannot change the caller's mask.
+ * the public signal policy. Both directions use SIG_SETMASK with a nonnull
+ * oldset, so operation/oldset-shape filters treat acquisition and restore
+ * alike. A more restrictive or later filter can still defeat restoration.
  * When masking is unavailable, continue without changing thread state;
  * interrupting a partially completed lease may cause conservative deferral. */
 static int
@@ -149,8 +150,9 @@ block_signals(uint64_t *previous)
 static void
 restore_signals(const uint64_t *previous)
 {
+    uint64_t discarded;
     if (peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK,
-                               (long)previous, 0, sizeof(*previous), 0, 0) != 0)
+                               (long)previous, (long)&discarded, sizeof(*previous), 0, 0) != 0)
         abort();
 }
 

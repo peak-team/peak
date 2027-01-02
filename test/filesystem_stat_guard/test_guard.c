@@ -235,9 +235,9 @@ static void check_async_admission(void)
     peak_filesystem_stat_guard_resume();
 }
 
-/* A seccomp policy rejecting raw mask restore must reject acquisition too.
- * Do not change the caller's mask, cancellation state, or syscall result. */
-static void check_mask_denied(int warm)
+/* Exercise real kernel filters denying SIG_SETMASK altogether or requiring
+ * a nonnull oldset. Preserve caller state and native file results. */
+static void check_mask_denied(int warm, int require_readback)
 {
     if (warm) {
         struct statfs value;
@@ -251,13 +251,32 @@ static void check_mask_denied(int warm)
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
     };
-    struct sock_fprog policy = {sizeof(rules) / sizeof(rules[0]), rules};
+    struct sock_filter readback_rules[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_rt_sigprocmask, 0, 7),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_SETMASK, 0, 5),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]) + 4),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+    };
+    struct sock_fprog policy = require_readback
+        ? (struct sock_fprog){sizeof(readback_rules) / sizeof(readback_rules[0]), readback_rules}
+        : (struct sock_fprog){sizeof(rules) / sizeof(rules[0]), rules};
     assert(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
     assert(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &policy) == 0);
     uint64_t before, after;
     assert(syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &before, sizeof(before)) == 0);
     assert(syscall(SYS_rt_sigprocmask, SIG_SETMASK, &before, NULL, sizeof(before)) == -1 &&
            errno == EPERM);
+    if (require_readback) {
+        uint64_t readback;
+        assert(syscall(SYS_rt_sigprocmask, SIG_SETMASK, &before, &readback,
+                       sizeof(before)) == 0 && readback == before);
+    }
     struct statfs value;
     errno = EDOM;
     assert(fstatfs(STDOUT_FILENO, &value) == 0 && errno == EDOM);
@@ -278,7 +297,9 @@ main(int argc, char **argv)
         if (!strcmp(argv[1], "async-admission"))
             check_async_admission();
         else if (!strcmp(argv[1], "mask-denied-cold") || !strcmp(argv[1], "mask-denied-warm"))
-            check_mask_denied(!strcmp(argv[1], "mask-denied-warm"));
+            check_mask_denied(!strcmp(argv[1], "mask-denied-warm"), 0);
+        else if (!strcmp(argv[1], "mask-readback-cold") || !strcmp(argv[1], "mask-readback-warm"))
+            check_mask_denied(!strcmp(argv[1], "mask-readback-warm"), 1);
         else {
             assert(!strcmp(argv[1], "wait-nonlocal") ||
                    !strcmp(argv[1], "nonlocal-cancel") ||
