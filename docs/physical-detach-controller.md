@@ -419,6 +419,11 @@ instruction is written. An unrelated SIGTRAP during the evacuation parks the
 thread again, waits for verified restoration of the temporary breakpoint and
 controller release, then forwards the original signal information and context
 to the saved application action using its mask and SA_NODEFER semantics.
+If the controller cannot perform a real no-change kernel mask write (for
+example, seccomp denies `rt_sigprocmask(SIG_SETMASK)`), optional breakpoint
+evacuation is unavailable but ordinary STOP remains supported. A per-thread or
+later restriction that defeats mask restoration after the trap handler is
+installed is fatal rather than running a user handler with an incorrect mask.
 A verified restoration can abort the current reversible evacuation; previous
 forward effects and unexpected owned-signal contamination retain the existing
 fail-closed behavior. Any timeout or failed breakpoint restore is fatal

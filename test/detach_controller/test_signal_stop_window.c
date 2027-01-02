@@ -5,6 +5,9 @@
 #include "detach_helper_protocol.h"
 
 #include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -13,7 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern gboolean peak_detach_controller_test_signal_window(
@@ -25,9 +30,10 @@ extern gboolean peak_detach_controller_test_signal_effect(
 static atomic_int tid, ready, running = 1, usr1_count, trap_count, trap_code, trap_mask_ok;
 static _Atomic uint64_t original_mask;
 static uint64_t final_mask;
-static int mode, effects;
+static int mode, effects, fatal_witness_fd = -1;
 static pthread_t peer;
-enum { NORMAL, EVACUATE, FOREIGN_TRAP, BLOCKED_TRAP, CANCEL };
+enum { NORMAL, EVACUATE, FOREIGN_TRAP, BLOCKED_TRAP, CANCEL,
+       MASK_DENIED_INITIAL, MASK_DENIED_LATE };
 
 extern const unsigned char peak_mask_spin_begin[], peak_mask_spin_end[];
 __attribute__((naked, noinline)) static void spin(atomic_int* flag __attribute__((unused)),
@@ -56,6 +62,41 @@ __attribute__((naked, noinline)) static void spin(atomic_int* flag __attribute__
 static int read_mask(uint64_t* out)
 {
     return (int)syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, out, sizeof(*out));
+}
+
+/* Deny only actual SIG_SETMASK writes on this thread; mask queries still work. */
+static gboolean deny_setmask(void)
+{
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_rt_sigprocmask, 0, 7),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_SETMASK, 0, 5),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]) + 4),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };
+    uint64_t mask;
+    return read_mask(&mask) == 0 &&
+        prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) == 0 &&
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0 &&
+        syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &mask, sizeof(mask)) == 0 &&
+        syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, sizeof(mask)) == -1 &&
+        errno == EPERM;
+}
+
+void peak_test_fatal_release(const char* reason, PeakDetachStatus status)
+{
+    if (mode == MASK_DENIED_LATE) {
+        if (strcmp(reason, "signal trap application mask restoration") != 0 ||
+            status != PEAK_DETACH_STATUS_UNSUPPORTED || atomic_load(&trap_count) != 0 ||
+            write(fatal_witness_fd, "M", 1) != 1)
+            _exit(99);
+    }
 }
 
 static void usr1_handler(int sig)
@@ -88,6 +129,8 @@ static void* worker(void* unused)
         sigaddset(&block, SIGTRAP);
     uint64_t mask;
     if (pthread_sigmask(SIG_BLOCK, &block, NULL) || read_mask(&mask))
+        abort();
+    if (mode == MASK_DENIED_LATE && !deny_setmask())
         abort();
     atomic_store(&original_mask, mask);
     atomic_store_explicit(&tid, (int)syscall(SYS_gettid), memory_order_release);
@@ -165,12 +208,12 @@ static gboolean run_parked(const PeakDetachHelperThreadSnapshot* snapshots,
     if (syscall(SYS_tgkill, getpid(), t, SIGUSR1) != 0 || blocked != 1 ||
         status_bit(t, "SigPnd:", SIGUSR1) != 1 || atomic_load(&usr1_count) != 0)
         return FALSE;
-    if (mode == NORMAL)
+    if (mode == NORMAL || mode == MASK_DENIED_INITIAL)
         return TRUE;
 
     unsigned char before[4];
     memcpy(before, peak_mask_spin_end, sizeof(before));
-    if (mode == FOREIGN_TRAP &&
+    if ((mode == FOREIGN_TRAP || mode == MASK_DENIED_LATE) &&
         (syscall(SYS_tgkill, getpid(), t, SIGTRAP) != 0 ||
          status_bit(t, "SigPnd:", SIGTRAP) != 1))
         return FALSE;
@@ -195,7 +238,28 @@ int main(int argc, char** argv)
     else if (strcmp(argv[1], "foreign-trap") == 0) mode = FOREIGN_TRAP;
     else if (strcmp(argv[1], "blocked-trap") == 0) mode = BLOCKED_TRAP;
     else if (strcmp(argv[1], "cancel") == 0) mode = CANCEL;
+    else if (strcmp(argv[1], "mask-denied-initial") == 0) mode = MASK_DENIED_INITIAL;
+    else if (strcmp(argv[1], "mask-denied-late") == 0) mode = MASK_DENIED_LATE;
     else return EXIT_FAILURE;
+    if (mode == MASK_DENIED_LATE) {
+        int witness[2];
+        if (pipe(witness)) return EXIT_FAILURE;
+        pid_t child = fork();
+        if (child < 0) return EXIT_FAILURE;
+        if (child > 0) {
+            close(witness[1]);
+            int status;
+            char marker;
+            if (waitpid(child, &status, 0) != child) return EXIT_FAILURE;
+            gboolean expected = read(witness[0], &marker, 1) == 1 && marker == 'M';
+            close(witness[0]);
+            printf("STOP late mask denial: status=%d correct_reason=%d\n", status, expected);
+            return expected && WIFEXITED(status) && WEXITSTATUS(status) == 128 ?
+                EXIT_SUCCESS : EXIT_FAILURE;
+        }
+        close(witness[0]);
+        fatal_witness_fd = witness[1];
+    }
     struct sigaction action = {0};
     sigemptyset(&action.sa_mask);
     action.sa_handler = usr1_handler;
@@ -206,11 +270,20 @@ int main(int argc, char** argv)
     if (sigaction(SIGTRAP, &action, NULL)) return EXIT_FAILURE;
     peak_detach_controller_configure_mpi_process(FALSE);
     peak_detach_controller_note_thread_creation_gate_installed(TRUE);
-    if (peak_detach_controller_test_signal_backend_signum() <= 0)
+    if (mode != MASK_DENIED_INITIAL && peak_detach_controller_test_signal_backend_signum() <= 0)
         return EXIT_FAILURE;
     if (pthread_create(&peer, NULL, worker, NULL)) return EXIT_FAILURE;
     while (!atomic_load_explicit(&ready, memory_order_acquire))
         sched_yield();
+    if (mode == MASK_DENIED_INITIAL) {
+        /* Existing peer: do not create threads under a filter denying libc's
+         * own mask restoration. The ordinary STOP backend must still work,
+         * and SIGTRAP's native action must not have been replaced. */
+        struct sigaction actual;
+        if (!deny_setmask() || peak_detach_controller_test_signal_backend_signum() <= 0 ||
+            sigaction(SIGTRAP, NULL, &actual) || actual.sa_sigaction != trap_handler)
+            return EXIT_FAILURE;
+    }
     /* The assembly publishes readiness from within the known spin range. */
     gboolean ok = peak_detach_controller_test_signal_window(run_parked, NULL);
     atomic_store(&running, 0);
