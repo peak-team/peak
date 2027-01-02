@@ -76,3 +76,16 @@ from 52 to 932. The latter is a positive control for this fixture only.
 It still fails the separate ambiguous-target regression, and physical
 detach attribution on Arm64 awaits a corrected library. Local signal-backend
 runs did not produce a complete detach/reattach interval.
+
+
+Set `PEAK_TEST_LATE_LOAD=1` to exercise a module first loaded from application
+code. The same test then requires resolver/controller publication before
+physical detach can occur.
+
+The range-based candidate passed all six fixed x86-64 selector cases,
+including same-name exclusion and ambiguous overload rejection. The helper
+backend reported 91 nested allocation/free pairs inside the physical detach
+interval, with the CPU count increasing from 50 to 904 after reattach. Late loading reported 92 pairs and 50 to 903
+CPU calls.
+Candidates without a reported symbol size supply no range. Arm64 validation
+requires a candidate built and run on Vista.

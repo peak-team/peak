@@ -14,7 +14,11 @@ cxx=${CXX:-c++}
 "$cxx" -g -O0 -shared -fPIC "$source_dir/alloc.cpp" -o libselected.so
 "$cxx" -g -O0 "$source_dir/detach_probe.cpp" -ldl -pthread -o probe
 selector="$run/libselected.so!_ZN13selector_test6targetEm"
-timeout 25 env LD_PRELOAD="$agent:$run/libselected.so" PEAK_TARGET="$selector" \
+preload="$agent:$run/libselected.so"
+if [[ "${PEAK_TEST_LATE_LOAD:-0}" == 1 ]]; then
+    preload="$agent"
+fi
+timeout 25 env LD_PRELOAD="$preload" PEAK_TARGET="$selector" \
     PEAK_MEMORY_PROFILE=1 PEAK_MEMORY_TRACK_ALL=0 PEAK_MEMLOG_PATH="$run/memlog" \
     PEAK_DETACH_TRACE_PATH="$run/transitions.csv" PEAK_DETACH_BACKEND="${PEAK_DETACH_BACKEND:-helper}" \
     PEAK_ENABLE_REATTACH=1 PEAK_ENABLE_PER_TARGET_HEARTBEAT=1 \

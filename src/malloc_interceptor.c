@@ -7,6 +7,7 @@
 #endif
 #include "internal/gum_module_mutation.h"
 #include "internal/gum_peak_compat.h"
+#include "internal/target_resolver.h"
 #include "internal/general_listener/output_identity.h"
 #include "internal/general_listener/report_snapshot.h"
 #include "logging.h"
@@ -94,6 +95,16 @@ static PeakAccountingShard accounting_shards[PEAK_ACCOUNTING_SHARD_COUNT];
 static PeakTrackingRadixNode tracking_root;
 static _Atomic int         tracking_tables_active = 0;
 static GumMetalHashTable*  memory_caller_target_table = NULL;
+typedef struct {
+    GumAddress start;
+    gsize size;
+    GumModule* module;
+} PeakMemoryTargetRange;
+
+static GArray* memory_target_ranges;
+static gboolean memory_has_legacy_targets;
+extern gboolean peak_memory_profile;
+
 static _Atomic int         cleanup_in_progress = 0;
 static PeakHookActivityShard hook_activity_shards[PEAK_HOOK_ACTIVITY_SHARD_COUNT];
 static _Atomic gulong      max_memory = 0;
@@ -357,6 +368,86 @@ peak_arm_collect_frame(struct _Unwind_Context *context, void *user_data)
 }
 #endif
 
+static void
+memory_target_range_clear(gpointer entry)
+{
+    PeakMemoryTargetRange* range = entry;
+    g_object_unref(range->module);
+}
+
+void
+peak_memory_register_target_range(const char* selector, gpointer address,
+                                  gsize size, const char* module_path)
+{
+    if (!peak_memory_profile || peak_memory_track_all || size == 0) {
+        return;
+    }
+
+    /* Registration may allocate after the interceptor has been installed. */
+    in_backtrace++;
+    g_autofree gchar* requested_module = NULL;
+    if (peak_target_resolver_dup_selector_module(selector, &requested_module) &&
+        requested_module != NULL) {
+        g_autoptr(GumModule) module =
+            gum_process_find_module_by_address(GUM_ADDRESS(address));
+        if (module != NULL &&
+            peak_target_resolver_module_matches(module_path,
+                                                gum_module_get_path(module))) {
+            pthread_mutex_lock(&caller_mutex);
+            if (memory_target_ranges == NULL) {
+                memory_target_ranges = g_array_new(FALSE, FALSE,
+                                                  sizeof(PeakMemoryTargetRange));
+                g_array_set_clear_func(memory_target_ranges, memory_target_range_clear);
+            }
+            PeakMemoryTargetRange range = {
+                GUM_ADDRESS(address), size, g_steal_pointer(&module)
+            };
+            g_array_append_val(memory_target_ranges, range);
+            pthread_mutex_unlock(&caller_mutex);
+        }
+    }
+    in_backtrace--;
+}
+
+static gboolean
+memory_target_range_matches(const GumReturnAddressArray* frames)
+{
+    GumModule* expected[G_N_ELEMENTS(frames->items)] = {0};
+
+    pthread_mutex_lock(&caller_mutex);
+    if (memory_target_ranges == NULL) {
+        pthread_mutex_unlock(&caller_mutex);
+        return FALSE;
+    }
+    for (guint i = 0; i < frames->len; ++i) {
+        GumAddress pc = GUM_ADDRESS(frames->items[i]);
+        if (pc == 0)
+            continue;
+        --pc; /* Unwind frames contain the return address after the call. */
+        for (guint j = memory_target_ranges->len; j != 0; --j) {
+            const PeakMemoryTargetRange* range =
+                &g_array_index(memory_target_ranges, PeakMemoryTargetRange, j - 1);
+            if (pc >= range->start && pc - range->start < range->size) {
+                expected[i] = range->module;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&caller_mutex);
+
+    /* Range references live until allocator tracking quiesces. Check current
+     * module ownership outside caller_mutex to avoid loader lock inversion. */
+    for (guint i = 0; i < frames->len; ++i) {
+        if (expected[i] == NULL)
+            continue;
+        g_autoptr(GumModule) current = gum_process_find_module_by_address(
+            GUM_ADDRESS(frames->items[i]) - 1);
+        if (current == expected[i])
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static int peak_log_backtrace_malloc() {
 #if defined(__linux__) && defined(__aarch64__)
     /* FDE registration may allocate while libgcc holds its unwind tree. */
@@ -378,7 +469,11 @@ static int peak_log_backtrace_malloc() {
     GumReturnAddressArray retaddrs;
     gum_backtracer_generate(backtracer, cpu_context, &retaddrs);
 #endif
-    for (guint i = 0; i != retaddrs.len; i++) {
+    if (memory_target_range_matches(&retaddrs)) {
+        in_backtrace--;
+        return 1;
+    }
+    for (guint i = 0; memory_has_legacy_targets && i != retaddrs.len; i++) {
         g_autofree gchar *symbol_name = gum_symbol_name_from_address(retaddrs.items[i]);
         if (!symbol_name || !*symbol_name) continue;
         removeTrailingOffset(symbol_name);
@@ -1507,6 +1602,7 @@ static void
 malloc_interceptor_release_tracking_tables(void)
 {
     tracking_tables_release();
+    g_clear_pointer(&memory_target_ranges, g_array_unref);
     if (memory_caller_target_table != NULL) {
         gum_metal_hash_table_unref(memory_caller_target_table);
         memory_caller_target_table = NULL;
@@ -1533,6 +1629,13 @@ init_table(void)
 
     pthread_mutex_lock(&caller_mutex);
     for (size_t i = 0; i < peak_hook_address_count; i++) {
+        g_autofree gchar* module = NULL;
+        if (peak_target_resolver_dup_selector_module(peak_hook_strings[i],
+                                                     &module) &&
+            module != NULL) {
+            continue;
+        }
+        memory_has_legacy_targets = TRUE;
         gum_metal_hash_table_insert(new_caller_table,
                                     peak_hook_strings[i],
                                     peak_hook_strings[i]);
@@ -1897,6 +2000,7 @@ malloc_interceptor_attach(void)
     pthread_once(&malloc_tid_cache_once, malloc_tid_cache_initialize);
     atomic_store_explicit(&cleanup_in_progress, 0, memory_order_release);
     if (!init_table()) {
+        g_clear_pointer(&memory_target_ranges, g_array_unref);
         return PEAK_MALLOC_ATTACH_PREPARE_FAILED;
     }
     peak_memlog_open();
@@ -2057,13 +2161,7 @@ malloc_interceptor_detach(void)
         return;
     }
 
-    tracking_tables_release();
-    pthread_mutex_lock(&caller_mutex);
-    if (memory_caller_target_table != NULL) {
-        gum_metal_hash_table_unref(memory_caller_target_table);
-        memory_caller_target_table = NULL;
-    }
-    pthread_mutex_unlock(&caller_mutex);
+    malloc_interceptor_release_tracking_tables();
 
     g_object_unref(malloc_interceptor);
     malloc_interceptor = NULL;
