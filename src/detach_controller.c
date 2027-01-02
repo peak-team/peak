@@ -161,6 +161,10 @@ typedef struct {
     _Atomic int rewrite_status;
     _Atomic int evacuate_epoch;
     _Atomic int evacuate_started_epoch;
+    /* Only the stopped thread writes/consumes this original kernel mask across
+     * the STOP sigreturn and temporary-breakpoint delivery. */
+    uint64_t pre_evacuation_mask;
+    _Atomic int evacuation_trap_blocked;
     _Atomic int evacuated_epoch;
     _Atomic int evacuate_status;
     _Atomic int tid;
@@ -1974,6 +1978,7 @@ peak_detach_controller_signal_atomics_supported(void)
            atomic_is_lock_free(&signal_slots[0].rewrite_status) &&
            atomic_is_lock_free(&signal_slots[0].evacuate_epoch) &&
            atomic_is_lock_free(&signal_slots[0].evacuate_started_epoch) &&
+           atomic_is_lock_free(&signal_slots[0].evacuation_trap_blocked) &&
            atomic_is_lock_free(&signal_slots[0].evacuated_epoch) &&
            atomic_is_lock_free(&signal_slots[0].evacuate_status) &&
            atomic_is_lock_free(&signal_slots[0].tid) &&
@@ -2431,6 +2436,8 @@ peak_detach_controller_signal_alloc_slot(pid_t tid, int epoch)
         atomic_store_explicit(&slot->rewrite_status, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->evacuate_epoch, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->evacuate_started_epoch, 0, memory_order_relaxed);
+        slot->pre_evacuation_mask = 0;
+        atomic_store_explicit(&slot->evacuation_trap_blocked, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->evacuated_epoch, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->evacuate_status, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->pc, 0, memory_order_relaxed);
@@ -2633,6 +2640,17 @@ peak_detach_controller_signal_wait_for_release(PeakDetachSignalSlot* slot,
         }
         if (allow_evacuation &&
             atomic_load_explicit(&slot->evacuate_epoch, memory_order_acquire) == epoch) {
+            ucontext_t* uc = context;
+            /* Linux's sigreturn frame contains an 8-byte kernel mask, not
+             * glibc's 128-byte sigset_t (which can overlap siginfo). */
+            _Static_assert((NSIG - 1) / 8 == sizeof(uint64_t),
+                           "signal evacuation requires a 64-bit kernel mask");
+            memcpy(&slot->pre_evacuation_mask, &uc->uc_sigmask,
+                   sizeof(slot->pre_evacuation_mask));
+            /* Execute only the interrupted suffix while every asynchronous
+             * application signal remains blocked except the temporary trap. */
+            const uint64_t mask = UINT64_MAX & ~(UINT64_C(1) << (SIGTRAP - 1));
+            memcpy(&uc->uc_sigmask, &mask, sizeof(mask));
             atomic_store_explicit(&slot->evacuate_started_epoch,
                                   epoch,
                                   memory_order_release);
@@ -3061,6 +3079,11 @@ peak_detach_controller_signal_handler(int signo, siginfo_t* info, void* context)
     }
 
     uintptr_t pc = 0;
+    uint64_t saved_mask;
+    memcpy(&saved_mask, &((ucontext_t*)context)->uc_sigmask, sizeof(saved_mask));
+    atomic_store_explicit(&slot->evacuation_trap_blocked,
+        (saved_mask & (UINT64_C(1) << (SIGTRAP - 1))) != 0,
+        memory_order_relaxed);
     if (peak_detach_controller_signal_get_pc(context, &pc)) {
         atomic_store_explicit(&slot->pc, pc, memory_order_relaxed);
     } else {
@@ -3081,16 +3104,6 @@ peak_detach_controller_forward_unhandled_trap(int signo,
                                              siginfo_t* info,
                                              void* context)
 {
-    if ((previous_trap_action.sa_flags & SA_SIGINFO) != 0 &&
-        previous_trap_action.sa_sigaction != NULL) {
-        previous_trap_action.sa_sigaction(signo, info, context);
-        return;
-    }
-
-    if (previous_trap_action.sa_handler == SIG_IGN) {
-        return;
-    }
-
     if (previous_trap_action.sa_handler == SIG_DFL ||
         previous_trap_action.sa_handler == NULL) {
         (void)sigaction(SIGTRAP, &previous_trap_action, NULL);
@@ -3106,7 +3119,25 @@ peak_detach_controller_forward_unhandled_trap(int signo,
         return;
     }
 
-    previous_trap_action.sa_handler(signo);
+    /* Our trampoline's kernel action masks all signals. Before invoking an
+     * application handler, reproduce the native action's signal mask, including
+     * SA_NODEFER. The interrupted mask in ucontext remains unchanged. */
+    uint64_t mask, action_mask, discarded;
+    memcpy(&mask, &((ucontext_t*)context)->uc_sigmask, sizeof(mask));
+    memcpy(&action_mask, &previous_trap_action.sa_mask, sizeof(action_mask));
+    mask |= action_mask;
+    if ((previous_trap_action.sa_flags & SA_NODEFER) == 0)
+        mask |= UINT64_C(1) << (SIGTRAP - 1);
+    if (peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK,
+                              (long)(uintptr_t)&mask, (long)(uintptr_t)&discarded,
+                              sizeof(mask), 0, 0) != 0)
+        peak_detach_controller_mark_helper_fatal(
+            "signal trap application mask restoration", PEAK_DETACH_STATUS_UNSUPPORTED);
+
+    if ((previous_trap_action.sa_flags & SA_SIGINFO) != 0)
+        previous_trap_action.sa_sigaction(signo, info, context);
+    else
+        previous_trap_action.sa_handler(signo);
 }
 
 static void
@@ -3140,18 +3171,27 @@ peak_detach_controller_signal_trap_handler(int signo, siginfo_t* info, void* con
     uintptr_t pc = 0;
     uintptr_t breakpoint_pc =
         atomic_load_explicit(&slot->evacuate_breakpoint_pc, memory_order_acquire);
-    if (!peak_detach_controller_signal_get_pc(context, &pc) ||
+    if (info == NULL || (info->si_code != TRAP_BRKPT && info->si_code != SI_KERNEL) ||
+        !peak_detach_controller_signal_get_pc(context, &pc) ||
         !peak_detach_controller_signal_breakpoint_pc_matches(pc, breakpoint_pc) ||
         !peak_detach_controller_signal_set_pc(context, breakpoint_pc)) {
         atomic_store_explicit(&slot->evacuate_status, -1, memory_order_release);
+        /* Wait until the controller restores the temporary instruction and
+         * releases the transaction before forwarding the unrelated trap. */
+        memcpy(&((ucontext_t*)context)->uc_sigmask, &slot->pre_evacuation_mask,
+               sizeof(slot->pre_evacuation_mask));
+        (void)peak_detach_controller_signal_wait_for_release(slot, epoch, context, FALSE);
         peak_detach_controller_signal_slot_unpin(slot);
         errno = saved_errno;
+        peak_detach_controller_forward_unhandled_trap(signo, info, context);
         return;
     }
 
     atomic_store_explicit(&slot->pc, breakpoint_pc, memory_order_release);
     atomic_store_explicit(&slot->evacuate_status, 1, memory_order_release);
     atomic_store_explicit(&slot->evacuated_epoch, epoch, memory_order_release);
+    memcpy(&((ucontext_t*)context)->uc_sigmask, &slot->pre_evacuation_mask,
+           sizeof(slot->pre_evacuation_mask));
     (void)peak_detach_controller_signal_wait_for_release(slot,
                                                          epoch,
                                                          context,
@@ -3195,8 +3235,9 @@ peak_detach_controller_install_signal_backend_handler(int candidate)
 {
     struct sigaction action;
     memset(&action, 0, sizeof(action));
-    sigemptyset(&action.sa_mask);
-    sigaddset(&action.sa_mask, candidate);
+    /* A published arrived slot must stay parked. Include libc's hidden
+     * cancellation signals as well as ordinary application handlers. */
+    memset(&action.sa_mask, 0xff, sizeof(action.sa_mask));
     action.sa_sigaction = peak_detach_controller_signal_handler;
     action.sa_flags = SA_SIGINFO | SA_RESTART;
     peak_signal_policy_enter_internal();
@@ -3212,6 +3253,7 @@ peak_detach_controller_install_signal_backend_handler(int candidate)
 static gboolean
 peak_detach_controller_install_signal_trap_handler(int candidate)
 {
+    (void)candidate;
     signal_breakpoint_supported = FALSE;
     /* A signal migration may refresh the trap mask, but the application
      * can replace our SIGTRAP handler between mutation transactions. */
@@ -3220,22 +3262,33 @@ peak_detach_controller_install_signal_trap_handler(int candidate)
         return FALSE;
     }
     if (!signal_trap_handler_installed) {
+        /* Probe the same kernel operation and argument shape used to restore
+         * the application handler's execution mask. */
+        uint64_t mask, discarded;
+        if (peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK, 0,
+                                   (long)(uintptr_t)&mask, sizeof(mask), 0, 0) != 0 ||
+            peak_exec_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK,
+                                   (long)(uintptr_t)&mask, (long)(uintptr_t)&discarded,
+                                   sizeof(mask), 0, 0) != 0)
+            return FALSE;
         memset(&previous_trap_action, 0, sizeof(previous_trap_action));
         peak_signal_policy_enter_internal();
         int trap_query_rc = sigaction(SIGTRAP, NULL, &previous_trap_action);
         peak_signal_policy_leave_internal();
-        if (trap_query_rc != 0) {
+        /* The kernel must reset one-shot actions on delivery. Catching an
+         * ignored signal would also make it capable of interrupting a syscall.
+         * Keep ordinary STOP available with either native disposition. */
+        if (trap_query_rc != 0 || previous_trap_action.sa_handler == SIG_IGN ||
+            (previous_trap_action.sa_flags & SA_RESETHAND) != 0)
             return FALSE;
-        }
     }
 
     struct sigaction trap_action;
     memset(&trap_action, 0, sizeof(trap_action));
-    sigemptyset(&trap_action.sa_mask);
-    sigaddset(&trap_action.sa_mask, SIGTRAP);
-    sigaddset(&trap_action.sa_mask, candidate);
+    memset(&trap_action.sa_mask, 0xff, sizeof(trap_action.sa_mask));
     trap_action.sa_sigaction = peak_detach_controller_signal_trap_handler;
-    trap_action.sa_flags = SA_SIGINFO | SA_RESTART;
+    trap_action.sa_flags = SA_SIGINFO |
+        (previous_trap_action.sa_flags & (SA_ONSTACK | SA_RESTART));
     peak_signal_policy_enter_internal();
     int trap_install_rc = sigaction(SIGTRAP, &trap_action, NULL);
     peak_signal_policy_leave_internal();
@@ -3990,6 +4043,30 @@ peak_detach_controller_signal_stop_threads(PeakDetachHelperThreadSnapshot* snaps
     return ok;
 }
 
+#ifdef PEAK_ENABLE_TEST_HOOKS
+/* Exercise the real STOP/release protocol without installing an unrelated Gum
+ * hook. The fixture creates all peers before this transaction. */
+gboolean
+peak_detach_controller_test_signal_window(
+    gboolean (*body)(const PeakDetachHelperThreadSnapshot*, uint32_t, void*),
+    void* data)
+{
+    PeakDetachHelperThreadSnapshot snapshots[PEAK_DETACH_HELPER_MAX_THREADS];
+    uint32_t count = 0;
+    PeakDetachStatus status = PEAK_DETACH_STATUS_ERROR;
+    peak_detach_controller_lock_mutation_guard();
+    peak_detach_controller_begin_thread_creation_gate();
+    gboolean ok = peak_detach_controller_signal_stop_threads(snapshots, &count, &status);
+    if (ok) {
+        ok = body(snapshots, count, data);
+        peak_detach_controller_signal_release_or_fatal("test signal window release");
+    }
+    peak_detach_controller_end_thread_creation_gate();
+    peak_detach_controller_unlock_mutation_guard();
+    return ok;
+}
+#endif
+
 static int
 peak_detach_controller_signal_write_with_mprotect(uint64_t address,
                                                    const uint8_t* bytes,
@@ -4156,8 +4233,18 @@ peak_detach_controller_signal_temp_breakpoint_out_of_range(
         return TRUE;
     }
 
+    /* Never unblock an originally masked SIGTRAP to run the suffix. An
+     * already-pending application trap could otherwise be selected first. */
+    if (atomic_load_explicit(&slot->evacuation_trap_blocked, memory_order_acquire)) {
+        peak_detach_controller_note_failure_detail(
+            "signal-evac-trap-blocked", (long)instruction->tid, pc, instruction->size);
+        if (status_out != NULL)
+            *status_out = PEAK_DETACH_STATUS_CLASSIFY_FAILED;
+        return FALSE;
+    }
     if (!peak_detach_controller_signal_check_contamination(status_out))
         return FALSE;
+    const gboolean previous_effect = signal_forward_effect_started;
     peak_detach_controller_signal_begin_forward_effect();
     (void)peak_detach_controller_signal_check_contamination(status_out);
     memcpy(original, (void*)breakpoint_pc, trap_size);
@@ -4203,6 +4290,11 @@ peak_detach_controller_signal_temp_breakpoint_out_of_range(
                 }
                 return FALSE;
             }
+            /* An unrelated trap is parked, and the original instruction has
+             * been restored and verified. Only this reversible effect can
+             * be cleared; preserve earlier effects and contamination policy. */
+            (void)peak_detach_controller_signal_check_contamination(status_out);
+            signal_forward_effect_started = previous_effect;
             if (status_out != NULL) {
                 *status_out = PEAK_DETACH_STATUS_ERROR;
             }
@@ -5210,6 +5302,20 @@ peak_detach_controller_classify_stopped_threads(
 
                     if (pc == function_address) {
                         break;
+                    }
+                    if (backend == PEAK_DETACH_HOLD_BACKEND_SIGNAL) {
+                        int epoch = atomic_load_explicit(&signal_hold_epoch, memory_order_acquire);
+                        PeakDetachSignalSlot* slot = peak_detach_controller_signal_find_slot(
+                            (pid_t)thread_snapshot->tid, epoch);
+                        if (slot == NULL || atomic_load_explicit(
+                                &slot->evacuation_trap_blocked, memory_order_acquire)) {
+                            peak_detach_controller_note_failure_detail(
+                                "signal-evac-trap-blocked", (long)thread_snapshot->tid,
+                                (uintptr_t)pc, (uintptr_t)prologue_len);
+                            if (status_out != NULL)
+                                *status_out = PEAK_DETACH_STATUS_CLASSIFY_FAILED;
+                            return FALSE;
+                        }
                     }
                     if ((backend == PEAK_DETACH_HOLD_BACKEND_HELPER ||
                          (backend == PEAK_DETACH_HOLD_BACKEND_SIGNAL &&

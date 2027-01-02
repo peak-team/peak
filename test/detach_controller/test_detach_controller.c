@@ -4064,6 +4064,8 @@ static int supported_done_pipe[2] = {-1, -1};
 static pthread_t supported_thread;
 static atomic_int supported_tid;
 static atomic_int supported_running;
+static atomic_int supported_resume_request;
+static atomic_int supported_resume_ack;
 static atomic_int supported_returned;
 static atomic_int supported_callbacks;
 static atomic_int supported_release_started;
@@ -4272,6 +4274,9 @@ supported_worker(void* unused)
     while (atomic_load(&supported_running)) {
         /* This is application code reached only after H_P and the subsequently
          * delivered real PEAK handler have returned. */
+        atomic_store_explicit(&supported_resume_ack,
+            atomic_load_explicit(&supported_resume_request, memory_order_acquire),
+            memory_order_release);
         if (atomic_load(&supported_release_started))
             atomic_store(&supported_returned, 1);
         if (atomic_load(&supported_replay_enabled) &&
@@ -4326,10 +4331,21 @@ supported_check_physical_cycle(PeakDetachRequest* request, int batch,
                    prepared && status == PEAK_DETACH_STATUS_SAFE && physical &&
                    (!batch || (count == 1 && result.prepared && result.uses_physical_patch)));
         /* Always release held workers before callbacks or ordinary cleanup. */
-        if (prepared)
+        if (prepared) {
+            /* Ask while the worker is held. Its ordinary loop can acknowledge
+             * only after sigreturn has restored the application mask. */
+            int resume = atomic_fetch_add_explicit(&supported_resume_request, 1,
+                                                   memory_order_release) + 1;
             check_true("supported recovery physical finish",
                        batch ? peak_detach_controller_finish_hook_mutation_batch(&status)
                              : peak_detach_controller_finish_hook_mutation(request, &status));
+            const double deadline = supported_now() + 2.0;
+            while (atomic_load_explicit(&supported_resume_ack, memory_order_acquire) != resume &&
+                   supported_now() < deadline)
+                sched_yield();
+            check_true("supported peer resumes ordinary code after physical finish",
+                       atomic_load_explicit(&supported_resume_ack, memory_order_acquire) == resume);
+        }
         memcpy(after_bytes, (void*)strict_helper_target, length);
         int calls_before = atomic_load(&supported_callbacks);
         strict_helper_target();
