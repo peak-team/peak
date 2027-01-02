@@ -13,14 +13,16 @@ trap cleanup EXIT
 cc=${CC:-cc}
 processor=${PEAK_GUARD_SYSTEM_PROCESSOR:-$(uname -m)}
 sources=("$root/test/filesystem_stat_guard/test_review.c")
+raw_syscall=()
 case "$processor" in
   aarch64|arm64|ARM64)
-    sources+=("$root/cmake/peak-gum/peak_aarch64_raw_syscall.S")
+    raw_syscall+=("$root/cmake/peak-gum/peak_aarch64_raw_syscall.S")
+    sources+=("${raw_syscall[@]}")
     ;;
 esac
 "$cc" -c -O1 -ffunction-sections -fdata-sections -DPEAK_ENABLE_TEST_HOOKS=1 -DPEAK_HAVE_GUM_PEAK_PC_API=1 -I"$root/include" -I"$PEAK_GUARD_GUM_INCLUDE" "$root/src/detach_controller.c" -o "$build/controller.o"
 "$cc" -c -O1 -fexceptions -ffunction-sections -fdata-sections -I"$root/include" "$root/src/signal_policy.c" -o "$build/signal.o"
-"$cc" -shared -fPIC -std=gnu11 -Wall -Wextra -Werror -DPEAK_FILESYSTEM_STAT_GUARD_TESTING -I"$root/include" "$root/src/filesystem_stat_guard.c" -ldl -pthread -o "$build/libguard.so"
+"$cc" -shared -fPIC -std=gnu11 -Wall -Wextra -Werror -fexceptions -DPEAK_FILESYSTEM_STAT_GUARD_TESTING -I"$root/include" "$root/src/filesystem_stat_guard.c" "${raw_syscall[@]}" -ldl -pthread -o "$build/libguard.so"
 "$cc" -shared -fPIC -std=gnu11 -Wall -Wextra -Werror "$root/test/filesystem_stat_guard/proxy.c" -o "$build/libproxy.so"
 # Only process-policy decisions are supplied by this standalone harness. The
 # mutex, controller scopes, atfork callbacks and signal policy are production.
