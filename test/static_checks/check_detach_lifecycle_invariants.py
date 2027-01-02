@@ -1077,23 +1077,22 @@ def check_fast_listener_unwind_abi(repo_root):
             "peak_gum_cached_invocation_stack" in overlay and
             "gum_interceptor_peak_invocation_stack_entry_matches" in overlay and
             re.search(
-                r"#if defined\(__x86_64__\)\s*"
-                r"peak_gum_invocation_stack_reap_unwound\(function_ctx->interceptor, caller_ret_addr\);\s*"
-                r"#else\s*\(void\)peak_gum_invocation_stack\(function_ctx->interceptor\);",
-                overlay,
-            ) is not None and
-            re.search(
-                r"#if !defined\(__x86_64__\)\s*"
-                r"peak_gum_invocation_stack_reap_unwound\(function_ctx->interceptor, stack_address\);\s*"
-                r"#endif",
+                r"#if defined\(__aarch64__\)\s*"
+                r"gpointer \*peak_stack_slot = \(gpointer \*\)\(uintptr_t\)cpu_context->sp;\s*"
+                r"#else\s*"
+                r"gpointer \*peak_stack_slot = caller_ret_addr;\s*"
+                r"#endif\s*"
+                r"peak_uw_reap\(function_ctx->interceptor, peak_stack_slot, caller_ret_addr\);\s*"
+                r"peak_gum_invocation_stack_reap_unwound\(function_ctx->interceptor,\s*"
+                r"peak_stack_slot\);",
                 overlay,
             ) is not None and
             "gum_stack_depth = peak_gum_invocation_stack_depth(function_ctx->interceptor)"
             in overlay and
             "peak_gum_invocation_stack_reap_to_depth(function_ctx->interceptor, gum_stack_depth)"
             in overlay,
-            "direct dispatch must synchronize Gum's stack once per x86 entry, "
-            "retain the architecture-specific snapshot, and restore its depth")
+            "direct dispatch must reap unwound Gum entries using the architecture-specific "
+            "stack snapshot and restore the captured depth")
     prepare = extract_function(unwind_frames, "peak_uw_prepare")
     reap = extract_function(unwind_frames, "peak_uw_reap")
     require(prepare.find("if (!peak_uw_thread || !peak_uw_thread->free)") != -1 and

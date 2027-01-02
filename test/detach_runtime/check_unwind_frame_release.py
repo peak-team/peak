@@ -47,6 +47,11 @@ for name,s in models.items():
 typedef void* gpointer;typedef unsigned guint;typedef int gboolean;typedef int gint;typedef uint64_t guint64;typedef uint8_t guint8;typedef size_t gsize;
 typedef struct {int trampoline_usage_counter;void* on_leave_trampoline;void* function_address;} PeakGumFunctionContext17;
 typedef struct {} PeakGumInterceptorThreadContext17;
+#if defined(__aarch64__)
+#define PEAK_UW_RETURN_OFFSET 4
+#else
+#define PEAK_UW_RETURN_OFFSET 1
+#endif
 #define g_atomic_int_inc(p) __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST)
 #define g_atomic_int_dec_and_test(p) (__atomic_sub_fetch(p,1,__ATOMIC_SEQ_CST)==0)
 '''+structs+'''
@@ -61,7 +66,7 @@ static void handler(int sig) {
  (void)sig;
  if (!sigsetjmp(jump,1)) {
    PeakUwFrame* f=owner.free;owner.free=f->free_next;
-   peak_uw_enter(f,&context,&slot,NULL,1,0);
+   peak_uw_enter(f,&context,&slot,&slot,NULL,1,0);
    if (nonlocal) siglongjmp(jump,1);
    peak_uw_release(&owner.active);
  }
@@ -70,7 +75,7 @@ static void boundary_hook(void) {if(!nested){nested=1;raise(SIGUSR1);}}
 int main(int argc,char**argv) {
  (void)argv;nonlocal=argc>1;peak_uw_thread=&owner;frame.pc=pc;
  struct sigaction sa={};sa.sa_handler=handler;sigemptyset(&sa.sa_mask);sigaction(SIGUSR1,&sa,NULL);
- peak_uw_enter(&frame,&context,&slot,NULL,1,0);owner.cfi_cache=(void*)1;
+ peak_uw_enter(&frame,&context,&slot,&slot,NULL,1,0);owner.cfi_cache=(void*)1;
  peak_uw_release(&owner.active);
  unsigned count='''+count+''';
  unsigned expected=nonlocal?1:0;
