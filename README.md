@@ -614,6 +614,19 @@ semantics, module lifetime, and supported boundaries.
 | `PEAK_MEMORY_WRITER_DRAIN_TIMEOUT_MS` | Maximum wait for admitted memory-log writers after shutdown closes admission. On timeout, PEAK retains the live mapping and skips export/destructive cleanup. Default: `5000`. |
 | `PEAK_MEMLOG_OTF2_DIR` | Override the directory for memory-profile OTF2 output. |
 
+With `PEAK_MEMORY_PROFILE=1` and `PEAK_MEMORY_TRACK_ALL=0`, memory
+filtering checks the captured allocation call stack for any selected CPU
+target. A uniquely resolved `module!symbol` selector uses its ELF symbol
+address range and module identity, including while the CPU hook is physically
+detached. Prefer module-qualified selectors for C and C++ functions: this
+avoids per-frame symbol-name lookup for those targets and distinguishes
+same-named functions in different libraries. Ambiguous selectors and symbols
+without a known positive size do not contribute an address range. A newly
+loaded target can match only after its range has been resolved and published.
+Legacy unqualified short-name filters still use symbol-name lookup, including
+in mixed target lists when no qualified range matches. `PEAK_MEMORY_TRACK_ALL=1`
+bypasses target filtering.
+
 CUDA kernel identity state is also fixed at attach time. The primary identity
 cache contains four entries per event-pool slot. A separate overflow-suppression
 map is capped at the smaller of that identity capacity and 256 entries.

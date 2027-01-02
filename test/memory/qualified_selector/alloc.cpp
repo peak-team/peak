@@ -15,6 +15,15 @@ __attribute__((noinline)) void * target(unsigned long size)
 }
 }
 
+#ifndef PEAK_TEST_FOREIGN
+extern "C" __attribute__((noinline)) void * legacy_target(unsigned long size)
+{
+    void *p = selector_test::leaf(size);
+    asm volatile("" : "+r"(p));
+    return p;
+}
+#endif
+
 #ifdef PEAK_TEST_OVERLOAD
 namespace selector_test {
 __attribute__((noinline)) void * target(unsigned int size)
