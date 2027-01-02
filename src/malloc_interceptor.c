@@ -377,17 +377,9 @@ memory_target_range_clear(gpointer entry)
     g_object_unref(range->module);
 }
 
-static gint
-memory_target_range_compare(gconstpointer left, gconstpointer right)
-{
-    const PeakMemoryTargetRange* a = left;
-    const PeakMemoryTargetRange* b = right;
-    return (a->start > b->start) - (a->start < b->start);
-}
-
 /* caller_mutex protects the sorted array and its maximum span. */
-static GumModule*
-memory_target_find_range(GumAddress pc, GumModule* owner)
+static guint
+memory_target_range_upper_bound(GumAddress pc)
 {
     guint first = 0;
     guint end = memory_target_ranges->len;
@@ -401,6 +393,13 @@ memory_target_find_range(GumAddress pc, GumModule* owner)
         else
             end = middle;
     }
+    return first;
+}
+
+static GumModule*
+memory_target_find_range(GumAddress pc, GumModule* owner)
+{
+    guint first = memory_target_range_upper_bound(pc);
     while (first != 0) {
         const PeakMemoryTargetRange* range = &g_array_index(
             memory_target_ranges, PeakMemoryTargetRange, --first);
@@ -440,8 +439,8 @@ peak_memory_register_target_range(const char* selector, gpointer address,
             PeakMemoryTargetRange range = {
                 GUM_ADDRESS(address), size, g_steal_pointer(&module)
             };
-            g_array_append_val(memory_target_ranges, range);
-            g_array_sort(memory_target_ranges, memory_target_range_compare);
+            guint index = memory_target_range_upper_bound(range.start);
+            g_array_insert_val(memory_target_ranges, index, range);
             memory_target_max_size = MAX(memory_target_max_size, size);
             atomic_store_explicit(&memory_has_target_ranges, TRUE,
                                   memory_order_release);
